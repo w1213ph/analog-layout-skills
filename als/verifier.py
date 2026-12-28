@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from .engines.geometry_extractor import extract_and_audit_geometry
 from .ir import BBox, DeviceInstance, LayoutCell, Rect
 from .pdk import PDKProfile
 
@@ -854,10 +855,10 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
             diffs = [
                 r
                 for r in rects_by_layer_all.get("DIFF", [])
-                if r.x0 >= dbb.x0 - 0.05 and r.y0 >= dbb.y0 - 0.05 and r.x1 <= dbb.x1 + 0.05 and r.y1 <= dbb.y1 + 0.05
+                if r.bbox.intersects(dbb, tol=0.01)
             ]
             if diffs and _valid_pos_num(fw_p):
-                dr = max(diffs, key=lambda r: r.area)
+                dr = max(diffs, key=lambda r: r.bbox.overlap_area(dbb))
                 if abs(dr.height - float(fw_p)) > geom_tol:
                     param_geom_errs += 1
                     viols.append(
@@ -873,7 +874,11 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                     fingers = [
                         r
                         for r in rects_by_layer_all.get("POLY", [])
-                        if r.x0 >= dr.x0 - 0.01 and r.x1 <= dr.x1 + 0.01 and r.y0 < dr.y0 + 0.01 and r.y1 > dr.y1 - 0.01
+                        if dbb.x0 - 0.01 <= r.bbox.cx <= dbb.x1 + 0.01
+                        and r.x0 >= dr.x0 - 0.01
+                        and r.x1 <= dr.x1 + 0.01
+                        and r.y0 < dr.y0 + 0.01
+                        and r.y1 > dr.y1 - 0.01
                     ]
                     if fingers:
                         if len(fingers) != int(round(float(nf_p))):
@@ -2142,6 +2147,7 @@ def _validate_stage_evidence(
     evidence: Dict[str, Any],
     base_dir: Optional[Path] = None,
     expected_top_cell: Optional[str] = None,
+    expected_source_top_cell: Optional[str] = None,
     expected_gds_sha256: Optional[str] = None,
     postsim_requirements: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
@@ -2197,12 +2203,17 @@ def _validate_stage_evidence(
         if sha256_file(fp) != rec["sha256"]:
             return False, f"LVS report live SHA-256 != ledger sha256 for {fp.name}"
         if "calibre_lvs" in evidence:
-            top_check = str(rec.get("top_cell") or expected_top_cell or "")
+            top_check = str(expected_top_cell or rec.get("top_cell") or "")
+            src_check = str(expected_source_top_cell or top_check)
             if not top_check:
                 return False, "LVS evidence missing top_cell name"
-            parsed_lvs = parse_calibre_lvs_report(fp, top_cell=top_check)
+            if rec.get("top_cell") and str(rec["top_cell"]) != top_check:
+                return False, f"LVS evidence top_cell '{rec['top_cell']}' != expected '{top_check}'"
+            if expected_source_top_cell and rec.get("source_top_cell") and str(rec["source_top_cell"]) != expected_source_top_cell:
+                return False, f"LVS evidence source_top_cell '{rec['source_top_cell']}' != expected '{expected_source_top_cell}'"
+            parsed_lvs = parse_calibre_lvs_report(fp, top_cell=top_check, source_top_cell=src_check)
             if not parsed_lvs["clean"]:
-                return False, f"Re-parsed LVS report for '{top_check}' is NOT clean"
+                return False, f"Re-parsed LVS report for layout='{top_check}' vs source='{src_check}' is NOT clean"
         else:
             if not (rec.get("clean") is True or rec.get("status") == "PASS"):
                 return False, "LVS evidence does not certify clean/PASS match"
@@ -2374,6 +2385,7 @@ def verify_layout(
     require_constraints: bool = False,
     evidence_base_dir: Optional[str | Path] = None,
     postsim_requirements: Optional[Dict[str, Any]] = None,
+    expected_source_top_cell: Optional[str] = None,
 ) -> SignoffReport:
     layout_sha = cell.sha256()
     g1 = check_drc(cell, pdk)
@@ -2381,6 +2393,33 @@ def verify_layout(
     g3 = check_density(cell, pdk)
     g4, bd_score = check_beyond_drc(cell, pdk)
     g5 = check_parasitics_and_performance(cell, pdk)
+
+    # Engine 1 (Device & Physical Geometry Extractor): per-finger connectivity, S/D sharing, Diffusion Break, Bulk/Well/Tap
+    has_macro_bulk_ctx = bool(cell.pins or cell.guard_rings or any(r.layer == "TAP" for r in cell.rects))
+    geom_rep = extract_and_audit_geometry(cell, pdk, strict_bulk_tap=has_macro_bulk_ctx)
+    g2.metrics["extracted_fingers"] = geom_rep.metrics["extracted_fingers"]
+    g2.metrics["shared_sd_junctions"] = geom_rep.metrics["shared_sd_junctions"]
+    g2.metrics["uncontacted_cascode_junctions"] = geom_rep.metrics["uncontacted_cascode_junctions"]
+    g2.metrics["bulk_tap_errs"] = geom_rep.metrics["bulk_tap_errs"]
+    g2.metrics["worst_tap_dist_um"] = geom_rep.metrics["worst_tap_dist_um"]
+    for gv in geom_rep.violations:
+        vv = Violation(gv.gate, gv.code, gv.severity, gv.message, gv.bbox)
+        if gv.gate == "gate2_lvs_lite":
+            g2.violations.append(vv)
+            g2.status = "FAIL"
+        elif gv.gate == "gate4_beyond_drc":
+            g4.violations.append(vv)
+            g4.status = "FAIL"
+            sub = g4.metrics.get("subchecks")
+            if isinstance(sub, dict):
+                if gv.code == "DIFFUSION_BREAK_MISMATCH" and "4_matching_centroid_dummy_lod" in sub:
+                    sub["4_matching_centroid_dummy_lod"]["status"] = "FAIL"
+                elif gv.code in ("WELL_TAP_DISTANCE_EXCEEDED", "SUBSTRATE_TAP_DISTANCE_EXCEEDED") and "3_isolation_guard_rings" in sub:
+                    sub["3_isolation_guard_rings"]["status"] = "FAIL"
+                passed_c = sum(1 for s in sub.values() if s["status"] == "PASS")
+                bd_score = round(100.0 * passed_c / max(len(sub), 1), 1)
+                g4.metrics["score"] = bd_score
+                g4.metrics["passed_items"] = f"{passed_c}/{len(sub)}"
     g6, hashes, review = check_artifacts_and_visual_gate(
         cell,
         visual_preview_path=visual_preview_path,
@@ -2480,6 +2519,7 @@ def verify_layout(
             )
         else:
             exp_top = external_signoff_override.get("top_cell") or cell.name
+            exp_src_top = expected_source_top_cell or external_signoff_override.get("source_top_cell") or cell.name
             ps_reqs = postsim_requirements or external_signoff_override.get("postsim_requirements")
             for k in ext:
                 v = stages.get(k)
@@ -2490,6 +2530,7 @@ def verify_layout(
                             evidence,
                             base_dir=ev_base,
                             expected_top_cell=exp_top,
+                            expected_source_top_cell=exp_src_top,
                             expected_gds_sha256=hashes.get("gds_sha256"),
                             postsim_requirements=ps_reqs,
                         )

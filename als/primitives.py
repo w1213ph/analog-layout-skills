@@ -1581,3 +1581,437 @@ def place_r2r_ladder(
         "matching_group": mg,
         "dummy_ratio_pct": round(100.0 * len(dummy_insts) / max(len(all_bars), 1), 1),
     }
+
+
+def add_well_tap_strip(
+    cell: LayoutCell,
+    pdk: PDKProfile,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    net: str,
+    kind: str = "NW",  # "NW" (N+ well tap inside NW) | "PSUB" (P+ substrate tap outside NW)
+    role: str = "guard",
+) -> BBox:
+    """Place a DRC-clean contacted N+ well tap or P+ substrate tap strip (TAP + implant + M1 + LICON)."""
+    x0, y0, x1, y1 = pdk.snap(min(x0, x1)), pdk.snap(min(y0, y1)), pdk.snap(max(x0, x1)), pdk.snap(max(y0, y1))
+    has_li1 = _pdk_has_distinct_li1(pdk)
+    imp_lyr = "NSDM" if kind.upper() == "NW" else "PSDM"
+    imp_enc = 0.12 if has_li1 else 0.18
+
+    cell.add_rect("TAP", x0, y0, x1, y1, net=net, role=role)
+    cell.add_rect(
+        imp_lyr,
+        pdk.snap(x0 - imp_enc),
+        pdk.snap(y0 - imp_enc),
+        pdk.snap(x1 + imp_enc),
+        pdk.snap(y1 + imp_enc),
+        net=net,
+        role=role,
+    )
+    if has_li1:
+        cell.add_rect("LI1", x0, y0, x1, y1, net=net, role=role)
+    cell.add_rect("M1", x0, y0, x1, y1, net=net, role=role)
+
+    cs = float(pdk.via("LICON")["cut_size_um"])
+    sp = float(pdk.via("LICON")["cut_spacing_um"])
+    pitch = pdk.snap_up(cs + sp + 0.08)
+    w, h = x1 - x0, y1 - y0
+    if w >= h:
+        cols = max(2, min(20, int((w - 0.24) / pitch)))
+        rows = 1 if h < 0.72 else 2
+    else:
+        rows = max(2, min(20, int((h - 0.24) / pitch)))
+        cols = 1 if w < 0.72 else 2
+    cx, cy = pdk.snap(0.5 * (x0 + x1)), pdk.snap(0.5 * (y0 + y1))
+    add_via_array(cell, pdk, "LICON", cx, cy, rows=rows, cols=cols, net=net, role=role, add_metal_pads=False)
+    if has_li1:
+        add_via_array(cell, pdk, "MCON", cx, cy, rows=rows, cols=cols, net=net, role=role, add_metal_pads=False)
+    return BBox(x0, y0, x1, y1)
+
+
+def place_abutted_mos_strip(
+    cell: LayoutCell,
+    pdk: PDKProfile,
+    group_name: str,
+    kind: str,
+    specs: Sequence[Dict[str, Any]],
+    center_x: float,
+    y0: float,
+    fw_um: float,
+    l_um: float,
+    nf_per_unit: int = 2,
+    gate_side: str = "top",
+    double_sided_gate: bool = False,
+    allow_uncontacted_cascode: bool = False,
+    break_gap_um: Optional[float] = None,
+    add_nwell: bool = False,
+    add_nwell_tap: bool = False,
+    well_tap_net: str = "",
+    domain: str = "analog",
+    orientation: str = "R0",
+) -> Dict[str, Any]:
+    """Place a dense, DRC-clean horizontal strip of MOS units with automatic Cross-Instance S/D Sharing.
+
+    Each item in `specs` is a dict:
+      {
+        "name": str,
+        "member": str (optional),
+        "is_dummy": bool (optional, default False),
+        "device_role": str (optional, "ACTIVE" | "TRUE_DUMMY" | "GATE_OFF_DUMMY"),
+        "nets": {"S": ..., "D": ..., "G": ..., "B": ...},
+        "switch_sd": bool (optional, default False; False => S-G-D-G-S, True => D-G-S-G-D),
+      }
+
+    Physics & abutment rules:
+    - Adjacent units whose touching outer S/D nets match automatically share ONE continuous
+      DIFF island and ONE shared S/D contact column (zero redundant endcap, zero duplicate CT!),
+      setting native PCell `right_abut=3` / `left_abut=3` (or `2` for uncontacted cascode sharing).
+    - Adjacent units with different outer S/D nets automatically receive a DRC-clean STI
+      Diffusion Break (`break_gap_um`) while preserving a continuous row NSDM/PSDM implant strip.
+    - Every unit preserves independent Gate (`G`) and inner Drain/Source (`D`/`S`) terminals.
+    """
+    if kind not in ("nmos", "pmos"):
+        raise ValueError(f"Unsupported MOS kind: {kind}")
+    if not specs:
+        raise ValueError("specs must be non-empty")
+
+    dspec = pdk.devices[kind]
+    sd = float(dspec["sd_width_um"])
+    poly_ext = float(dspec["poly_ext_um"])
+    imp_enc = float(dspec["imp_enc_um"])
+    gate_bar_h = pdk.snap_up(max(0.38, pdk.min_width("POLY") + 0.24))
+    has_li1 = _pdk_has_distinct_li1(pdk)
+
+    sd_uncontacted = pdk.snap_up(max(pdk.layer_spacing("POLY") + 0.05, 0.30))
+    sti_gap = pdk.snap_up(
+        break_gap_um
+        if break_gap_um is not None
+        else max(pdk.layer_spacing("DIFF") + 0.14, pdk.layer_spacing("M1") + 0.24, 0.44)
+    )
+
+    def _edge_term(sw: bool, idx: int) -> str:
+        is_even = (idx % 2 == 0)
+        return ("D" if is_even else "S") if sw else ("S" if is_even else "D")
+
+    # 1. Determine abutment mode between consecutive units (i, i+1)
+    n_u = len(specs)
+    port_set = set(cell.expected_ports) | {p.name for p in cell.pins}
+    # abut_between[i] in {"NONE", "CONTACTED", "CASCODE_UNCONTACTED"}
+    abut_between: List[str] = []
+    for i in range(n_u - 1):
+        sL, sR = specs[i], specs[i + 1]
+        swL = bool(sL.get("switch_sd", False))
+        swR = bool(sR.get("switch_sd", False))
+        tL = _edge_term(swL, nf_per_unit)
+        tR = _edge_term(swR, 0)
+        nL = str(sL["nets"].get(tL, ""))
+        nR = str(sR["nets"].get(tR, ""))
+        if nL and nL == nR:
+            both_active = (not sL.get("is_dummy", False)) and (not sR.get("is_dummy", False))
+            if allow_uncontacted_cascode and both_active and (tL != tR) and (nL not in port_set):
+                abut_between.append("CASCODE_UNCONTACTED")
+            else:
+                abut_between.append("CONTACTED")
+        else:
+            abut_between.append("NONE")
+
+    # 2. Compute relative X coordinates of every unit's first gate finger & continuous DIFF islands
+    unit_gate0_rel: List[float] = []
+    cur_x = 0.0
+    for i in range(n_u):
+        if i == 0:
+            cur_x = sd  # left outer DIFF endcap = sd
+        else:
+            ab = abut_between[i - 1]
+            if ab == "CONTACTED":
+                cur_x = unit_gate0_rel[i - 1] + nf_per_unit * (l_um + sd)
+            elif ab == "CASCODE_UNCONTACTED":
+                cur_x = unit_gate0_rel[i - 1] + (nf_per_unit - 1) * (l_um + sd) + l_um + sd_uncontacted
+            else:
+                # End previous island (+sd), add STI gap, start new island (+sd)
+                prev_diff_end = unit_gate0_rel[i - 1] + (nf_per_unit - 1) * (l_um + sd) + l_um + sd
+                cur_x = prev_diff_end + sti_gap + sd
+        unit_gate0_rel.append(pdk.snap(cur_x))
+
+    last_diff_end_rel = pdk.snap(unit_gate0_rel[-1] + (nf_per_unit - 1) * (l_um + sd) + l_um + sd)
+    shift_x = pdk.snap(center_x - 0.5 * last_diff_end_rel)
+
+    # Vertical geometry (matches add_mos_unit exact convention)
+    y0 = pdk.snap(y0)
+    bot_gate_bar_y0 = bot_gate_bar_y1 = None
+    if double_sided_gate:
+        bot_gate_bar_y0 = pdk.snap(y0 + 0.08)
+        bot_gate_bar_y1 = pdk.snap(bot_gate_bar_y0 + gate_bar_h)
+        diff_y0 = pdk.snap(bot_gate_bar_y1 + poly_ext)
+        diff_y1 = pdk.snap(diff_y0 + fw_um)
+        gate_bar_y0 = pdk.snap(diff_y1 + poly_ext)
+        gate_bar_y1 = pdk.snap(gate_bar_y0 + gate_bar_h)
+        total_y1 = pdk.snap(gate_bar_y1 + 0.08)
+    elif gate_side == "top":
+        diff_y0 = pdk.snap(y0 + poly_ext + 0.08)
+        diff_y1 = pdk.snap(diff_y0 + fw_um)
+        gate_bar_y0 = pdk.snap(diff_y1 + poly_ext)
+        gate_bar_y1 = pdk.snap(gate_bar_y0 + gate_bar_h)
+        total_y1 = pdk.snap(gate_bar_y1 + 0.08)
+    else:
+        gate_bar_y0 = pdk.snap(y0 + 0.08)
+        gate_bar_y1 = pdk.snap(gate_bar_y0 + gate_bar_h)
+        diff_y0 = pdk.snap(gate_bar_y1 + poly_ext)
+        diff_y1 = pdk.snap(diff_y0 + fw_um)
+        total_y1 = pdk.snap(diff_y1 + poly_ext + 0.08)
+
+    if double_sided_gate:
+        poly_y0, poly_y1 = bot_gate_bar_y0, gate_bar_y1
+    else:
+        poly_y0 = pdk.snap(diff_y0 - poly_ext) if gate_side == "top" else gate_bar_y0
+        poly_y1 = gate_bar_y1 if gate_side == "top" else pdk.snap(diff_y1 + poly_ext)
+
+    # 3. Partition units into continuous DIFF islands and emit ONE merged DIFF rect per island + ONE continuous implant
+    islands_idx: List[List[int]] = [[0]]
+    for i in range(n_u - 1):
+        if abut_between[i] == "NONE":
+            islands_idx.append([i + 1])
+        else:
+            islands_idx[-1].append(i + 1)
+
+    for isl in islands_idx:
+        ix0 = pdk.snap(shift_x + unit_gate0_rel[isl[0]] - sd)
+        ix1 = pdk.snap(shift_x + unit_gate0_rel[isl[-1]] + (nf_per_unit - 1) * (l_um + sd) + l_um + sd)
+        isl_net = str(specs[isl[0]]["nets"].get("S", "VSS" if kind == "nmos" else "VDD"))
+        cell.add_rect("DIFF", ix0, diff_y0, ix1, diff_y1, net=isl_net, role="device")
+
+    row_diff_x0 = pdk.snap(shift_x)
+    row_diff_x1 = pdk.snap(shift_x + last_diff_end_rel)
+    imp_lyr = "NSDM" if kind == "nmos" else "PSDM"
+    row_bulk = str(specs[0]["nets"].get("B", "VSS" if kind == "nmos" else "VDD"))
+    cell.add_rect(
+        imp_lyr,
+        pdk.snap(row_diff_x0 - imp_enc),
+        pdk.snap(diff_y0 - imp_enc),
+        pdk.snap(row_diff_x1 + imp_enc),
+        pdk.snap(diff_y1 + imp_enc),
+        net=row_bulk,
+        role="device",
+    )
+
+    # Precompute S/D contact sizing (exact DRC-clean vertical arrays)
+    licon_cs = float(pdk.via("LICON")["cut_size_um"])
+    licon_sp = float(pdk.via("LICON")["cut_spacing_um"])
+    mcon_cs = float(pdk.via("MCON")["cut_size_um"])
+    mcon_sp = float(pdk.via("MCON")["cut_spacing_um"])
+    max_pitch = max(licon_cs + licon_sp, mcon_cs + mcon_sp)
+    sd_w_li1 = pdk.snap_up(max(pdk.via_footprint("LICON", 1, 1)[2], pdk.via_footprint("MCON", 1, 1)[0], 0.34))
+    sd_w_m1 = pdk.snap_up(max(pdk.via_footprint("MCON", 1, 1)[2], 0.30))
+    m1_sp = pdk.layer_spacing("M1", sd_w_m1, sd_w_m1) + 0.08
+    bus_h = pdk.snap_up(max(pdk.min_width("M1") + 0.08, 0.24))
+
+    has_multi_s = ((nf_per_unit + 2) // 2) > 1
+    has_multi_d = ((nf_per_unit + 1) // 2) > 1
+    s_my0 = pdk.snap(diff_y0 + 0.04)
+    s_my1 = pdk.snap(diff_y1 - bus_h - m1_sp) if has_multi_d else pdk.snap(diff_y1 - 0.04)
+    d_my0 = pdk.snap(diff_y0 + bus_h + m1_sp) if has_multi_s else pdk.snap(diff_y0 + 0.04)
+    d_my1 = pdk.snap(diff_y1 - 0.04)
+
+    def _fit_rows(span_h: float) -> int:
+        usable = max(0.20, span_h - 0.20)
+        return max(1, min(int((usable - mcon_cs) / max_pitch) + 1, 8))
+
+    s_rows = _fit_rows(s_my1 - s_my0)
+    d_rows = _fit_rows(d_my1 - d_my0)
+
+    # Track already-drawn shared contact columns so we NEVER emit duplicate overlapping vias!
+    drawn_sd_cols: Dict[int, BBox] = {}
+    instances: List[DeviceInstance] = []
+    shared_contacted_count = 0
+    shared_cascode_count = 0
+
+    for i, sp in enumerate(specs):
+        uname = str(sp["name"])
+        member = str(sp.get("member", ""))
+        is_dum = bool(sp.get("is_dummy", False))
+        sw = bool(sp.get("switch_sd", False))
+        role_d = str(sp.get("device_role", "")) or ("TRUE_DUMMY" if is_dum else "ACTIVE")
+        nets = dict(sp["nets"])
+        net_s = nets.get("S", "VSS" if kind == "nmos" else "VDD")
+        net_d = nets.get("D", net_s if is_dum else "D")
+        net_g = nets.get("G", net_s if is_dum else "G")
+        net_b = nets.get("B", row_bulk)
+
+        left_ab = 0 if i == 0 else (3 if abut_between[i - 1] == "CONTACTED" else (2 if abut_between[i - 1] == "CASCODE_UNCONTACTED" else 0))
+        right_ab = 0 if i == n_u - 1 else (3 if abut_between[i] == "CONTACTED" else (2 if abut_between[i] == "CASCODE_UNCONTACTED" else 0))
+        if right_ab == 3:
+            shared_contacted_count += 1
+        elif right_ab == 2:
+            shared_cascode_count += 1
+
+        g0_x = pdk.snap(shift_x + unit_gate0_rel[i])
+        first_gx0 = g0_x
+        last_gx1 = pdk.snap(g0_x + (nf_per_unit - 1) * (l_um + sd) + l_um)
+        for fi in range(nf_per_unit):
+            gx0 = pdk.snap(g0_x + fi * (l_um + sd))
+            gx1 = pdk.snap(gx0 + l_um)
+            cell.add_rect("POLY", gx0, poly_y0, gx1, poly_y1, net=net_g, role="device")
+
+        # Unit's independent gate bar(s) — strictly confined within [first_gx0, last_gx1] (never shorts neighbor's G!)
+        g_cx = pdk.snap(0.5 * (first_gx0 + last_gx1))
+        gbar_x0, gbar_x1 = first_gx0, last_gx1
+        gbar_w = gbar_x1 - gbar_x0
+        g_cols = 1
+        for cand_c in range(2, 7):
+            fp_l = pdk.via_footprint("LICON", 1, cand_c)
+            need_w = max(fp_l[0], fp_l[2])
+            if has_li1:
+                fp_m = pdk.via_footprint("MCON", 1, cand_c)
+                need_w = max(need_w, fp_m[0], fp_m[2])
+            if need_w <= gbar_w + 1e-6:
+                g_cols = cand_c
+            else:
+                break
+        gate_term_bb = _draw_gate_contacts_helper(cell, pdk, gbar_x0, gbar_x1, gate_bar_y0, gate_bar_y1, g_cx, g_cols, net_g)
+        gate_bot_bb = (
+            _draw_gate_contacts_helper(cell, pdk, gbar_x0, gbar_x1, bot_gate_bar_y0, bot_gate_bar_y1, g_cx, g_cols, net_g)
+            if double_sided_gate and bot_gate_bar_y0 is not None
+            else None
+        )
+
+        # S/D contact columns (skip drawing duplicate column if already drawn by left abutted neighbor,
+        # and skip contacts entirely on uncontacted cascode shared diffusion!)
+        s_boxes: List[BBox] = []
+        d_boxes: List[BBox] = []
+        for si in range(nf_per_unit + 1):
+            term_k = _edge_term(sw, si)
+            sd_net = net_s if term_k == "S" else net_d
+            is_uncontacted_left = (si == 0 and left_ab == 2)
+            is_uncontacted_right = (si == nf_per_unit and right_ab == 2)
+            if is_uncontacted_left or is_uncontacted_right:
+                # Uncontacted cascode shared diffusion — register AA bbox as terminal, zero contacts!
+                if is_uncontacted_left:
+                    scx_u = pdk.snap(g0_x - 0.5 * sd_uncontacted)
+                else:
+                    scx_u = pdk.snap(last_gx1 + 0.5 * sd_uncontacted)
+                ubox = BBox(pdk.snap(scx_u - 0.12), diff_y0, pdk.snap(scx_u + 0.12), diff_y1)
+                (s_boxes if term_k == "S" else d_boxes).append(ubox)
+                continue
+
+            if si == 0:
+                scx = pdk.snap(g0_x - 0.5 * sd)
+            elif si == nf_per_unit:
+                scx = pdk.snap(last_gx1 + 0.5 * sd)
+            else:
+                scx = pdk.snap(g0_x + si * (l_um + sd) - 0.5 * sd)
+
+            col_key = int(round(scx * 1000))
+            if col_key in drawn_sd_cols:
+                box = drawn_sd_cols[col_key]
+            else:
+                my0, my1 = (s_my0, s_my1) if term_k == "S" else (d_my0, d_my1)
+                rows_use = s_rows if term_k == "S" else d_rows
+                scy = pdk.snap(0.5 * (my0 + my1))
+                li_x0, li_x1 = pdk.snap(scx - 0.5 * sd_w_li1), pdk.snap(scx + 0.5 * sd_w_li1)
+                m1_x0, m1_x1 = pdk.snap(scx - 0.5 * sd_w_m1), pdk.snap(scx + 0.5 * sd_w_m1)
+                if has_li1:
+                    cell.add_rect("LI1", li_x0, my0, li_x1, my1, net=sd_net, role="device")
+                cell.add_rect("M1", m1_x0, my0, m1_x1, my1, net=sd_net, role="device")
+                add_via_array(cell, pdk, "LICON", scx, scy, rows=rows_use, cols=1, net=sd_net, role="device", add_metal_pads=False)
+                if has_li1:
+                    add_via_array(cell, pdk, "MCON", scx, scy, rows=rows_use, cols=1, net=sd_net, role="device", add_metal_pads=False)
+                box = BBox(m1_x0, my0, m1_x1, my1)
+                drawn_sd_cols[col_key] = box
+            (s_boxes if term_k == "S" else d_boxes).append(box)
+
+        s_term = s_boxes[0]
+        d_term = d_boxes[0] if d_boxes else s_boxes[0]
+        if len(s_boxes) > 1 and not any((si == 0 and left_ab == 2) or (si == nf_per_unit and right_ab == 2) for si in range(nf_per_unit + 1) if _edge_term(sw, si) == "S"):
+            s_bus_y0 = pdk.snap(diff_y0)
+            s_bus_y1 = pdk.snap(diff_y0 + bus_h)
+            cell.add_rect("M1", s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1, net=net_s, role="device")
+            s_term = BBox(s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1)
+        if len(d_boxes) > 1 and not any((si == 0 and left_ab == 2) or (si == nf_per_unit and right_ab == 2) for si in range(nf_per_unit + 1) if _edge_term(sw, si) == "D"):
+            d_bus_y1 = pdk.snap(diff_y1)
+            d_bus_y0 = pdk.snap(diff_y1 - bus_h)
+            cell.add_rect("M1", d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1, net=net_d, role="device")
+            d_term = BBox(d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1)
+
+        ux0 = pdk.snap(g0_x - (0.5 * sd if left_ab == 3 else (0.5 * sd_uncontacted if left_ab == 2 else sd)))
+        ux1 = pdk.snap(last_gx1 + (0.5 * sd if right_ab == 3 else (0.5 * sd_uncontacted if right_ab == 2 else sd)))
+
+        terms_dict = {"S": s_term.to_list(), "D": d_term.to_list(), "G": gate_term_bb.to_list()}
+        nets_dict = {"S": net_s, "D": net_d, "G": net_g, "B": net_b}
+        if gate_bot_bb is not None:
+            terms_dict["G_BOT"] = gate_bot_bb.to_list()
+            nets_dict["G_BOT"] = net_g
+
+        params_d: Dict[str, Any] = {
+            "fw_um": fw_um,
+            "l_um": l_um,
+            "nf": nf_per_unit,
+            "double_sided_gate": double_sided_gate,
+            "left_abut": left_ab,
+            "right_abut": right_ab,
+            "switch_sd": sw,
+        }
+        if left_ab == 2 or right_ab == 2:
+            params_d["cascode_shared"] = True
+            # Mark uncontacted cascode terminal so Gate 2 allows shared-diffusion node without metal pad
+            uncon_terms = []
+            if left_ab == 2:
+                uncon_terms.append(_edge_term(sw, 0))
+            if right_ab == 2:
+                uncon_terms.append(_edge_term(sw, nf_per_unit))
+            if uncon_terms:
+                params_d["allowed_floating_terminals"] = sorted(set(uncon_terms))
+
+        inst = DeviceInstance(
+            name=uname,
+            kind=("dummy_" + kind) if is_dum else kind,
+            x0=ux0,
+            y0=y0,
+            x1=ux1,
+            y1=total_y1,
+            orientation=orientation,
+            is_dummy=is_dum,
+            domain=domain,
+            group=group_name,
+            member=member,
+            device_role=role_d,
+            params=params_d,
+            terminals=terms_dict,
+            nets=nets_dict,
+        )
+        cell.devices.append(inst)
+        instances.append(inst)
+
+    strip_bb = BBox(pdk.snap(row_diff_x0 - imp_enc), y0, pdk.snap(row_diff_x1 + imp_enc), total_y1)
+    well_bb: Optional[BBox] = None
+    tap_bb: Optional[BBox] = None
+    if kind == "pmos" and add_nwell:
+        nw_enc = float(dspec.get("nw_enc_um", 0.43))
+        nw_y1_extra = 1.60 if add_nwell_tap else 0.0
+        well_bb = BBox(
+            pdk.snap(row_diff_x0 - nw_enc),
+            pdk.snap(y0 - nw_enc),
+            pdk.snap(row_diff_x1 + nw_enc),
+            pdk.snap(total_y1 + nw_enc + nw_y1_extra),
+        )
+        cell.add_rect("NW", well_bb.x0, well_bb.y0, well_bb.x1, well_bb.y1, net=well_tap_net or row_bulk, role="well")
+        if add_nwell_tap:
+            tap_y0 = pdk.snap(total_y1 + 0.65)
+            tap_y1 = pdk.snap(tap_y0 + 0.72)
+            tap_bb = add_well_tap_strip(
+                cell, pdk,
+                pdk.snap(row_diff_x0), tap_y0, pdk.snap(row_diff_x1), tap_y1,
+                net=well_tap_net or row_bulk, kind="NW", role="guard",
+            )
+
+    return {
+        "instances": instances,
+        "bbox": strip_bb,
+        "well_bbox": well_bb,
+        "well_tap_bbox": tap_bb,
+        "diff_islands": len(islands_idx),
+        "shared_contacted_junctions": shared_contacted_count,
+        "shared_cascode_junctions": shared_cascode_count,
+        "abut_between": abut_between,
+    }

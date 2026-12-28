@@ -24,6 +24,7 @@ from als.primitives import (
     add_mos_unit,
     add_via_array,
     add_via_stack,
+    add_well_tap_strip,
     place_abba_pair,
     place_guard_ring,
     place_mim_array,
@@ -136,7 +137,13 @@ def build_dense_dac_arch(pdk_path: Path | None = None) -> LayoutCell:
         domain="analog",
     )
     bb_ana: BBox = ana_core["bbox"]
-    nw_ana: BBox = ana_core["well_bbox"]
+    nw_ana_orig: BBox = ana_core["well_bbox"]
+    # Contacted N+ well tap strip inside ANALOG_BUF_ABBA's shared N-well on the right flank (tied to AVDD M2 via 2x2 power V1!)
+    ntap_x0 = pdk.snap(bb_ana.x1 + 0.60)
+    ntap_x1 = pdk.snap(ntap_x0 + 0.62)
+    nw_ana = BBox(nw_ana_orig.x0, nw_ana_orig.y0, pdk.snap(ntap_x1 + 0.45), nw_ana_orig.y1)
+    cell.add_rect("NW", pdk.snap(nw_ana_orig.x1 - 0.20), nw_ana.y0, nw_ana.x1, nw_ana.y1, net="AVDD", role="device")
+    add_well_tap_strip(cell, pdk, ntap_x0, pdk.snap(bb_ana.y0 + 0.40), ntap_x1, pdk.snap(bb_ana.y1 - 0.40), net="AVDD", kind="NW")
 
     mim_x0 = pdk.snap(bb_ana.x0 + 0.30)
     mim_x1 = pdk.snap(bb_ana.x1 - 0.30)
@@ -216,6 +223,9 @@ def build_dense_dac_arch(pdk_path: Path | None = None) -> LayoutCell:
         sy = ana_r0_s_y if "_r0" in u.name else ana_r1_s_y
         add_via_array(cell, pdk, "V1", pdk.snap(sx0 + 0.18), sy, rows=1, cols=2, net="AVDD", role="device")
         add_via_array(cell, pdk, "V1", pdk.snap(sx1 - 0.18), sy, rows=1, cols=2, net="AVDD", role="device")
+    ntap_cx = pdk.snap(0.5 * (ntap_x0 + ntap_x1))
+    add_via_array(cell, pdk, "V1", ntap_cx, ana_r0_s_y, rows=2, cols=2, net="AVDD", role="power")
+    add_via_array(cell, pdk, "V1", ntap_cx, ana_r1_s_y, rows=2, cols=2, net="AVDD", role="power")
     # Vertical M3 AVDD riser outside right edge of gr_ana (ZERO M2 or MIM M3 overlap!)
     add_wire_v(cell, pdk, "M3", avdd_riser_x, ana_r0_s_y - 0.25, pdk.snap(gr_ana_ob.y1 + 0.25), 0.70, net="AVDD", role="device")
     add_via_stack(cell, pdk, "M2", "M3", avdd_riser_x, ana_r0_s_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=1.5)

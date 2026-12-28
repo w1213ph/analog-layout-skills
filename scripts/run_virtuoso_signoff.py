@@ -38,7 +38,8 @@ def main() -> int:
 
     p_led = sub.add_parser("build-ledger", help="Parse real Calibre DRC/LVS/Antenna reports into SHA-256-bound external_signoff.json")
     p_led.add_argument("--layout", required=True, help="LayoutCell JSON path")
-    p_led.add_argument("--top", required=True, help="Top cell name in Calibre LVS report")
+    p_led.add_argument("--top", required=True, help="Layout primary top cell name in Calibre DRC/LVS reports")
+    p_led.add_argument("--source-top", default=None, help="Source schematic/CDL top cell name if different from versioned layout --top")
     p_led.add_argument("--drc-sum", default=None, help="Calibre DRC summary (.sum)")
     p_led.add_argument("--lvs-rep", default=None, help="Calibre LVS report (.rep)")
     p_led.add_argument("--ant-sum", default=None, help="Calibre Antenna summary (.sum)")
@@ -64,6 +65,7 @@ def main() -> int:
         ledger = build_external_signoff_ledger(
             layout_json_path=args.layout,
             top_cell=args.top,
+            source_top_cell=args.source_top,
             drc_summary_path=args.drc_sum,
             lvs_report_path=args.lvs_rep,
             antenna_summary_path=args.ant_sum,

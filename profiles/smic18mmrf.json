@@ -63,7 +63,10 @@
       "pcell_param_map": {
         "fw_um": ["fw", "m_float"],
         "l_um": ["l", "m_float"],
-        "nf": ["fingers", "float"]
+        "nf": ["fingers", "float"],
+        "left_abut": ["leftAbut", "int"],
+        "right_abut": ["rightAbut", "int"],
+        "switch_sd": ["switchSD", "bool"]
       },
       "extra_pcell_params": {
         "connectGates": { "type": "string", "value": "Top" },
@@ -82,7 +85,10 @@
       "pcell_param_map": {
         "fw_um": ["fw", "m_float"],
         "l_um": ["l", "m_float"],
-        "nf": ["fingers", "float"]
+        "nf": ["fingers", "float"],
+        "left_abut": ["leftAbut", "int"],
+        "right_abut": ["rightAbut", "int"],
+        "switch_sd": ["switchSD", "bool"]
       },
       "extra_pcell_params": {
         "connectGates": { "type": "string", "value": "Top" },
@@ -188,6 +194,7 @@
     "min_vias_signal_critical": 2,
     "max_centroid_err_um": 0.15,
     "max_wpe_delta_um": 0.25,
+    "max_well_tap_distance_um": 35.0,
     "target_macro_utilization_pct": 85.0,
     "max_unexplained_void_ratio": 0.12
   }

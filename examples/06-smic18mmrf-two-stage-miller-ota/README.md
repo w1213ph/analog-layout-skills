@@ -15,14 +15,19 @@ This example demonstrates a complete **180 nm 1P6M + MIM20 PMOS-input Two-Stage 
 
 ## Reference Native Foundry Signoff Benchmark (1.8 V, `Ibias = 20 µA`, `C_L = 2 pF`)
 
-When instantiated with native Virtuoso IC618 PCells + live Stage-2 OA pin readback (`als_verify_pcell_readback` & `als_export_pcell_readback_json`) and verified through licensed foundry signoff tools:
+When instantiated with native Virtuoso IC618 PCells + live Stage-2 OA pin readback (`als_verify_pcell_readback` & `als_export_pcell_readback_json`) and verified through licensed foundry signoff tools across two physical iterations (keeping the **exact same 44-device schematic**):
 
-- **Physical Signoff**: Foundry DRC `407/407` module rules `0` violations, Antenna `15/15` `0` violations, ERC `8/8` (`3` `PATHCHK`) `0` violations, LVS `CORRECT` (`6/6` ports, `10/10` nets, `44/44` PCells).
-- **Distributed `R+C+CC` PEX Parasitics**: `VINP = 15.28 fF` vs. `VINN = 14.38 fF` (`ΔC = 0.90 fF`), `VMID = 26.35 fF`, `VCOMP = 14.63 fF`, `VOUT = 27.13 fF`.
-- **5-Corner PVT Pre-Sim vs. `R+C+CC` Post-Sim** (`TT/27°C`, `FF/-40°C/1.98V`, `SS/125°C/1.62V`, `FNSP/27°C`, `SNFP/27°C`):
-  - `TT_27`: `Av0 = 81.86 -> 81.72 dB` (`-0.14 dB`), `UGB = 41.88 -> 42.55 MHz` (`+1.60%`), `PM = 82.04° -> 80.81°` (`-1.23°`), `Vos_sys = +0.092 -> +0.088 mV`.
-  - Worst-case shift across all 5 PVT corners: `|ΔAv0| <= 0.23 dB`, `|ΔPM| <= 1.30°`, `|ΔVos_sys| <= 0.011 mV`.
-- **100-Run Monte Carlo (`R+C+CC` Post-Sim)**: `Vos = +0.080 ± 2.122 mV`, `Av0 = 81.73 ± 0.19 dB`, `UGB = 42.40 ± 1.33 MHz`, `PM = 80.69 ± 1.47°`.
+| Metric | Non-Abutted Baseline (Rev 3) | **S/D-Shared Compact (Rev 4)** | Delta |
+|---|---:|---:|---:|
+| **Native Footprint (`W × H`, Area)** | `66.36 × 75.50 µm` (`5,010.2 µm²`) | **`51.62 × 63.52 µm` (`3,278.9 µm²`)** | **`-34.6%` area** |
+| **Foundry DRC / Antenna / ERC / LVS** | `407/407`, `15/15`, `8/8`, `CORRECT` | **`407/407`, `15/15`, `8/8`, `CORRECT`** | `0` module violations |
+| **Critical xRC Caps (`VMID / VCOMP / VOUT`)** | `26.35 / 14.63 / 27.13 fF` | **`24.81 / 14.51 / 26.12 fF`** | `-5.8% / -0.8% / -3.7%` |
+| **`TT_27` Pre→Post `ΔAv0 / ΔUGB / ΔPM`** | `-0.14 dB` / `+1.60%` / `-1.23°` | **`-0.01 dB` / `+0.62%` / `-0.91°`** | **10× tighter gain drift** |
+| **Worst 5-Corner `|ΔAv0| / |ΔPM|`** | `<= 0.23 dB` / `<= 1.30°` | **`<= 0.02 dB` / `<= 1.02°`** | Tighter across all 5 PVT corners |
+| **100-Run MC `Vos` (`Mean ± σ`)** | `+0.080 ± 2.122 mV` | **`+0.486 ± 1.991 mV`** | Lower `σ(Vos)` (schematic `1.907 mV`); `±0.25 mV` 1D-ABBA LOD shift |
+| **100-Run MC `Av0 / UGB / PM`** | `81.73 dB / 42.40 MHz / 80.69°` | **`81.86 dB / 41.95 MHz / 81.00°`** | Matches schematic `81.86 dB / 41.84 MHz` |
+
+- **Public Python Reference (`build.py`)**: Uses `place_abutted_mos_strip()` across all 5 MOS rows (**28 shared S/D junctions**, `74` extracted gate fingers, worst well/sub tap distance `14.2 µm`, `68.20 × 61.07 µm = 4,165.0 µm²`, Active Area `48.7%`, Device Footprint `54.8%`, Effective Occupancy `87.6%`, `INTERNAL_CHECK_PASS`, Risk `100/100`).
 
 ## Run Locally (Self-Contained Verification + `verify_project.py`)
 

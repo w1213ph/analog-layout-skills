@@ -350,6 +350,7 @@ def verify_project(
         require_constraints=(mode == "engineering"),
         evidence_base_dir=ext_path.parent if ext_path else None,
         postsim_requirements=intent.get("postsim_requirements"),
+        expected_source_top_cell=top_cell,
     )
     g6_codes = {v.code for v in rep.gates["gate6_artifacts"].violations}
     if "STALE_EXTERNAL_SIGNOFF" in g6_codes or "MISSING_GDS_SIGNOFF_BINDING" in g6_codes:
@@ -363,7 +364,12 @@ def verify_project(
     gds_integrity: Optional[Dict[str, Any]] = None
     gds_equiv: Optional[Dict[str, Any]] = None
     if gds_path:
-        gds_integrity = inspect_gds_integrity(gds_path, top_cell=cell.name, mfg_grid_um=pdk.mfg_grid_um)
+        gds_top = (
+            str(ext_data["top_cell"])
+            if (gds_mode == "native_pcell" and isinstance(ext_data, dict) and ext_data.get("top_cell"))
+            else cell.name
+        )
+        gds_integrity = inspect_gds_integrity(gds_path, top_cell=gds_top, mfg_grid_um=pdk.mfg_grid_um)
         if gds_integrity["status"] != "PASS":
             errors.append(f"GDS_INTEGRITY_FAIL: {gds_integrity['reason']}")
         elif gds_mode == "flat":

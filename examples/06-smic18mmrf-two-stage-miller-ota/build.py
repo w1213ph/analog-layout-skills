@@ -45,7 +45,9 @@ from als.primitives import (
     add_mos_unit,
     add_via_array,
     add_via_stack,
+    add_well_tap_strip,
     mos_unit_footprint,
+    place_abutted_mos_strip,
     place_double_guard_ring,
 )
 from als.renderer import render_layout
@@ -291,34 +293,28 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
         pitch_x: float,
         group: str,
     ) -> List[DeviceInstance]:
-        uw, _ = mos_unit_footprint(pdk, kind, fw_um, l_um, nf)
-        n = len(specs)
-        insts: List[DeviceInstance] = []
-        for idx, (uname, member, role, is_dum, nets) in enumerate(specs):
-            cx = (idx - 0.5 * (n - 1)) * pitch_x
-            x0 = pdk.snap(cx - 0.5 * uw)
-            inst = add_mos_unit(
-                cell=cell,
-                pdk=pdk,
-                name=uname,
-                kind=kind,
-                x0=x0,
-                y0=pdk.snap(y0),
-                fw_um=fw_um,
-                l_um=l_um,
-                nf=nf,
-                nets=nets,
-                is_dummy=is_dum,
-                add_nwell=False,
-                domain="analog",
-                group=group,
-                member="" if is_dum else member,
-                orientation="R0",
-                gate_side="top",
-                device_role=role,
-            )
-            insts.append(inst)
-        return insts
+        # Use cross-instance S/D sharing (place_abutted_mos_strip) for compact continuous active islands!
+        strip_specs = [
+            {"name": uname, "member": "" if is_dum else member, "device_role": role, "is_dummy": is_dum, "nets": nets}
+            for (uname, member, role, is_dum, nets) in specs
+        ]
+        res = place_abutted_mos_strip(
+            cell=cell,
+            pdk=pdk,
+            group_name=group,
+            kind=kind,
+            specs=strip_specs,
+            center_x=0.0,
+            y0=y0,
+            fw_um=fw_um,
+            l_um=l_um,
+            nf_per_unit=nf,
+            gate_side="top",
+            break_gap_um=0.54,
+            domain="analog",
+            orientation="R0",
+        )
+        return res["instances"]
 
     dum_n = {"S": "AVSS", "D": "AVSS", "G": "AVSS", "B": "AVSS"}
     dum_p = {"S": "AVDD", "D": "AVDD", "G": "AVDD", "B": "AVDD"}
@@ -332,7 +328,7 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
         [("M6_dL", "", "TRUE_DUMMY", True, dum_n)]
         + [(f"M6_u{i}", "M6", "ACTIVE", False, m6_nets) for i in range(6)]
         + [("M6_dR", "", "TRUE_DUMMY", True, dum_n)],
-        kind="nmos", y0=4.20, fw_um=4.50, l_um=0.60, nf=2, pitch_x=3.50, group="STAGE2_M6",
+        kind="nmos", y0=3.80, fw_um=4.50, l_um=0.60, nf=2, pitch_x=3.50, group="STAGE2_M6",
     )
 
     # Row 2: M3/M4 ABBA Active Load Mirror (2+2 active + 2 dummies)
@@ -347,7 +343,7 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
             ("M3_u1", "M3", "ACTIVE", False, m3_nets),
             ("M34_dR", "", "TRUE_DUMMY", True, dum_n),
         ],
-        kind="nmos", y0=12.60, fw_um=3.00, l_um=0.80, nf=2, pitch_x=4.40, group="M3_M4_LOAD",
+        kind="nmos", y0=11.60, fw_um=3.00, l_um=0.80, nf=2, pitch_x=4.40, group="M3_M4_LOAD",
     )
     cell.matching_groups.append(
         MatchingGroup(
@@ -361,7 +357,7 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
     )
 
     # Mid Isolation Zone: Center Nulling Resistor Rz (rpposab_ckt w=2.0u l=10.0u, horizontal R90 on X=0)
-    rz_y0, rz_y1 = 20.60, 22.60
+    rz_y0, rz_y1 = 19.20, 21.20
     rz_x0, rz_x1 = -5.60, 5.60
     head = 0.60
     cell.add_rect("POLY", rz_x0, rz_y0, rz_x1, rz_y1, net="VMID", role="device")
@@ -404,7 +400,7 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
             ("M1_u1", "M1", "ACTIVE", False, m1_nets),
             ("DP_d0R", "", "TRUE_DUMMY", True, dum_p),
         ],
-        kind="pmos", y0=25.40, fw_um=5.50, l_um=0.60, nf=2, pitch_x=4.40, group="M1_M2_QUAD",
+        kind="pmos", y0=24.00, fw_um=5.50, l_um=0.60, nf=2, pitch_x=4.40, group="M1_M2_QUAD",
     )
     r4 = place_row(
         [
@@ -415,7 +411,7 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
             ("M2_u3", "M2", "ACTIVE", False, m2_nets),
             ("DP_d1R", "", "TRUE_DUMMY", True, dum_p),
         ],
-        kind="pmos", y0=36.00, fw_um=5.50, l_um=0.60, nf=2, pitch_x=4.40, group="M1_M2_QUAD",
+        kind="pmos", y0=34.20, fw_um=5.50, l_um=0.60, nf=2, pitch_x=4.40, group="M1_M2_QUAD",
     )
 
     # Row 5: Unified 1:2:6 PMOS Bias + Tail + Load Common-Centroid Row (D-M7-M7-M5-M7-MB0-M7-M5-M7-M7-D)
@@ -437,22 +433,29 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
             ("M7_u5",  "M7",  "ACTIVE", False, m7_nets),
             ("M7_dR", "", "TRUE_DUMMY", True, dum_p),
         ],
-        kind="pmos", y0=46.80, fw_um=4.50, l_um=0.80, nf=2, pitch_x=3.55, group="MIRROR_IBIAS_IN",
+        kind="pmos", y0=44.60, fw_um=4.50, l_um=0.80, nf=2, pitch_x=3.55, group="MIRROR_IBIAS_IN",
     )
     # Keep M5_dL/M5_dR dummies cleanly flanking outer ends of Row 4/5 or as Row 5 outer symmetry caps (already 2 dummies M7_dL/M7_dR)
     r6 = r5  # unified single bias/load row!
 
-    # Two isolated symmetric N-Wells (DP quiet well + unified 1:2:6 Bias/Load well) -> 0.000um WPE asymmetry on BOTH!
+    # Two isolated symmetric N-Wells (DP quiet well + unified 1:2:6 Bias/Load well) + contacted N+ Well Taps!
     all_pmos = r3 + r4 + r5
     nw_x0 = pdk.snap(min(u.x0 for u in all_pmos) - 0.80)
     nw_x1 = pdk.snap(max(u.x1 for u in all_pmos) + 0.80)
     nw_dp_y0 = pdk.snap(min(u.y0 for u in r3) - 0.70)
     nw_dp_y1 = pdk.snap(max(u.y1 for u in r4) + 0.70)
     nw_bi_y0 = pdk.snap(min(u.y0 for u in r5) - 0.70)
-    nw_bi_y1 = pdk.snap(max(u.y1 for u in r5) + 0.70)
+    nw_bi_y1 = pdk.snap(max(u.y1 for u in r5) + 1.45)
     nw_y0, nw_y1 = nw_dp_y0, nw_bi_y1
     cell.add_rect("NW", nw_x0, nw_dp_y0, nw_x1, nw_dp_y1, net="AVDD", role="well")
     cell.add_rect("NW", nw_x0, nw_bi_y0, nw_x1, nw_bi_y1, net="AVDD", role="well")
+    # Contacted N+ Well Taps inside BOTH N-wells (flanking DP sides + compact top bar in Bias well) tied to M1 AVDD buses!
+    dp_tap_x0_l, dp_tap_x1_l = pdk.snap(nw_x0 + 0.45), pdk.snap(nw_x0 + 1.15)
+    dp_tap_x0_r, dp_tap_x1_r = pdk.snap(nw_x1 - 1.15), pdk.snap(nw_x1 - 0.45)
+    add_well_tap_strip(cell, pdk, dp_tap_x0_l, pdk.snap(nw_dp_y0 + 0.50), dp_tap_x1_l, pdk.snap(nw_dp_y1 - 0.50), net="AVDD", kind="NW")
+    add_well_tap_strip(cell, pdk, dp_tap_x0_r, pdk.snap(nw_dp_y0 + 0.50), dp_tap_x1_r, pdk.snap(nw_dp_y1 - 0.50), net="AVDD", kind="NW")
+    bi_tap_y0, bi_tap_y1 = pdk.snap(max(u.y1 for u in r5) + 0.52), pdk.snap(max(u.y1 for u in r5) + 1.02)
+    add_well_tap_strip(cell, pdk, pdk.snap(nw_x0 + 0.50), bi_tap_y0, pdk.snap(nw_x1 - 0.50), bi_tap_y1, net="AVDD", kind="NW")
 
     cell.matching_groups.append(
         MatchingGroup(
@@ -517,15 +520,15 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
     # 2. TWIN SYMMETRIC MIM20 WINGS (4 x mim2_ckt w=8u l=18u = ~1.15 pF)
     #    PLUS (M6 top plate) = VCOMP, MINUS (M5 bottom plate) = VOUT
     # =========================================================================
-    x_vdd_bus = pdk.snap(nw_x1 + 0.85)
-    x_vcomp_l = pdk.snap(-x_vdd_bus - 2.30)
-    x_vcomp_r = pdk.snap(x_vdd_bus + 2.30)
+    x_vdd_bus = pdk.snap(nw_x1 + 0.75)
+    x_vcomp_l = pdk.snap(-x_vdd_bus - 1.90)
+    x_vcomp_r = pdk.snap(x_vdd_bus + 1.90)
     mim_w, mim_l = 8.0, 18.0
     mim_m = 1.20
     plate_w = pdk.snap(mim_w + 2.0 * mim_m)   # 10.40 um
     plate_h = pdk.snap(mim_l + 2.0 * mim_m)   # 20.40 um
-    wing_gap_y = 4.60
-    y_bot_wing0 = 4.60
+    wing_gap_y = 3.20
+    y_bot_wing0 = 4.20
     y_top_wing0 = pdk.snap(y_bot_wing0 + plate_h + wing_gap_y)
 
     def add_mim_unit(cname: str, px0: float, py0: float, tap_x: float, tap_y: float) -> DeviceInstance:
@@ -554,9 +557,9 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
         cell.devices.append(inst)
         return inst
 
-    wl_x1 = pdk.snap(x_vcomp_l - 2.30)
+    wl_x1 = pdk.snap(x_vcomp_l - 1.85)
     wl_x0 = pdk.snap(wl_x1 - plate_w)
-    wr_x0 = pdk.snap(x_vcomp_r + 2.30)
+    wr_x0 = pdk.snap(x_vcomp_r + 1.85)
     wr_x1 = pdk.snap(wr_x0 + plate_w)
     y_pbot = pdk.snap(y_bot_wing0 + mim_m + 2.00)
     y_ptop = pdk.snap(y_top_wing0 + plate_h - mim_m - 2.00)
@@ -605,17 +608,18 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
     add_wire_v(cell, pdk, "M2", 0.0, pdk.snap(d_mb0_y) - 0.20, g5_y + 0.20, 0.36, net="IBIAS_IN")
     add_via_stack(cell, pdk, "M2", "M4", 0.0, g5_y, net="IBIAS_IN", role="signal_critical", min_cuts=2)
 
-    # 3C. VTAIL: M5_u0 (col 3) & M5_u1 (col 7) D -> Row 3 & Row 4 active S bridges
+    # 3C. VTAIL: M5_u0 (col 3) & M5_u1 (col 7) D -> Row 3 & Row 4 active S bridges (tapped on outer VTAIL S fingers!)
     s3_y = pdk.snap(_tc(r3[1].terminals["S"])[1])
     s4_y = pdk.snap(_tc(r4[1].terminals["S"])[1])
     add_wire_h(cell, pdk, "M1", _tc(r3[1].terminals["S"])[0] - 0.25, _tc(r3[4].terminals["S"])[0] + 0.25, s3_y, 0.32, net="VTAIL")
     add_wire_h(cell, pdk, "M1", _tc(r4[1].terminals["S"])[0] - 0.25, _tc(r4[4].terminals["S"])[0] + 0.25, s4_y, 0.32, net="VTAIL")
-    y_tail = pdk.snap(_tc(r5[3].terminals["D"])[1] - 1.50)
-    for xm in (-4.40, 4.40):
-        add_via_stack(cell, pdk, "M1", "M2", xm, s3_y, net="VTAIL", role="signal_critical", min_cuts=2)
-        add_via_stack(cell, pdk, "M1", "M2", xm, s4_y, net="VTAIL", role="signal_critical", min_cuts=2)
+    y_tail = pdk.snap(_tc(r5[3].terminals["D"])[1] - 1.75)
+    x_tail_m2 = pdk.snap(abs(_tc(r3[4].terminals["D"])[0]) + 1.10)  # 4.40 um (exact outer VTAIL S finger!)
+    for xm in (-x_tail_m2, x_tail_m2):
+        add_via_stack(cell, pdk, "M1", "M2", xm, s3_y, net="VTAIL", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+        add_via_stack(cell, pdk, "M1", "M2", xm, s4_y, net="VTAIL", role="signal_critical", min_cuts=2, prefer_horizontal=False)
         add_wire_v(cell, pdk, "M2", xm, s3_y - 0.20, y_tail + 0.20, 0.36, net="VTAIL")
-        add_via_stack(cell, pdk, "M2", "M3", xm, y_tail, net="VTAIL", role="signal_critical", min_cuts=2)
+        add_via_stack(cell, pdk, "M2", "M3", xm, y_tail, net="VTAIL", role="signal_critical", min_cuts=2, prefer_horizontal=False)
     m5_xs = []
     for u_m5 in (r5[3], r5[7]):
         dx, dy = _tc(u_m5.terminals["D"])
@@ -623,49 +627,54 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
         add_via_stack(cell, pdk, "M1", "M2", pdk.snap(dx), pdk.snap(dy), net="VTAIL", role="signal_critical", min_cuts=2)
         add_wire_v(cell, pdk, "M2", pdk.snap(dx), y_tail - 0.20, pdk.snap(dy) + 0.20, 0.36, net="VTAIL")
         add_via_stack(cell, pdk, "M2", "M3", pdk.snap(dx), y_tail, net="VTAIL", role="signal_critical", min_cuts=2)
-    add_wire_h(cell, pdk, "M3", min(-4.80, min(m5_xs) - 0.30), max(4.80, max(m5_xs) + 0.30), y_tail, 0.40, net="VTAIL")
+    add_wire_h(cell, pdk, "M3", min(-x_tail_m2 - 0.30, min(m5_xs) - 0.30), max(x_tail_m2 + 0.30, max(m5_xs) + 0.30), y_tail, 0.40, net="VTAIL")
 
-    # 3D. VINP & VINN: 2x4 Common-Centroid Diff Pair Gates -> strictly mirror-equalized M2/M3 + bilaterally shielded M4!
+    # 3D. VINP & VINN: 100% Equalized 2x4 Diff Pair Gates (1x2 horizontal vias on gate bars -> ZERO M1 drain clash!)
     g3_y = pdk.snap(_tc(r3[1].terminals["G"])[1])
     g4_y = pdk.snap(_tc(r4[1].terminals["G"])[1])
     add_wire_h(cell, pdk, "M1", _tc(r3[2].terminals["G"])[0] - 0.25, _tc(r3[3].terminals["G"])[0] + 0.25, g3_y, 0.30, net="VINP")
     add_wire_h(cell, pdk, "M1", _tc(r4[2].terminals["G"])[0] - 0.25, _tc(r4[3].terminals["G"])[0] + 0.25, g4_y, 0.30, net="VINN")
-    # Center y_trkp and y_trkn symmetrically around midpoint of (g3_y, g4_y) so VINP & VINN have IDENTICAL length, vias & bends!
+    # Put y_trkp & y_trkn symmetrically around midpoint of (g3_y, g4_y) -> IDENTICAL total M2 length (dL < 2%)!
+    # At X=0.00, VINP (R3->y_trkp) is strictly BELOW VINN (y_trkn->R4) -> ZERO overlap!
     y_gmid = 0.5 * (g3_y + g4_y)
-    y_trkp = pdk.snap(y_gmid - 0.65)
-    y_trkn = pdk.snap(y_gmid + 0.65)
-    x_gp = 7.75
-    x_gn = 5.45
-    # VINP (R4 outer at ±7.75 -> M3 y_trkp -> X=0 R3 inner)
+    y_trkp = pdk.snap(y_gmid - 0.70)
+    y_trkn = pdk.snap(y_gmid + 0.70)
+    x_gp = 5.20
+    x_gn = pdk.snap(abs(_tc(r3[4].terminals["G"])[0]))  # exact 3.30 um (100% empty between g3_y and y_trkn!)
+    y_g4_ext = pdk.snap(g4_y + 1.10)
+    y_g3_ext = pdk.snap(g3_y + 0.62)
+    # VINP (R4 outer -> y_g4_ext -> ±5.20 -> M3 y_trkp -> X=0 R3 inner)
     add_wire_h(cell, pdk, "M3", -x_gp - 0.25, x_gp + 0.25, y_trkp, 0.36, net="VINP")
     for u_out, gx in [(r4[1], -x_gp), (r4[4], x_gp)]:
         ux, _ = _tc(u_out.terminals["G"])
-        add_wire_h(cell, pdk, "M1", min(ux, gx) - 0.20, max(ux, gx) + 0.20, g4_y, 0.30, net="VINP")
-        add_via_stack(cell, pdk, "M1", "M2", gx, g4_y, net="VINP", role="signal_critical", min_cuts=2)
-        add_via_stack(cell, pdk, "M2", "M3", gx, y_trkp, net="VINP", role="signal_critical", min_cuts=2)
-        add_wire_v(cell, pdk, "M2", gx, y_trkp - 0.20, g4_y + 0.20, 0.36, net="VINP")
-    add_via_stack(cell, pdk, "M1", "M2", 0.0, g3_y, net="VINP", role="signal_critical", min_cuts=2)
-    add_via_stack(cell, pdk, "M2", "M3", 0.0, y_trkp, net="VINP", role="signal_critical", min_cuts=2)
-    add_wire_v(cell, pdk, "M2", 0.0, g3_y - 0.20, y_trkp + 0.20, 0.36, net="VINP")
+        add_wire_v(cell, pdk, "M1", pdk.snap(ux), g4_y - 0.12, y_g4_ext + 0.15, 0.30, net="VINP")
+        add_wire_h(cell, pdk, "M1", min(pdk.snap(ux), gx) - 0.18, max(pdk.snap(ux), gx) + 0.18, y_g4_ext, 0.30, net="VINP")
+        add_via_stack(cell, pdk, "M1", "M2", gx, y_g4_ext, net="VINP", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+        add_via_stack(cell, pdk, "M2", "M3", gx, y_trkp, net="VINP", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+        add_wire_v(cell, pdk, "M2", gx, y_trkp - 0.20, y_g4_ext + 0.20, 0.36, net="VINP")
+    add_via_stack(cell, pdk, "M1", "M2", 0.0, g3_y, net="VINP", role="signal_critical", min_cuts=2, prefer_horizontal=True)
+    add_via_stack(cell, pdk, "M2", "M3", 0.0, y_trkp, net="VINP", role="signal_critical", min_cuts=2, prefer_horizontal=True)
+    add_wire_v(cell, pdk, "M2", 0.0, g3_y - 0.15, y_trkp + 0.15, 0.36, net="VINP")
 
-    # VINN (R3 outer at ±6.60 -> M3 y_trkn -> X=0 R4 inner, identical segment count & length!)
-    add_wire_h(cell, pdk, "M3", -x_gn - 0.25, x_gn + 0.25, y_trkn, 0.36, net="VINN")
+    # VINN (R3 outer -> y_g3_ext -> ±3.30 -> balanced M3 y_trkn -> X=0 R4 inner; equalized L/C/R & segment count!)
+    add_wire_h(cell, pdk, "M3", -x_gp - 2.40, x_gp + 2.40, y_trkn, 0.36, net="VINN")
     for u_out, gx in [(r3[1], -x_gn), (r3[4], x_gn)]:
         ux, _ = _tc(u_out.terminals["G"])
-        add_wire_h(cell, pdk, "M1", min(ux, gx) - 0.20, max(ux, gx) + 0.20, g3_y, 0.30, net="VINN")
-        add_via_stack(cell, pdk, "M1", "M2", gx, g3_y, net="VINN", role="signal_critical", min_cuts=2)
-        add_via_stack(cell, pdk, "M2", "M3", gx, y_trkn, net="VINN", role="signal_critical", min_cuts=2)
-        add_wire_v(cell, pdk, "M2", gx, g3_y - 0.20, y_trkn + 0.20, 0.36, net="VINN")
-    add_via_stack(cell, pdk, "M1", "M2", 0.0, g4_y, net="VINN", role="signal_critical", min_cuts=2)
-    add_via_stack(cell, pdk, "M2", "M3", 0.0, y_trkn, net="VINN", role="signal_critical", min_cuts=2)
-    add_wire_v(cell, pdk, "M2", 0.0, y_trkn - 0.20, g4_y + 0.20, 0.36, net="VINN")
+        add_wire_v(cell, pdk, "M1", pdk.snap(ux), g3_y - 0.12, y_g3_ext + 0.15, 0.30, net="VINN")
+        add_wire_h(cell, pdk, "M1", pdk.snap(ux) - 0.45, pdk.snap(ux) + 0.45, y_g3_ext, 0.30, net="VINN")
+        add_via_stack(cell, pdk, "M1", "M2", gx, y_g3_ext, net="VINN", role="signal_critical", min_cuts=2, prefer_horizontal=True)
+        add_via_stack(cell, pdk, "M2", "M3", gx, y_trkn, net="VINN", role="signal_critical", min_cuts=2, prefer_horizontal=True)
+        add_wire_v(cell, pdk, "M2", gx, y_g3_ext - 0.15, y_trkn + 0.15, 0.36, net="VINN")
+    add_via_stack(cell, pdk, "M1", "M2", 0.0, g4_y, net="VINN", role="signal_critical", min_cuts=2, prefer_horizontal=True)
+    add_via_stack(cell, pdk, "M2", "M3", 0.0, y_trkn, net="VINN", role="signal_critical", min_cuts=2, prefer_horizontal=True)
+    add_wire_v(cell, pdk, "M2", 0.0, y_trkn - 0.15, g4_y + 0.15, 0.36, net="VINN")
 
-    # Matched M4 vertical differential spines (-3.00 VINP, +3.00 VINN) + true bilateral AVSS shields at ±1.80 & ±4.20 (1.20um on EACH side!)
-    add_via_stack(cell, pdk, "M3", "M4", -3.00, y_trkp, net="VINP", role="signal_critical", min_cuts=2)
-    add_via_stack(cell, pdk, "M3", "M4",  3.00, y_trkn, net="VINN", role="signal_critical", min_cuts=2)
-    add_wire_v(cell, pdk, "M4", -3.00, 0.80, y_trkp + 0.25, 0.40, net="VINP", role="diff")
-    add_wire_v(cell, pdk, "M4",  3.00, 0.80, y_trkn + 0.25, 0.40, net="VINN", role="diff")
-    for xs in (-4.20, -1.80, 1.80, 4.20):
+    # Matched M4 vertical differential spines (-2.20 VINP, +2.20 VINN) + true bilateral AVSS shields at ±1.10 & ±3.30!
+    add_via_stack(cell, pdk, "M3", "M4", -2.20, y_trkp, net="VINP", role="signal_critical", min_cuts=2)
+    add_via_stack(cell, pdk, "M3", "M4",  2.20, y_trkn, net="VINN", role="signal_critical", min_cuts=2)
+    add_wire_v(cell, pdk, "M4", -2.20, 0.80, y_trkp + 0.25, 0.40, net="VINP", role="diff")
+    add_wire_v(cell, pdk, "M4",  2.20, 0.80, y_trkn + 0.25, 0.40, net="VINN", role="diff")
+    for xs in (-3.30, -1.10, 1.10, 3.30):
         add_wire_v(cell, pdk, "M4", xs, 0.80, y_trkn + 0.40, 0.36, net="AVSS", role="shield")
 
     cell.diff_pairs.append(
@@ -678,7 +687,7 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
         )
     )
 
-    # 3E. VN_MIR & VMID (Zero-overlap M2 lanes & >=1.30um M3 pitch)
+    # 3E. VN_MIR & VMID (Harmonic zero-overlap M2 lanes with narrow 2x1 vertical vias!)
     y_d4 = pdk.snap(_tc(r4[1].terminals["D"])[1])
     y_d3 = pdk.snap(_tc(r3[1].terminals["D"])[1])
     y_mir = pdk.snap(y_d3 - 1.35)
@@ -688,62 +697,66 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
     y_mir2 = pdk.snap(g2_y + 1.05)
     g1_y = pdk.snap(_tc(r1[1].terminals["G"])[1])
 
-    # R4 VN_MIR (cols 2,3) -> M3 at y_d4 -> M2 drop at ±1.15 -> y_mir M3
+    # R4 VN_MIR (cols 2,3 at ±1.10) -> M3 at y_d4 -> M2 drop at ±2.20 (narrow 2x1 vias -> 0.62um clear of ±3.30!) -> y_mir M3
     x4_2, _ = _tc(r4[2].terminals["D"])
     x4_3, _ = _tc(r4[3].terminals["D"])
-    add_wire_h(cell, pdk, "M3", pdk.snap(x4_2) - 0.25, pdk.snap(x4_3) + 0.25, y_d4, 0.36, net="VN_MIR")
+    add_wire_h(cell, pdk, "M3", -2.40, 2.40, y_d4, 0.36, net="VN_MIR")
     for xd in (pdk.snap(x4_2), pdk.snap(x4_3)):
-        add_via_stack(cell, pdk, "M1", "M3", xd, y_d4, net="VN_MIR", role="signal_critical", min_cuts=2)
-    for xd in (-1.15, 1.15):
-        add_via_stack(cell, pdk, "M2", "M3", xd, y_d4, net="VN_MIR", role="signal_critical", min_cuts=2)
-        add_via_stack(cell, pdk, "M2", "M3", xd, y_mir, net="VN_MIR", role="signal_critical", min_cuts=2)
+        add_via_stack(cell, pdk, "M1", "M3", xd, y_d4, net="VN_MIR", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+    for xd in (-2.20, 2.20):
+        add_via_stack(cell, pdk, "M2", "M3", xd, y_d4, net="VN_MIR", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+        add_via_stack(cell, pdk, "M2", "M3", xd, y_mir, net="VN_MIR", role="signal_critical", min_cuts=2, prefer_horizontal=False)
         add_wire_v(cell, pdk, "M2", xd, y_mir - 0.20, y_d4 + 0.20, 0.36, net="VN_MIR")
 
-    # R3 VN_MIR (cols 1,4) -> y_mir M3 -> M2 drop at ±9.00 (outside Rz!) -> y_mir2 M3 -> Row 2 M3/M4 G & M3 D
-    add_wire_h(cell, pdk, "M3", -9.25, 9.25, y_mir, 0.36, net="VN_MIR")
+    # R3 VN_MIR (cols 1,4 at ±3.30) -> y_mir M3 -> M2 drop at ±7.80 (outside Rz!) -> y_mir2 M3 -> Row 2 M3/M4 G & M3 D
+    add_wire_h(cell, pdk, "M3", -8.05, 8.05, y_mir, 0.36, net="VN_MIR")
     for u_m1 in (r3[1], r3[4]):
         xd = pdk.snap(_tc(u_m1.terminals["D"])[0])
-        add_via_stack(cell, pdk, "M1", "M2", xd, y_d3, net="VN_MIR", role="signal_critical", min_cuts=2)
-        add_via_stack(cell, pdk, "M2", "M3", xd, y_mir, net="VN_MIR", role="signal_critical", min_cuts=2)
+        add_via_stack(cell, pdk, "M1", "M2", xd, y_d3, net="VN_MIR", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+        add_via_stack(cell, pdk, "M2", "M3", xd, y_mir, net="VN_MIR", role="signal_critical", min_cuts=2, prefer_horizontal=False)
         add_wire_v(cell, pdk, "M2", xd, y_mir - 0.20, y_d3 + 0.20, 0.36, net="VN_MIR")
     add_wire_h(cell, pdk, "M1", _tc(r2[1].terminals["G"])[0] - 0.25, _tc(r2[4].terminals["G"])[0] + 0.25, g2_y, 0.30, net="VN_MIR")
-    add_wire_h(cell, pdk, "M3", -9.25, 9.25, y_mir2, 0.36, net="VN_MIR")
-    for xd in (-9.00, 9.00):
-        add_via_stack(cell, pdk, "M2", "M3", xd, y_mir, net="VN_MIR", role="signal_critical", min_cuts=2)
-        add_via_stack(cell, pdk, "M2", "M3", xd, y_mir2, net="VN_MIR", role="signal_critical", min_cuts=2)
+    add_wire_h(cell, pdk, "M3", -8.05, 8.05, y_mir2, 0.36, net="VN_MIR")
+    for xd in (-7.80, 7.80):
+        add_via_stack(cell, pdk, "M2", "M3", xd, y_mir, net="VN_MIR", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+        add_via_stack(cell, pdk, "M2", "M3", xd, y_mir2, net="VN_MIR", role="signal_critical", min_cuts=2, prefer_horizontal=False)
         add_wire_v(cell, pdk, "M2", xd, y_mir2 - 0.20, y_mir + 0.20, 0.36, net="VN_MIR")
     for u_m3 in (r2[1], r2[4]):
         xd = pdk.snap(_tc(u_m3.terminals["D"])[0])
-        add_via_stack(cell, pdk, "M2", "M3", xd, y_mir2, net="VN_MIR", role="signal_critical", min_cuts=2)
-        add_via_stack(cell, pdk, "M1", "M2", xd, g2_y, net="VN_MIR", role="signal_critical", min_cuts=2)
-        add_via_stack(cell, pdk, "M1", "M2", xd, y_d2, net="VN_MIR", role="signal_critical", min_cuts=2)
+        add_via_stack(cell, pdk, "M2", "M3", xd, y_mir2, net="VN_MIR", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+        add_via_stack(cell, pdk, "M1", "M2", xd, g2_y, net="VN_MIR", role="signal_critical", min_cuts=2, prefer_horizontal=True)
+        add_via_stack(cell, pdk, "M1", "M2", xd, y_d2, net="VN_MIR", role="signal_critical", min_cuts=2, prefer_horizontal=False)
         add_wire_v(cell, pdk, "M2", xd, y_d2 - 0.20, y_mir2 + 0.20, 0.36, net="VN_MIR")
 
-    # R4 VMID (cols 1,4) -> M3 tabs to ±10.20 -> M2 drop to y_mid M3 -> straight down at M4 drain X to Row 2 M4 D & Row 1 M6 G!
+    # R4 VMID (cols 1,4 at ±3.30, narrow 2x1 vias -> 0.62um clear of ±2.20!) -> M3 tabs to ±6.60 -> M2 drop to y_mid M3
     x4_1, _ = _tc(r4[1].terminals["D"])
     x4_4, _ = _tc(r4[4].terminals["D"])
-    add_wire_h(cell, pdk, "M3", -10.45, pdk.snap(x4_1) + 0.25, y_d4, 0.36, net="VMID")
-    add_wire_h(cell, pdk, "M3", pdk.snap(x4_4) - 0.25, 10.45, y_d4, 0.36, net="VMID")
-    add_wire_h(cell, pdk, "M3", -10.45, 10.45, y_mid, 0.36, net="VMID")
+    add_wire_h(cell, pdk, "M3", -6.85, pdk.snap(x4_1) + 0.20, y_d4, 0.36, net="VMID")
+    add_wire_h(cell, pdk, "M3", pdk.snap(x4_4) - 0.20, 6.85, y_d4, 0.36, net="VMID")
+    add_wire_h(cell, pdk, "M3", -6.85, 6.85, y_mid, 0.36, net="VMID")
     for xd in (pdk.snap(x4_1), pdk.snap(x4_4)):
-        add_via_stack(cell, pdk, "M1", "M3", xd, y_d4, net="VMID", role="signal_critical", min_cuts=2)
-    for xd in (-10.20, 10.20):
-        add_via_stack(cell, pdk, "M2", "M3", xd, y_d4, net="VMID", role="signal_critical", min_cuts=2)
-        add_via_stack(cell, pdk, "M2", "M3", xd, y_mid, net="VMID", role="signal_critical", min_cuts=2)
+        add_via_stack(cell, pdk, "M1", "M3", xd, y_d4, net="VMID", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+    for xd in (-6.60, 6.60):
+        add_via_stack(cell, pdk, "M2", "M3", xd, y_d4, net="VMID", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+        add_via_stack(cell, pdk, "M2", "M3", xd, y_mid, net="VMID", role="signal_critical", min_cuts=2, prefer_horizontal=False)
         add_wire_v(cell, pdk, "M2", xd, y_mid - 0.20, y_d4 + 0.20, 0.36, net="VMID")
+    xm4_r = pdk.snap(_tc(r2[3].terminals["D"])[0])
+    # Jog R3 VMID (±1.10) cleanly to M4 drain lane (±1.30) above y_mid -> shares ONE clean V2 at ±1.30, y_mid!
+    y_jog = pdk.snap(y_d3 - 0.70)
     for u_m2 in (r3[2], r3[3]):
         xd = pdk.snap(_tc(u_m2.terminals["D"])[0])
-        add_via_stack(cell, pdk, "M1", "M2", xd, y_d3, net="VMID", role="signal_critical", min_cuts=2)
-        add_via_stack(cell, pdk, "M2", "M3", xd, y_mid, net="VMID", role="signal_critical", min_cuts=2)
-        add_wire_v(cell, pdk, "M2", xd, y_mid - 0.20, y_d3 + 0.20, 0.36, net="VMID")
+        xt = -xm4_r if xd < 0.0 else xm4_r
+        add_via_stack(cell, pdk, "M1", "M2", xd, y_d3, net="VMID", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+        add_wire_v(cell, pdk, "M2", xd, y_jog - 0.18, y_d3 + 0.20, 0.36, net="VMID")
+        add_wire_h(cell, pdk, "M2", min(xd, xt) - 0.18, max(xd, xt) + 0.18, y_jog, 0.36, net="VMID")
+        add_wire_v(cell, pdk, "M2", xt, y_mid - 0.20, y_jog + 0.18, 0.36, net="VMID")
     add_wire_h(cell, pdk, "M1", _tc(r1[1].terminals["G"])[0] - 0.25, _tc(r1[6].terminals["G"])[0] + 0.25, g1_y, 0.30, net="VMID")
-    xm4_r = pdk.snap(_tc(r2[3].terminals["D"])[0])
     for u_m4 in (r2[2], r2[3]):
         xd = pdk.snap(_tc(u_m4.terminals["D"])[0])
-        add_via_stack(cell, pdk, "M2", "M3", xd, y_mid, net="VMID", role="signal_critical", min_cuts=2)
-        add_via_stack(cell, pdk, "M1", "M2", xd, y_d2, net="VMID", role="signal_critical", min_cuts=2)
-        add_via_stack(cell, pdk, "M1", "M2", xd, g1_y, net="VMID", role="signal_critical", min_cuts=2)
-        add_wire_v(cell, pdk, "M2", xd, g1_y - 0.20, y_mid + 0.20, 0.36, net="VMID")
+        add_via_stack(cell, pdk, "M2", "M3", xd, y_mid, net="VMID", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+        add_via_stack(cell, pdk, "M1", "M2", xd, y_d2, net="VMID", role="signal_critical", min_cuts=2, prefer_horizontal=False)
+        add_via_stack(cell, pdk, "M1", "M2", xd, g1_y, net="VMID", role="signal_critical", min_cuts=2, prefer_horizontal=True)
+        add_wire_v(cell, pdk, "M2", xd, g1_y - 0.15, y_mid + 0.20, 0.36, net="VMID")
 
     # Rz PLUS (VMID, right) & MINUS (VCOMP, left) -> cleanly separated M3 tracks (1.70um pitch -> >0.90um clear gap!)
     y_rz_p = pdk.snap(rz_yc + 0.85)
@@ -794,9 +807,10 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
     # =========================================================================
     # 4. CORE-CONFINED SUPPLY BUSES + DOUBLE GUARD RING + POWER RAILS + PINS
     # =========================================================================
-    # AVDD side buses inside NW height (w=0.42um EM-safe for 0.40mA & >=0.255um clear of D!)
+    # AVDD side buses inside NW height + tie N+ well tap strips directly into side AVDD buses
     for vx in (-x_vdd_bus, x_vdd_bus):
         add_wire_v(cell, pdk, "M1", vx, nw_y0 + 0.40, nw_y1 - 0.40, 0.64, net="AVDD", role="power")
+    add_wire_h(cell, pdk, "M1", -x_vdd_bus - 0.30, x_vdd_bus + 0.30, pdk.snap(0.5 * (bi_tap_y0 + bi_tap_y1)), 0.60, net="AVDD", role="power")
     sy5 = pdk.snap(_tc(r5[0].terminals["S"])[1])
     add_wire_h(cell, pdk, "M1", -x_vdd_bus - 0.30, x_vdd_bus + 0.30, sy5, 0.42, net="AVDD", role="power")
     for rg in (r3, r4):
@@ -833,7 +847,7 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
         add_wire_v(cell, pdk, "M1", vx, y_psub_bot, 2.00, 0.64, net="AVSS", role="power")
         add_via_stack(cell, pdk, "M1", "M3", vx, y_psub_bot, net="AVSS", role="power", min_cuts=4)
         add_wire_v(cell, pdk, "M3", vx, y_vss_rail - 0.50, y_psub_bot + 0.40, 0.90, net="AVSS", role="power")
-    for xs in (-4.20, -1.80, 1.80, 4.20):
+    for xs in (-3.30, -1.10, 1.10, 3.30):
         add_wire_v(cell, pdk, "M4", xs, y_vss_rail - 0.40, 1.20, 0.36, net="AVSS", role="shield")
         add_via_stack(cell, pdk, "M3", "M4", xs, y_vss_rail, net="AVSS", role="power", min_cuts=4)
 
@@ -848,15 +862,15 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
     y_top_pin = pdk.snap(y_vdd_rail + 0.80)
     y_bot_pin = pdk.snap(y_vss_rail - 0.80)
     add_wire_v(cell, pdk, "M4", 0.0, g6_y, y_top_pin, 0.40, net="IBIAS_IN")
-    add_wire_v(cell, pdk, "M4", -3.00, y_bot_pin, 1.20, 0.40, net="VINP", role="diff")
-    add_wire_v(cell, pdk, "M4",  3.00, y_bot_pin, 1.20, 0.40, net="VINN", role="diff")
+    add_wire_v(cell, pdk, "M4", -2.20, y_bot_pin, 1.20, 0.40, net="VINP", role="diff")
+    add_wire_v(cell, pdk, "M4",  2.20, y_bot_pin, 1.20, 0.40, net="VINN", role="diff")
     add_wire_v(cell, pdk, "M4", x_vout_r, y_bot_pin, y_d1, 0.72, net="VOUT")
 
     # Top-level Pins (6 ports matching CDL 1:1)
     cell.add_pin("IBIAS_IN", "M4", -0.35, y_top_pin - 0.80,  0.35, y_top_pin, direction="input")
     cell.add_pin("AVDD",     "M3", 14.00, y_vdd_rail - 0.60, 18.00, y_vdd_rail + 0.60, direction="inout")
-    cell.add_pin("VINP",     "M4", -3.30, y_bot_pin, -2.70, y_bot_pin + 0.80, direction="input")
-    cell.add_pin("VINN",     "M4",  2.70, y_bot_pin,  3.30, y_bot_pin + 0.80, direction="input")
+    cell.add_pin("VINP",     "M4", -2.50, y_bot_pin, -1.90, y_bot_pin + 0.80, direction="input")
+    cell.add_pin("VINN",     "M4",  1.90, y_bot_pin,  2.50, y_bot_pin + 0.80, direction="input")
     cell.add_pin("VOUT",     "M4", x_vout_r - 0.40, y_bot_pin, x_vout_r + 0.40, y_bot_pin + 0.80, direction="output")
     cell.add_pin("AVSS",     "M3", -18.00, y_vss_rail - 0.60, -14.00, y_vss_rail + 0.60, direction="inout")
 

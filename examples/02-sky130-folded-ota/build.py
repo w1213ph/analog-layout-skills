@@ -25,6 +25,7 @@ from als.primitives import (
     add_mos_unit,
     add_via_array,
     add_via_stack,
+    add_well_tap_strip,
     mos_unit_footprint,
     place_abba_pair,
     place_guard_ring,
@@ -187,8 +188,13 @@ def build_folded_ota(pdk_path: Path | None = None) -> LayoutCell:
         gate_side="bottom",
     )
     tail_grp_bb = BBox(tail_dl.x0, tail_dl.y0, tail_dr.x1, tail_dr.y1)
-    nw_tail = tail_grp_bb.expand(0.52)
+    nw_tail = BBox(tail_grp_bb.x0 - 0.52, tail_grp_bb.y0 - 0.52, tail_grp_bb.x1 + 0.52, tail_grp_bb.y1 + 1.30)
     cell.add_rect("NW", nw_tail.x0, nw_tail.y0, nw_tail.x1, nw_tail.y1, net="AVDD", role="device")
+    # Symmetrically bridge nw_in and nw_tail into one shared AVDD N-well island (>= 0.84um min width!) & add contacted top N+ well tap strip!
+    cell.add_rect("NW", min(nw_in.x0, nw_tail.x0), pdk.snap(nw_in.y1 - 0.30), max(nw_in.x1, nw_tail.x1), pdk.snap(nw_tail.y0 + 0.30), net="AVDD", role="device")
+    ntap_y0 = pdk.snap(tail_inst.y1 + 0.52)
+    ntap_y1 = pdk.snap(ntap_y0 + 0.44)
+    add_well_tap_strip(cell, pdk, pdk.snap(tail_dl.x0 + 0.20), ntap_y0, pdk.snap(tail_dr.x1 - 0.20), ntap_y1, net="AVDD", kind="NW")
     cell.macros.append(MacroBox(name="PMOS_TAIL_SRC", x0=tail_grp_bb.x0, y0=tail_grp_bb.y0, x1=tail_grp_bb.x1, y1=tail_grp_bb.y1, domain="analog"))
     cell.thermal_sources.append(ThermalSource(name="TAIL_CURRENT_STAGE", x0=tail_inst.x0, y0=tail_inst.y0, x1=tail_inst.x1, y1=tail_inst.y1, power_mW=1.8))
 
@@ -259,9 +265,10 @@ def build_folded_ota(pdk_path: Path | None = None) -> LayoutCell:
         add_via_array(cell, pdk, "V1", pdk.snap(sx0 + 0.18), r1_s_y, rows=1, cols=2, net="AVSS", role="device")
         add_via_array(cell, pdk, "V1", pdk.snap(sx1 - 0.18), r1_s_y, rows=1, cols=2, net="AVSS", role="device")
 
-    # AVDD top rail on M4 over upper half of tail source (stays strictly >= 1.2um above bottom VBP gate!)
-    avdd_rail_y = pdk.snap(tail_inst.y1 + 0.35)
+    # AVDD top rail on M4 directly over top N+ well tap strip (ties BOTH tail sources AND shared N-well to AVDD!)
+    avdd_rail_y = pdk.snap(0.5 * (ntap_y0 + ntap_y1))
     add_power_rail(cell, pdk, "M4", gr_ob.x0, gr_ob.x1, avdd_rail_y, net="AVDD", i_rms_mA=2.5, min_width_um=1.00)
+    add_via_stack(cell, pdk, "M1", "M4", axis_x, avdd_rail_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=1.2)
     # Tap tail source from its outer/left/right source fingers near the TOP of tail_inst (far away from bottom VBP gate!)
     t_sy_top = pdk.snap(tail_inst.y1 - 0.65)
     t_s_left = pdk.snap(tail_inst.terminals["S"][0] + 0.15)

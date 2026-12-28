@@ -279,12 +279,20 @@ def parse_calibre_erc_summary(
     }
 
 
-def parse_calibre_lvs_report(report_path: str | Path, top_cell: str) -> Dict[str, Any]:
-    """Strictly parse a Mentor Calibre LVS report and verify top-cell CORRECT match without fatal tags."""
+def parse_calibre_lvs_report(
+    report_path: str | Path,
+    top_cell: str,
+    source_top_cell: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Strictly parse a Mentor Calibre LVS report and verify top-cell CORRECT match without fatal tags.
+
+    Supports versioned layout revisions (e.g. `top_cell="ota_rev4"` vs golden schematic `source_top_cell="ota"`).
+    """
     p = Path(report_path)
     text = p.read_text(encoding="utf-8", errors="replace")
+    src_cell = source_top_cell or top_cell
 
-    cell_ok = bool(re.search(rf"(?im)^\s*CORRECT\s+{re.escape(top_cell)}\s+{re.escape(top_cell)}\s*$", text))
+    cell_ok = bool(re.search(rf"(?im)^\s*CORRECT\s+{re.escape(top_cell)}\s+{re.escape(src_cell)}\s*$", text))
     has_bad = bool(re.search(r"\b(?:INCORRECT|NOT COMPARED|ABORTED)\b", text, re.I))
     clean = cell_ok and not has_bad
 
@@ -297,6 +305,7 @@ def parse_calibre_lvs_report(report_path: str | Path, top_cell: str) -> Dict[str
         "path": str(p.resolve()),
         "sha256": sha256_file(p),
         "top_cell": top_cell,
+        "source_top_cell": src_cell,
         "status": "PASS" if clean else "FAIL",
         "clean": clean,
         "ports_layout_source": [int(ports_m.group(1)), int(ports_m.group(2))] if ports_m else None,
@@ -334,6 +343,7 @@ def parse_calibre_xrc_logs(
 def build_external_signoff_ledger(
     layout_json_path: str | Path,
     top_cell: str,
+    source_top_cell: Optional[str] = None,
     drc_summary_path: Optional[str | Path] = None,
     lvs_report_path: Optional[str | Path] = None,
     antenna_summary_path: Optional[str | Path] = None,
@@ -348,6 +358,7 @@ def build_external_signoff_ledger(
 ) -> Dict[str, Any]:
     """Build a SHA-256-bound `external_signoff.json` with independent DRC/LVS/ERC/Antenna/Density/PEX stages."""
     cell = LayoutCell.load_json(layout_json_path)
+    src_cell = source_top_cell or top_cell
     evidence: Dict[str, Any] = {}
     gds_sha = sha256_file(gds_path) if gds_path else None
 
@@ -362,7 +373,7 @@ def build_external_signoff_ledger(
 
     lvs_state = "NOT RUN"
     if lvs_report_path:
-        lres = parse_calibre_lvs_report(lvs_report_path, top_cell=top_cell)
+        lres = parse_calibre_lvs_report(lvs_report_path, top_cell=top_cell, source_top_cell=src_cell)
         if gds_sha:
             lres["gds_sha256"] = gds_sha
         evidence["calibre_lvs"] = lres
@@ -410,6 +421,7 @@ def build_external_signoff_ledger(
     ledger: Dict[str, Any] = {
         "bound_layout_sha256": cell.sha256(),
         "top_cell": top_cell,
+        "source_top_cell": src_cell,
         "stages": {
             "Foundry DRC (Magic / Calibre)": drc_state,
             "Foundry LVS (Netgen / Calibre)": lvs_state,
