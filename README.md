@@ -1,119 +1,140 @@
-# analog-layout-skills
+# Analog Layout Skills
 
-**让模拟 IC 新手 + AI Agent 也能画出高密度、可流片、不爆雷的模拟与混合信号版图。**
+**AI-assisted analog and mixed-signal IC layout generation, verification, and design review.**
 
-> 很多 AI 画版图工具只给 Agent 一支“画笔”（如 MCP 画矩形），却不给“流片工程纪律”——结果画出的版图往往面积虚胖 3~5 倍、漏掉双通孔冗余、缺少匹配虚拟器件与保护环，甚至用简化检查掩盖真实流片隐患（正如清华/ETH *BeyondDRC* 论文所揭示：**94.5%** 过了基本 DRC/LVS 的 Agent 版图仍会在流片物理体检上翻车）。
->
-> `analog-layout-skills` 把 **真实流片版图规范（P0→P4 优先级）+ 高密度网格化参数原语引擎 + 六重自动化防爆雷门禁（含 BeyondDRC 5 项物理体检与空白区雷达）+ 双后端（零门槛纯 Python/SKY130 GDSII & 商用 Cadence Virtuoso SKILL）** 打包成开箱即用的 Agent Skills。
+面向模拟与混合信号集成电路的 AI 辅助版图设计工具，支持约束提取、参数化器件排列、层次化布线、GDSII 与 Cadence Virtuoso SKILL（含原生 PDK PCell 实例化）双后端生成，以及几何连通性、匹配、可靠性与寄生风险预检。
 
----
-
-## 一眼看懂：这套系统防哪些“爆雷”？
-
-| 新手 / 普通 AI 最常踩的雷 | 本仓库内置的硬性防爆雷门禁 |
-|---|---|
-| 不规划直接开画，成品松松散散、到处是黑洞 | **前置规划强制门禁**（5 份约束文档 + 至少 2 套 Floorplan 比选）+ **`density_audit` 空白区雷达**（自动定位最大空白矩形，未达利用率目标直接打回） |
-| 只查 DRC/LVS，流片后因单孔开路、EM 烧断、失配过大、差分走线不对称或数模串扰翻车 | **BeyondDRC+ 7 项流片级物理体检自动打分器**：通孔冗余率、EM 电流线宽/通孔、保护环与数模隔离、匹配组 2D 质心（`ΔX/ΔY`）+ 全包 Dummy（LOD/OSE）、WPE 阱边对称、**差分/匹配线全物理镜像对称（`ΔL/ΔC/ΔR/Δvias`）**、**热源中轴对称与天线预警** |
-| 前仿指标很好，后仿一提寄生带宽/PM/SFDR 直接跳水 | **后仿保性能引擎（Gate 5）**：逐层 RC/IR Drop 核算 + 平行串扰 `C_cc` + **高敏节点 0 噪声跨层穿越（0 Crossover）** + 双侧静默屏蔽校验 + 精密无源 **CMP Fill Keepout** 校验 |
-| 让 LLM 直接手算浮点坐标，动辄短路/间距违例 | **网格化参数原语 + 层次化正交布线**：2D ABBA 共质心、自动重指、3D MIM-over-Active 合法叠层、`M1-M3 / M4-M5 / TM1` 分层布线与 `mod-N` 相位防冲突 |
-| 虚假通过（偷改规则、隐藏寄生、只跑 TT 角） | **反虚假通过铁律 + 独立流片审计 Skill**：严格五态标注（`PASS / FAIL / NOT RUN / BLOCKED / N/A`），严禁主设计 Agent 单方面关闭 Critical/High 风险 |
-| 没有 Cadence 许可，小白根本跑不起来 | **双后端架构**：零 Cadence 依赖的开源 **Python GDSII + SVG/PNG 渲染 + SKY130 GitHub Actions (Magic DRC / Netgen LVS)**，与实验室 **Cadence Virtuoso SKILL (`pdk_profile.json` 脱敏适配)** 共用同一套设计 IR |
+项目提供开源 SKY130A 示例与商业 PDK（如 180 nm 射频/模拟/BCD 工艺）的本地私有化适配接口。**内置检查用于版图设计阶段的快速风险筛查（`INTERNAL_CHECK_PASS`），不能替代目标工艺的独立 Foundry 物理验证（DRC / LVS / ERC / Antenna / Density）与分布式 PEX 全角后仿真。**
 
 ---
 
-## 5 分钟零门槛体验（仅需 Python 3.9+，无需 Cadence）
+## 核心架构
 
-克隆仓库后，在本地直接生成 **2D ABBA 共质心电流镜** 和 **Folded-Cascode OTA（含 3D MIM 叠层与隔离阱）** 的真实二进制 `.gds`、高清可视化图、Cadence Virtuoso `.il` 脚本，并执行完整六重防爆雷门禁验收：
+本仓库通过**统一版图中间表示（Layout IR）**将 AI Agent 的工程决策（匹配拓扑、器件折叠、隔离分区、敏感度预算与 Floorplan 取舍）与底层确定性几何计算解耦：
+
+```text
+原理图 / 网表 / 前仿敏感度
+   └─▶ analog-layout-architect   约束提取、器件面积核算、双方案 Floorplan 评审
+         └─▶ analog-layout-builder   网格化参数原语 + 层次化正交/对称/屏蔽布线 ──▶ 统一版图 IR (JSON)
+               ├─▶ Python GDSII 导出器（零外部重型依赖，支持 KLayout / Magic / Netgen）
+               ├─▶ Cadence Virtuoso SKILL 后端（支持 flat 几何与商业 PDK 原生 PCell 实例化）
+               └─▶ analog-layout-verifier    6 项内部门禁 + 3 层签核状态机 + 哈希绑定
+                     └─▶ tapeout-auditor     独立红队审查 + 外部 Foundry DRC/LVS/PEX 闭环
+```
+
+---
+
+## 三层签核状态机（严格区分内部预检与流片签核）
+
+所有验证报告（`signoff_report.json` / `signoff_report.md`）绑定 `layout_sha256`、`gds_sha256` 与 `preview_sha256` 指纹，并将结果明确分为四档：
+
+| 状态级别 | 含义 | 命令行门禁标志 |
+|---|---|---|
+| `FAIL` | 任意内部门禁失败，或存在过期/被篡改的产物与外部签核记录 | — |
+| `INTERNAL_CHECK_PASS` | 内置几何 DRC、Union-Find 几何连通提取、密度/空洞分析、7 项物理风险预筛、寄生/耦合估算及产物绑定全部通过；外部 Foundry 签核尚未完成 | `--strict` |
+| `PHYSICAL_VERIFICATION_PASS` | `INTERNAL_CHECK_PASS` + 已导入与当前 SHA-256 一致的外部 Foundry DRC & LVS `PASS` 记录 | `--require-physical-signoff` |
+| `TAPEOUT_READY` | `PHYSICAL_VERIFICATION_PASS` + 外部 ERC/Antenna/Density、分布式 PEX 全角后仿、独立视觉审查与人工签字全部关闭 | `--require-tapeout-ready` |
+
+> **学术背景说明**：*BeyondDRC*（`arXiv:2612.35410`，清华/ETH）对 30 个 SKY130A 模拟电路的 270 次 Agent 实验表明，尽管前沿模型的基础验证通过率达 86.7%–100%，在通过基础验证的 Agent 版图中仍有 **94.5%** 在至少一项物理压力测试（通孔冗余、电迁移、衬底耦合、工艺梯度、阱边效应）上落后于人工专家（即使排除通孔冗余，仍有 45.9% 在其余四项中至少一项落后）。本仓库的 Gate 4 将上述物理特征与差分走线对称、热源对称、天线长线风险转化为版图构建期的确定性规则预筛，用于在进入耗时 PEX / 电气压力仿真前尽早暴露问题。
+
+---
+
+## 快速开始（Python 3.9+，无需 Cadence 即可运行开源示例）
 
 ```bash
 git clone https://github.com/w1213ph/analog-layout-skills.git
 cd analog-layout-skills
 
-# 1. 运行入门案例：SKY130 2D ABBA 共质心电流镜（输出 GDS + PNG + SKILL + 6重门禁报告）
+# 1. 入门示例：SKY130 2D ABBA 共质心电流镜（输出 GDS + Flat/PCell SKILL + 诊断图 + 验证报告）
 python examples/01-sky130-current-mirror/build.py
 
-# 2. 运行进阶案例：SKY130 全对称 Folded-Cascode OTA（共享 N-Well + 3D MIM 叠层 + 屏蔽高阻线）
+# 2. 进阶示例：SKY130 全对称 Folded-Cascode OTA（共享 N-Well + 3D MIM-over-Active + 屏蔽高阻节点）
 python examples/02-sky130-folded-ota/build.py
 
-# 3. 运行高阶混合信号案例：高密度分段 DAC 架构范式（无缝 Dummy 电阻阵 + 黄金屏蔽脊柱 + 三重护城河数字区）
+# 3. 混合信号示例：高密度分段 DAC 架构（Dummy 填孔电阻阵 + 屏蔽差分通道 + 隔离数字区）
 python examples/03-dense-dac-architecture/build.py
 
-# 4. 运行全量 19 项防爆雷故障注入与双后端单元测试（验证每个违规注入都能被门禁精准拦截！）
+# 4. 运行 18 项故障注入与后端单元测试（验证物理开路、缺孔、短路、端子错连、篡改报告均被拦截）
 python -m unittest discover -s tests -v
 ```
 
-### 开箱即得的渲染效果（全部 0 DRC · BeyondDRC+ 100/100 · 高紧实利用率）
+### 开源 SKY130 示例渲染与实测指标
 
-| 入门：2D ABBA 电流镜（100% 利用率） | 进阶：全对称 Folded-Cascode OTA（98.6% 利用率） |
+> 说明：面积指标明确区分 **Active Area Ratio**（原始 `DIFF+TAP+POLY+MIM` 面积比）、**Device Footprint Ratio**（原始器件与保护环包围盒占比）与 **Effective Occupancy**（考虑合理布线预留后用于空白区定位的有效占用率），不把后者直接等同于 100% 物理硅片占比。
+
+| 示例 | 尺寸 (µm) | Active Area | Device Footprint | Effective Occupancy | Largest Void | 验证级别（内部预检） |
+|---|---|---:|---:|---:|---:|---|
+| 01 · 2D ABBA 电流镜 | `20.63 × 10.67` | 66.0% | 76.8% | 100.0% | 0.0% | `INTERNAL_CHECK_PASS` |
+| 02 · Folded-Cascode OTA | `22.03 × 32.17` | 60.6% | 68.4% | 98.6% | 0.4% | `INTERNAL_CHECK_PASS` |
+| 03 · 混合信号分段 DAC 架构 | `44.51 × 23.56` | 56.5% | 60.6% | 89.6% | 5.0% | `INTERNAL_CHECK_PASS` |
+
+| 01 · 2D ABBA 电流镜 | 02 · 全对称 Folded-Cascode OTA |
 |---|---|
 | ![SKY130 2D ABBA Current Mirror](docs/images/01_current_mirror.png) | ![SKY130 Folded-Cascode OTA](docs/images/02_folded_ota.png) |
 
-**高阶数模混合：高密度分段 DAC 架构范式（92.6% 利用率 · 黄金屏蔽脊柱 · 三重隔离护城河）**
+**03 · 混合信号分段 DAC 参考架构（左侧匹配电阻阵 / 中部屏蔽差分通道 / 右下 3D MIM 模拟核心 / 右上隔离数字区）**
 
 ![SKY130 Dense Mixed-Signal DAC Architecture](docs/images/03_dense_dac_arch.png)
 
-执行完第 1、2 条命令后，打开生成目录里的 `layout_preview.png` 和 `signoff_report.md`，你可以直观看到：
-- 每一层金属、通孔阵列、保护环与虚拟器件的清晰排布；
-- 6 项门禁的逐条定量打分（DRC、端口连通性、面积利用率与最大空白区、BeyondDRC 5 项物理体检、关键线寄生与串扰预算、视觉自检清单）；
-- 同步生成的真实 `.gds`（可直接拖入免费开源的 [KLayout](https://www.klayout.de/) 查看）以及可直接导入 Cadence Virtuoso 的通用 `.il` SKILL 脚本。
+---
+
+## 商业 PDK 与 Cadence Virtuoso 原生 PCell 适配
+
+针对高校与企业实验室的商业工艺（如 180 nm RF / 模拟 / BCD 工艺），仅靠静态层号映射无法覆盖真实的 PCell 语义、识别层、高压孤岛与 Foundry 验证规则。本仓库采用 **原生 Foundry PCell + SKILL 确定性互联 + 外部 Calibre/PEX 签核闭环** 路线：
+
+- **器件层**：通过 `emit_virtuoso_skill(..., mode="pcell")` 与 `backends/virtuoso/analog_lay_lib.il` 中的 `als_pcell_inst()`（底层调用 `dbCreateParamInstByMasterName`）直接实例化目标 PDK 的原生 MOS / RF MOS / 电阻 / MIM / 电感 PCell；
+- **互联与通孔**：金属布线、保护环补强、屏蔽通道、原生 `techFindViaDefByName` 通孔阵与顶层端口由确定性 SKILL 生成；
+- **前仿敏感度闭环**：`als/sensitivity.py` 与 `scripts/budget_from_sensitivity.py` 支持导入前仿节点寄生敏感度（$\partial M_i / \partial P_j$），自动生成分网络 `R / C / C_coup` 预算并在 PEX 后仿完成后对比指标退化；
+- **NDA 保密边界**：公开仓库不包含任何受 NDA 保护的商业 PDK 文件、规则数值或专有网表；本地私有配置必须存放在 `.gitignore` 自动排除的 `profiles/*.local.json` 与 `work/` 目录中。详见 [docs/VIRTUOSO_BRIDGE.md](docs/VIRTUOSO_BRIDGE.md)。
 
 ---
 
-## 给 AI Agent 一句话开始画你的版图
-
-将本仓库放到你的 AI Agent（Claude Code、Codex、Cursor、Windsurf、Antigravity 等）工作区，发给它：
-
-> 请先阅读 `AGENTS.md` 和 `skills/analog-layout-architect/SKILL.md`。这是我的电路网表（或原理图库名/Cell），目标工艺参数见 `profiles/my_pdk.json`（或先用开源 `profiles/sky130A_public.json`）。请严格按五步流片纪律推进：先完成约束提取、器件面积核算和 2 套 Floorplan 方案比选让我确认，再进入参数化版图生成、六重门禁验收和独立流片风险审计。
-
----
-
-## 仓库核心结构
+## 仓库目录
 
 ```text
 analog-layout-skills/
-├── AGENTS.md                          # AI Agent 最高执行宪法（P0→P4 优先级、反虚假通过、严禁盲画）
-├── profiles/                          # PDK 工艺规则契约（零商业机密，换工艺只换 JSON）
-│   ├── pdk_schema.json                # 工艺规则强校验 Schema
-│   ├── sky130A_public.json            # 开源 SkyWater SKY130A 公开设计规则与叠层寄生
-│   └── custom_pdk.template.json       # 高校/企业私有 PDK 本地适配模板（自动被 .gitignore 排除私密拷贝）
-├── skills/                            # 4 大分工明确的防爆雷 Agent Skills
-│   ├── analog-layout-architect/       # 1. 约束提取、面积预算、匹配规划、双方案 Floorplan 评审
-│   ├── analog-layout-builder/         # 2. 网格化参数原语、高密度装箱、层次化无冲突布线、双后端生成
-│   ├── analog-layout-verifier/        # 3. 六重门禁验收（DRC/LVS/密度/BeyondDRC 5项体检/寄生/视觉审图）
-│   └── tapeout-auditor/               # 4. 独立对抗式流片风险审计（Critical/High 风险一票否决）
+├── AGENTS.md                          # AI Agent 工作流规范（P0→P4 优先级、五步流程、反虚假通过）
+├── profiles/                          # PDK 工艺配置契约（私有配置必须使用 *.local.json，已 gitignore）
+│   ├── pdk_schema.json                # PDK Profile Schema 校验规范
+│   ├── sky130A_public.json            # 公开开源 SkyWater SKY130A 规则摘要（Apache-2.0）
+│   └── custom_pdk.template.json       # 180nm 级商业工艺本地适配模板（含 PCell 参数映射与 Deck 占位）
+├── skills/                            # 分工协作的 4 套 Agent Skills
+│   ├── analog-layout-architect/       # 约束提取、面积预算、LDE/隔离规划、双方案 Floorplan 评审
+│   ├── analog-layout-builder/         # 网格化参数原语、对称与屏蔽布线、GDSII & Virtuoso 双后端导出
+│   ├── analog-layout-verifier/        # 6 门禁预检、几何连通提取、产物哈希绑定与外部签核台账
+│   └── tapeout-auditor/               # 独立对抗式流片风险审查（Critical/High 一票否决）
 ├── als/                               # 纯 Python 核心库（零重型外部依赖）
-│   ├── pdk.py                         # PDK 配置加载、规则校验、制造网格对齐、PDK 陷阱预警
-│   ├── ir.py                          # 统一版图中间表示（Cell / Device / Rect / Via / GuardRing / MatchingGroup）
-│   ├── primitives.py                  # 2D ABBA 共质心、自动重指、虚拟器件、3D MIM 叠层、保护环、多孔阵
-│   ├── router.py                      # 跨单元正交自动布线（M2/M3 叶单元 + M4/M5 宏互联 + 屏蔽脊柱）
-│   ├── gds_writer.py                  # 纯 Python 零依赖标准二进制 GDSII 导出器
-│   ├── virtuoso_emitter.py            # 通用 PDK 无关 Cadence Virtuoso SKILL 代码生成器
-│   ├── verifier.py                    # 六重防爆雷门禁引擎（DRC + LVS-lite + 密度/空洞 + BeyondDRC + 寄生/耦合）
-│   ├── renderer.py                    # 高清版图渲染器（PNG/SVG + 空洞高亮 + 匹配质心标注）
-│   └── templates.py                   # 5 份规范规划文档与签核报告脚手架生成器
+│   ├── pdk.py                         # PDK 校验、制造网格对齐、宽金属间距与器件边界预检
+│   ├── ir.py                          # 统一版图 IR（Cell / Device / Rect / Via / GuardRing / Matching / DiffPair / FillKeepout）
+│   ├── primitives.py                  # 2D ABBA、Dummy 填孔电阻阵、3D MIM、保护环与隔离环、多孔阵
+│   ├── router.py                      # 正交主干、星型供电、双侧屏蔽与镜像差分走线
+│   ├── gds_writer.py                  # 纯 Python 标准二进制 GDSII 导出器与结构回读校验
+│   ├── virtuoso_emitter.py            # Cadence Virtuoso SKILL 代码生成器（flat + 原生 PCell 双模式 + 括号平衡校验）
+│   ├── verifier.py                    # 6 门禁校验引擎（几何 DRC、Union-Find 物理连通、5 项密度、7 项风险预筛、寄生/耦合、3 层状态机）
+│   ├── sensitivity.py                 # 前仿性能敏感度到寄生预算转换与前后仿指标退化审计
+│   ├── renderer.py                    # CAD 风格 PNG/SVG 诊断渲染器
+│   └── templates.py                   # 规划文档与独立审计单脚手架生成器
 ├── backends/virtuoso/
-│   └── analog_lay_lib.il              # 脱敏通用 Cadence Virtuoso SKILL 基础引擎（由 pdk_profile 驱动）
+│   └── analog_lay_lib.il              # PDK 无关 Cadence Virtuoso SKILL 引擎（含原生 PCell 实例化）
 ├── scripts/
-│   ├── new_layout_task.py             # 一键初始化规范任务目录（含 5 份约束文档 + 审核清单模板）
-│   ├── verify_layout.py               # 命令行六重门禁验收入口（支持 --strict 流片模式）
-│   └── render_layout.py               # 命令行高清版图与诊断叠加图渲染入口
-├── examples/
-│   ├── 01-sky130-current-mirror/      # 入门：2D ABBA 电流镜（全 6 门禁 PASS，CI 自动验证）
-│   ├── 02-sky130-folded-ota/          # 进阶：Folded-Cascode OTA（隔离阱 + ABBA + 3D MIM + 屏蔽）
-│   └── 03-dense-dac-architecture/     # 实战复盘：16-bit DAC 从 14.25 mm² 压至 2.94 mm² (93.7%) 的脱敏架构范式
+│   ├── new_layout_task.py             # 初始化规范版图任务工作区
+│   ├── verify_layout.py               # 命令行 6 门禁与 3 层签核验证（含报告过期检测）
+│   ├── render_layout.py               # 命令行高清诊断图渲染
+│   └── budget_from_sensitivity.py     # 由前仿敏感度 JSON 自动推导分网络寄生预算
+├── examples/                          # 3 个 SKY130 可运行端到端示例
 ├── docs/
-│   ├── TAPEOUT_QUALITY_STANDARD.md    # 10 维工业级流片质量完整标准（LDE/热对称/保性能/DFM/签核全景）
-│   ├── BEGINNER.md                    # 零基础小白图解：30 分钟看懂不爆雷的模拟版图常识
-│   ├── PAPERS_AND_ECOSYSTEM.md        # 2024–2026 前沿 AI 画版图论文与 GitHub 开源生态全梳理
-│   └── VIRTUOSO_BRIDGE.md             # 接入高校/企业 Cadence Virtuoso + Calibre 签核指南
-├── tests/                             # 全量自动化防爆雷单元测试（含故障注入测试）
-└── .github/workflows/                 # GitHub Actions CI（Python 门禁全测 + SKY130 Magic/Netgen 集成模板）
+│   ├── TAPEOUT_QUALITY_STANDARD.md    # 10 维模拟/混合信号/射频版图流片工程标准
+│   ├── BEGINNER.md                    # 模拟版图基础概念与工作流入门
+│   ├── PAPERS_AND_ECOSYSTEM.md        # 2024–2026 AI 模拟版图论文与开源生态综述
+│   └── VIRTUOSO_BRIDGE.md             # 商业 Cadence Virtuoso + Calibre/PEX 签核接入指南
+├── tests/                             # 18 项故障注入（开路/缺孔/短路/错连/篡改等）与双后端单测
+└── .github/workflows/ci.yml           # GitHub Actions CI（防泄密守卫 + 全量单测 + SKY130 Magic 模板）
 ```
 
 ---
 
-## 致谢与前置阅读
+## 相关项目与许可
 
-- 原理图与前仿姊妹项目：[w1213ph/virtuoso-circuit-skills](https://github.com/w1213ph/virtuoso-circuit-skills)
-- 本项目架构深度吸收了 2024–2026 年模拟版图 AI 前沿研究（`LayoutCopilot`、`GLayout/OpenFASOC`、`LAYGO2`、`PANDA`、`LAMP`、`The Code Behind the Layout`、`AnalogLayoutWorld`、`BeyondDRC`），详见 [docs/PAPERS_AND_ECOSYSTEM.md](docs/PAPERS_AND_ECOSYSTEM.md)。
-- 许可协议：[GPL-3.0](LICENSE)（禁止将任何受 NDA 约束的商业 PDK 文件、模型、规则文件或专有 IP 提交至公开仓库）。
+- 原理图与前仿姊妹仓库：[w1213ph/virtuoso-circuit-skills](https://github.com/w1213ph/virtuoso-circuit-skills)
+- 前沿参考文献整理见 [docs/PAPERS_AND_ECOSYSTEM.md](docs/PAPERS_AND_ECOSYSTEM.md)
+- 开源协议：[GPL-3.0](LICENSE)（详见 [NOTICE](NOTICE)）

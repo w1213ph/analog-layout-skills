@@ -1,78 +1,104 @@
 {
-  "name": "YOUR_PDK_NAME_local",
-  "license_notice": "COPY THIS FILE to profiles/<your_pdk>.local.json (gitignored!) and fill exact values directly from your PDK DRM/techfile.tf. NEVER guess rules and NEVER commit proprietary PDK data.",
+  "name": "custom_pdk_template",
+  "license_notice": "Generic 180nm-class template with placeholder values. Copy to profiles/<your_pdk>.local.json (gitignored) and populate from your Foundry DRM, Virtuoso techfile, and PCell CDF parameters.",
   "node_nm": 180,
   "mfg_grid_um": 0.005,
   "gds_unit_m": 1e-6,
   "gds_dbu_m": 1e-9,
+  "external_signoff_decks": {
+    "calibre_drc": "/path/to/local/foundry/drc.rules",
+    "calibre_lvs": "/path/to/local/foundry/lvs.rules",
+    "calibre_xrc": "/path/to/local/foundry/xrc.rules",
+    "calibre_antenna": "/path/to/local/foundry/antenna.rules"
+  },
   "layers": {
-    "NW":   { "virtuoso_name": "NW",  "gds_layer": 1,  "gds_datatype": 0, "min_width_um": 1.00, "min_spacing_um": 1.00, "preferred_dir": "ANY" },
-    "DIFF": { "virtuoso_name": "AA",  "gds_layer": 2,  "gds_datatype": 0, "min_width_um": 0.22, "min_spacing_um": 0.28, "preferred_dir": "ANY" },
-    "TAP":  { "virtuoso_name": "AA",  "gds_layer": 2,  "gds_datatype": 0, "min_width_um": 0.22, "min_spacing_um": 0.28, "preferred_dir": "ANY" },
-    "NSDM": { "virtuoso_name": "SN",  "gds_layer": 3,  "gds_datatype": 0, "min_width_um": 0.44, "min_spacing_um": 0.44, "preferred_dir": "ANY" },
-    "PSDM": { "virtuoso_name": "SP",  "gds_layer": 4,  "gds_datatype": 0, "min_width_um": 0.44, "min_spacing_um": 0.44, "preferred_dir": "ANY" },
-    "POLY": { "virtuoso_name": "GT",  "gds_layer": 5,  "gds_datatype": 0, "min_width_um": 0.18, "min_spacing_um": 0.25, "r_sheet_ohm_sq": 10.0, "c_area_fF_um2": 0.10, "c_fringe_fF_um": 0.05, "preferred_dir": "V" },
-    "M1":   { "virtuoso_name": "M1",  "gds_layer": 11, "gds_datatype": 0, "pin_datatype": 1, "min_width_um": 0.24, "min_spacing_um": 0.24, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.09, "c_area_fF_um2": 0.032, "c_fringe_fF_um": 0.045, "c_coup_fF_um_at_min_s": 0.080, "j_max_mA_um": 1.0, "preferred_dir": "H" },
-    "M2":   { "virtuoso_name": "M2",  "gds_layer": 12, "gds_datatype": 0, "pin_datatype": 1, "min_width_um": 0.28, "min_spacing_um": 0.28, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.08, "c_area_fF_um2": 0.025, "c_fringe_fF_um": 0.045, "c_coup_fF_um_at_min_s": 0.080, "j_max_mA_um": 1.0, "preferred_dir": "H" },
-    "M3":   { "virtuoso_name": "M3",  "gds_layer": 13, "gds_datatype": 0, "pin_datatype": 1, "min_width_um": 0.28, "min_spacing_um": 0.28, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.08, "c_area_fF_um2": 0.020, "c_fringe_fF_um": 0.045, "c_coup_fF_um_at_min_s": 0.080, "j_max_mA_um": 1.0, "preferred_dir": "V" },
-    "M4":   { "virtuoso_name": "M4",  "gds_layer": 14, "gds_datatype": 0, "pin_datatype": 1, "min_width_um": 0.28, "min_spacing_um": 0.28, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.08, "c_area_fF_um2": 0.016, "c_fringe_fF_um": 0.045, "c_coup_fF_um_at_min_s": 0.080, "j_max_mA_um": 1.0, "preferred_dir": "H" },
-    "M5":   { "virtuoso_name": "M5",  "gds_layer": 15, "gds_datatype": 0, "pin_datatype": 1, "min_width_um": 0.28, "min_spacing_um": 0.28, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.08, "c_area_fF_um2": 0.014, "c_fringe_fF_um": 0.045, "c_coup_fF_um_at_min_s": 0.075, "j_max_mA_um": 1.2, "preferred_dir": "V" },
-    "TM1":  { "virtuoso_name": "TM1", "gds_layer": 16, "gds_datatype": 0, "pin_datatype": 1, "min_width_um": 0.50, "min_spacing_um": 0.50, "wide_threshold_um": 10.0, "wide_spacing_um": 1.00, "r_sheet_ohm_sq": 0.025,"c_area_fF_um2": 0.010, "c_fringe_fF_um": 0.055, "c_coup_fF_um_at_min_s": 0.065, "j_max_mA_um": 3.5, "preferred_dir": "ANY" },
-    "MIM":  { "virtuoso_name": "MIM", "gds_layer": 20, "gds_datatype": 0, "min_width_um": 2.00, "min_spacing_um": 1.00, "preferred_dir": "ANY" },
-    "RESID":{ "virtuoso_name": "RPO", "gds_layer": 21, "gds_datatype": 0, "min_width_um": 0.50, "min_spacing_um": 0.50, "preferred_dir": "ANY" },
-    "PRB":  { "virtuoso_name": "prBoundary", "gds_layer": 99, "gds_datatype": 0, "min_width_um": 0.01, "min_spacing_um": 0.0, "preferred_dir": "ANY" }
+    "NW":   { "virtuoso_name": "NWELL", "gds_layer": 1,  "gds_datatype": 0, "min_width_um": 0.86, "min_spacing_um": 1.40, "preferred_dir": "ANY" },
+    "DIFF": { "virtuoso_name": "AA",    "gds_layer": 2,  "gds_datatype": 0, "min_width_um": 0.22, "min_spacing_um": 0.28, "preferred_dir": "ANY" },
+    "TAP":  { "virtuoso_name": "AA",    "gds_layer": 2,  "gds_datatype": 0, "min_width_um": 0.22, "min_spacing_um": 0.28, "preferred_dir": "ANY" },
+    "NSDM": { "virtuoso_name": "SN",    "gds_layer": 3,  "gds_datatype": 0, "min_width_um": 0.44, "min_spacing_um": 0.44, "preferred_dir": "ANY" },
+    "PSDM": { "virtuoso_name": "SP",    "gds_layer": 4,  "gds_datatype": 0, "min_width_um": 0.44, "min_spacing_um": 0.44, "preferred_dir": "ANY" },
+    "POLY": { "virtuoso_name": "GT",    "gds_layer": 5,  "gds_datatype": 0, "min_width_um": 0.18, "min_spacing_um": 0.25, "r_sheet_ohm_sq": 10.0, "c_area_fF_um2": 0.09, "c_fringe_fF_um": 0.05, "preferred_dir": "V" },
+    "LI1":  { "virtuoso_name": "M1",    "gds_layer": 11, "gds_datatype": 0, "min_width_um": 0.23, "min_spacing_um": 0.23, "r_sheet_ohm_sq": 0.08, "c_area_fF_um2": 0.030, "c_fringe_fF_um": 0.042, "j_max_mA_um": 1.0, "preferred_dir": "H" },
+    "M1":   { "virtuoso_name": "M1",    "gds_layer": 11, "gds_datatype": 0, "pin_datatype": 1, "min_width_um": 0.23, "min_spacing_um": 0.23, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.08, "c_area_fF_um2": 0.030, "c_fringe_fF_um": 0.042, "c_coup_fF_um_at_min_s": 0.08, "j_max_mA_um": 1.0, "preferred_dir": "H" },
+    "M2":   { "virtuoso_name": "M2",    "gds_layer": 12, "gds_datatype": 0, "pin_datatype": 1, "min_width_um": 0.28, "min_spacing_um": 0.28, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.08, "c_area_fF_um2": 0.018, "c_fringe_fF_um": 0.038, "c_coup_fF_um_at_min_s": 0.08, "j_max_mA_um": 1.0, "preferred_dir": "H" },
+    "M3":   { "virtuoso_name": "M3",    "gds_layer": 13, "gds_datatype": 0, "pin_datatype": 1, "min_width_um": 0.28, "min_spacing_um": 0.28, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.08, "c_area_fF_um2": 0.013, "c_fringe_fF_um": 0.036, "c_coup_fF_um_at_min_s": 0.08, "j_max_mA_um": 1.0, "preferred_dir": "V" },
+    "M4":   { "virtuoso_name": "M4",    "gds_layer": 14, "gds_datatype": 0, "pin_datatype": 1, "min_width_um": 0.28, "min_spacing_um": 0.28, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.08, "c_area_fF_um2": 0.010, "c_fringe_fF_um": 0.035, "c_coup_fF_um_at_min_s": 0.08, "j_max_mA_um": 1.0, "preferred_dir": "H" },
+    "M5":   { "virtuoso_name": "M5",    "gds_layer": 15, "gds_datatype": 0, "pin_datatype": 1, "min_width_um": 0.28, "min_spacing_um": 0.28, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.08, "c_area_fF_um2": 0.008, "c_fringe_fF_um": 0.034, "c_coup_fF_um_at_min_s": 0.08, "j_max_mA_um": 1.2, "preferred_dir": "V" },
+    "TM1":  { "virtuoso_name": "M6",    "gds_layer": 16, "gds_datatype": 0, "pin_datatype": 1, "min_width_um": 1.20, "min_spacing_um": 1.20, "wide_threshold_um": 10.0, "wide_spacing_um": 1.50, "r_sheet_ohm_sq": 0.02, "c_area_fF_um2": 0.006, "c_fringe_fF_um": 0.050, "c_coup_fF_um_at_min_s": 0.07, "j_max_mA_um": 3.5, "preferred_dir": "ANY" },
+    "MIM":  { "virtuoso_name": "CTM",   "gds_layer": 21, "gds_datatype": 0, "min_width_um": 2.00, "min_spacing_um": 1.00, "preferred_dir": "ANY" },
+    "RESID":{ "virtuoso_name": "RES",   "gds_layer": 22, "gds_datatype": 0, "min_width_um": 0.50, "min_spacing_um": 0.50, "preferred_dir": "ANY" },
+    "PRB":  { "virtuoso_name": "prBoundary", "gds_layer": 235, "gds_datatype": 4, "min_width_um": 0.01, "min_spacing_um": 0.0, "preferred_dir": "ANY" }
   },
   "vias": {
-    "MCON": { "virtuoso_via_def": "M1_AA",  "bottom_layer": "DIFF", "top_layer": "M1", "cut_size_um": 0.22, "cut_spacing_um": 0.24, "enc_bottom_um": 0.08, "enc_top_um": 0.06, "r_via_ohm": 10.0, "i_max_mA_per_cut": 0.20, "gds_layer": 30, "gds_datatype": 0 },
-    "V1":   { "virtuoso_via_def": "M2_M1",  "bottom_layer": "M1",   "top_layer": "M2", "cut_size_um": 0.24, "cut_spacing_um": 0.24, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.0,  "i_max_mA_per_cut": 0.35, "gds_layer": 31, "gds_datatype": 0 },
-    "V2":   { "virtuoso_via_def": "M3_M2",  "bottom_layer": "M2",   "top_layer": "M3", "cut_size_um": 0.24, "cut_spacing_um": 0.24, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.0,  "i_max_mA_per_cut": 0.35, "gds_layer": 32, "gds_datatype": 0 },
-    "V3":   { "virtuoso_via_def": "M4_M3",  "bottom_layer": "M3",   "top_layer": "M4", "cut_size_um": 0.24, "cut_spacing_um": 0.24, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.0,  "i_max_mA_per_cut": 0.35, "gds_layer": 33, "gds_datatype": 0 },
-    "V4":   { "virtuoso_via_def": "M5_M4",  "bottom_layer": "M4",   "top_layer": "M5", "cut_size_um": 0.24, "cut_spacing_um": 0.24, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.0,  "i_max_mA_per_cut": 0.40, "gds_layer": 34, "gds_datatype": 0 },
-    "TV1":  { "virtuoso_via_def": "TM1_M5", "bottom_layer": "M5",   "top_layer": "TM1","cut_size_um": 0.40, "cut_spacing_um": 0.40, "enc_bottom_um": 0.08, "enc_top_um": 0.45, "r_via_ohm": 0.6,  "i_max_mA_per_cut": 1.80, "gds_layer": 35, "gds_datatype": 0 }
+    "LICON": { "virtuoso_via_def": "M1_AA", "bottom_layer": "DIFF", "top_layer": "LI1", "cut_size_um": 0.22, "cut_spacing_um": 0.25, "enc_bottom_um": 0.10, "enc_top_um": 0.06, "r_via_ohm": 12.0, "i_max_mA_per_cut": 0.15, "gds_layer": 10, "gds_datatype": 0 },
+    "MCON":  { "virtuoso_via_def": "M1_AA", "bottom_layer": "LI1",  "top_layer": "M1",  "cut_size_um": 0.22, "cut_spacing_um": 0.25, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 10.0, "i_max_mA_per_cut": 0.15, "gds_layer": 10, "gds_datatype": 0 },
+    "V1":    { "virtuoso_via_def": "M2_M1", "bottom_layer": "M1",   "top_layer": "M2",  "cut_size_um": 0.26, "cut_spacing_um": 0.26, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.0,  "i_max_mA_per_cut": 0.30, "gds_layer": 31, "gds_datatype": 0 },
+    "V2":    { "virtuoso_via_def": "M3_M2", "bottom_layer": "M2",   "top_layer": "M3",  "cut_size_um": 0.26, "cut_spacing_um": 0.26, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.0,  "i_max_mA_per_cut": 0.30, "gds_layer": 32, "gds_datatype": 0 },
+    "V3":    { "virtuoso_via_def": "M4_M3", "bottom_layer": "M3",   "top_layer": "M4",  "cut_size_um": 0.26, "cut_spacing_um": 0.26, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.0,  "i_max_mA_per_cut": 0.30, "gds_layer": 33, "gds_datatype": 0 },
+    "V4":    { "virtuoso_via_def": "M5_M4", "bottom_layer": "M4",   "top_layer": "M5",  "cut_size_um": 0.26, "cut_spacing_um": 0.26, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.0,  "i_max_mA_per_cut": 0.30, "gds_layer": 34, "gds_datatype": 0 },
+    "VT1":   { "virtuoso_via_def": "M6_M5", "bottom_layer": "M5",   "top_layer": "TM1", "cut_size_um": 0.36, "cut_spacing_um": 0.36, "enc_bottom_um": 0.08, "enc_top_um": 0.12, "r_via_ohm": 1.2,  "i_max_mA_per_cut": 1.20, "gds_layer": 35, "gds_datatype": 0 }
   },
   "devices": {
     "nmos": {
-      "virtuoso_lib": "YOUR_PDK_LIB",
-      "virtuoso_cell": "YOUR_NMOS_CELL",
+      "virtuoso_lib": "REPLACE_WITH_LOCAL_PDK_LIB",
+      "virtuoso_cell": "nmos_1v8",
       "min_l_um": 0.18,
-      "min_fw_um": 0.50,
-      "sd_width_um": 0.52,
+      "min_fw_um": 0.42,
+      "sd_width_um": 0.50,
       "poly_ext_um": 0.22,
       "imp_enc_um": 0.18,
-      "nw_enc_um": 0.0
+      "nw_enc_um": 0.0,
+      "pcell_param_map": {
+        "fw_um": ["w", "um_str"],
+        "l_um": ["l", "um_str"],
+        "nf": ["fingers", "int_str"]
+      }
     },
     "pmos": {
-      "virtuoso_lib": "YOUR_PDK_LIB",
-      "virtuoso_cell": "YOUR_PMOS_CELL",
+      "virtuoso_lib": "REPLACE_WITH_LOCAL_PDK_LIB",
+      "virtuoso_cell": "pmos_1v8",
       "min_l_um": 0.18,
-      "min_fw_um": 0.50,
-      "sd_width_um": 0.52,
+      "min_fw_um": 0.42,
+      "sd_width_um": 0.50,
       "poly_ext_um": 0.22,
       "imp_enc_um": 0.18,
-      "nw_enc_um": 0.45
+      "nw_enc_um": 0.43,
+      "pcell_param_map": {
+        "fw_um": ["w", "um_str"],
+        "l_um": ["l", "um_str"],
+        "nf": ["fingers", "int_str"]
+      }
     },
     "resistor": {
-      "virtuoso_lib": "YOUR_PDK_LIB",
-      "virtuoso_cell": "YOUR_RES_CELL",
-      "r_sheet_ohm_sq": 1000.0,
-      "min_w_um": 1.00,
-      "max_seg_l_um": 100.0,
-      "seg_pitch_extra_um": 0.30,
-      "head_ext_um": 0.80
+      "virtuoso_lib": "REPLACE_WITH_LOCAL_PDK_LIB",
+      "virtuoso_cell": "poly_res",
+      "r_sheet_ohm_sq": 300.0,
+      "min_w_um": 0.50,
+      "max_seg_l_um": 90.0,
+      "seg_pitch_extra_um": 0.50,
+      "head_ext_um": 0.60,
+      "pcell_param_map": {
+        "w_um": ["w", "um_str"],
+        "seg_l_um": ["l", "um_str"]
+      }
     },
     "mim_cap": {
-      "virtuoso_lib": "YOUR_PDK_LIB",
-      "virtuoso_cell": "YOUR_MIM_CELL",
-      "bottom_metal": "M5",
-      "top_metal": "TM1",
+      "virtuoso_lib": "REPLACE_WITH_LOCAL_PDK_LIB",
+      "virtuoso_cell": "mim_cap",
+      "bottom_metal": "M4",
+      "top_metal": "M5",
       "cap_density_fF_um2": 1.5,
-      "margin_um": 1.50,
-      "legal_over_active": true
+      "margin_um": 1.0,
+      "legal_over_active": true,
+      "pcell_param_map": {
+        "w_um": ["w", "um_str"],
+        "l_um": ["l", "um_str"]
+      }
     }
   },
   "reliability": {
-    "min_guard_ring_width_um": 1.0,
-    "min_analog_digital_sep_um": 6.0,
+    "min_guard_ring_width_um": 0.80,
+    "min_analog_digital_sep_um": 5.0,
     "min_vias_power": 4,
     "min_vias_signal_critical": 2,
     "max_centroid_err_um": 0.15,

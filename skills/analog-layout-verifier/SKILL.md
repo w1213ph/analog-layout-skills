@@ -3,25 +3,31 @@ name: analog-layout-verifier
 description: 六重防爆雷门禁验收与视觉审计 Skill。强制执行几何 DRC、连通性/端口一致性、面积密度与空白区雷达、BeyondDRC 5 项流片级物理体检、寄生/串扰预算核查与高清渲染视觉自查。
 ---
 
-# 模拟版图验收官（六重防爆雷门禁）
+# 模拟版图验证官（6 门禁预检与 3 层签核状态机）
 
-任何版图在交付给用户前，**必须依次通过以下 6 道硬门禁**，并生成不可篡改的机器报告 `signoff_report.json` 与可读清单 `signoff_report.md`：
+任何版图交付前，必须执行 6 项内部门禁并生成哈希绑定的 `signoff_report.json` 与 `signoff_report.md`：
 
 ```bash
-python scripts/verify_layout.py --layout out/cell.layout.json --pdk profiles/sky130A_public.json --strict
 python scripts/render_layout.py --layout out/cell.layout.json --pdk profiles/sky130A_public.json --out out/layout_preview.png --overlay-diagnostics
+python scripts/verify_layout.py --layout out/cell.layout.json --pdk profiles/sky130A_public.json --preview out/layout_preview.png --gds out/cell.gds --strict
 ```
+
+## 三层签核状态机（禁止将内部预检冒充流片签核）
+- `FAIL`：任意内部门禁失败，或存在过期/篡改的外部签核与产物哈希。
+- `INTERNAL_CHECK_PASS`（`--strict`）：6 项内部预检与产物绑定全部通过，但外部 Foundry DRC / LVS / PEX 仍未运行或未闭合。
+- `PHYSICAL_VERIFICATION_PASS`（`--require-physical-signoff`）：已导入且 SHA-256 绑定通过的外部 Foundry DRC & LVS `PASS` 记录。
+- `TAPEOUT_READY`（`--require-tapeout-ready`）：外部 DRC/LVS/ERC/Antenna/Density、分布式 PEX 全角后仿、独立视觉审查与人工签字全部关闭。
 
 ## 六重门禁明细
 
-| 门禁 | 检验内容 | 判定红线（`--strict`） |
+| 门禁 | 检验内容 | 判定红线 |
 |---|---|---|
-| **Gate 1 · 几何 DRC** | 制造网格对齐、最小线宽、最小间距、宽金属间距、同层异网短路、电阻单段超长 (`segL <= max_seg_l`)、过孔金属外包 | `shorts=0, spacing_errs=0, width_errs=0, offgrid=0, res_segl_errs=0` |
-| **Gate 2 · 连通性与端口 (LVS-Lite)** | 顶层端口集合与原理图/网表契约逐一核对、无浮空无网金属、所有声明节点已连通 | `missing_ports=0, extra_ports=0, floating_nets=0` |
-| **Gate 3 · 面积密度与空白区雷达** | 核算器件有效硅利用率、宏单元覆盖率、长宽比，自动扫描**最大空白黑区矩形** | 宏覆盖率 `≥ target` 且最大未解释空白区占比 `≤ max_unexplained_void_ratio` |
-| **Gate 4 · BeyondDRC+ 7 项流片体检** | ① 通孔冗余率（电源 ≥ 4 孔，关键信号 ≥ 2 孔）；② EM 电流密度线宽与通孔载流；③ 保护环与数模硬隔离；④ 匹配组 2D 质心偏差 (`|ΔX|, |ΔY|`) + 全包 Dummy（LOD/OSE）+ 同朝向；⑤ WPE 阱边对称性；⑥ **差分/匹配线全物理镜像对称（`ΔL / ΔC / ΔR / Δvias` 与中轴对齐）**；⑦ **热源中轴对称与天线长线预警** | 7 项体检全部达标，总分 `100/100`（或显式记录例外并交审计官） |
-| **Gate 5 · 寄生、跨层串扰与后仿保性能预算** | 按 PDK 叠层逐层计算关键网络 `C_area + C_fringe`、`R_series`、静态 `IR_drop`、平行段串扰 `C_cc`、**跨层噪声穿越（0 Crossover）**、双侧屏蔽完备性以及精密无源 **CMP Fill Keepout** | 所有关键线估算值 `≤ critical_nets.md` 预算，高敏节点 `0` 噪声跨层穿越 |
-| **Gate 6 · 强制视觉审图** | 渲染整图 + 诊断叠加图（高亮最大空白区、匹配质心、单孔预警），由 Agent 与用户共同肉眼验收 | 肉眼确认规整、紧凑、无大黑洞、无标注遮挡 |
+| **Gate 1 · 几何 DRC** | 制造网格对齐、最小线宽、含宽金属规则的最小间距、异网短路、电阻单段超长 (`segL <= max_seg_l`)、过孔金属外包 | `shorts=0, spacing_errs=0, width_errs=0, offgrid=0, pdk_trap_errs=0` |
+| **Gate 2 · 几何连通提取 (Union-Find LVS-Lite)** | 忽略 `rect.net` 标签，按物理接触与过孔构建导体连通域；检测顶层端口契约、**物理开路 (`PHYSICAL_OPEN`)**、**物理短路 (`PHYSICAL_SHORT`)**、**器件端子未连或错连**与浮空金属 | `missing_ports=0, physical_opens=0, physical_shorts=0, terminal_errs=0` |
+| **Gate 3 · 5 项面积密度与空洞雷达** | 分别报告 `Active Area Ratio`、`Device Footprint Ratio`、`Effective Occupancy`、`Largest Void Ratio` 与 `Per-Layer Density` | `effective_occupancy >= target` 且 `largest_void <= max_void` |
+| **Gate 4 · 7 项物理与可靠性风险预筛** | 启发自 *BeyondDRC*（`arXiv:2612.35410`）：① 通孔冗余；② EM 线宽与通孔载流；③ 保护环与数模隔离；④ 2D 质心 + 全包 Dummy + 同朝向；⑤ WPE 阱边对称；⑥ 差分线镜像对称（`ΔL/ΔC/ΔR/Δvias`）；⑦ 热源中轴对称与天线预警 | 7 项预筛全部达标（注：仅作几何/规则预筛，不能替代电气压力仿真） |
+| **Gate 5 · 寄生与耦合预算** | 逐层 `R / C / IR_drop`、平行串扰 `C_cc`、高敏节点 0 噪声跨层穿越、双侧屏蔽完备性与精密无源 Fill Keepout | 全部满足敏感度预算，高敏节点 0 噪声跨层穿越 |
+| **Gate 6 · 产物存在性与哈希绑定** | 校验渲染图与 GDS 真实存在且非空，绑定 `layout_sha256 / gds_sha256 / preview_sha256`，将“已渲染”与“独立视觉审查 / 人工签字”严格分开 | 产物存在且哈希一致；篡改后 `--check-freshness` 立即报错 |
 
 ## 外部商业 / 开源签核衔接（严禁冒充！）
 - 内置六重门禁用于**秒级开发期拦截 95%+ 常见流片雷区**，但**不能替代最终 Foundry 签核**！

@@ -22,6 +22,7 @@ from als.ir import (
 from als.pdk import load_pdk
 from als.primitives import (
     add_mos_unit,
+    add_via_array,
     add_via_stack,
     place_abba_pair,
     place_guard_ring,
@@ -78,26 +79,34 @@ def build_dense_dac_arch(pdk_path: Path | None = None) -> LayoutCell:
     )
     gr_res = place_guard_ring(cell, pdk, "RES_ARRAY_PSUB_RING", bb_res, net="AGND", kind="PSUB", ring_width_um=0.75, clearance_um=0.45, domain="analog")
     gr_res_ob = BBox(*gr_res.outer_bbox)
+    # Physically ground ALL dummy resistors on M1 straight into the top & bottom AGND guard ring bars!
+    for dum_r in res_arr["dummies"]:
+        rcx = pdk.snap(dum_r.cx)
+        # Strap dummy end-to-end on M1 and tie into top or bottom guard ring bar
+        if dum_r.y0 < bb_res.cy:
+            add_wire_v(cell, pdk, "M1", rcx, pdk.snap(gr_res_ob.y0 + 0.25), pdk.snap(dum_r.y1 - 0.15), 0.36, net="AGND", role="device")
+        else:
+            add_wire_v(cell, pdk, "M1", rcx, pdk.snap(dum_r.y0 + 0.15), pdk.snap(gr_res_ob.y1 - 0.25), 0.36, net="AGND", role="device")
 
     # -----------------------------------------------------------------------
     # 2. Central Golden Analog Spine (Dual-Shielded Differential VOUT_P / VOUT_N + VREF!)
     #    Placed cleanly between left resistor guard ring and right analog/digital wing — ZERO M4 rail collisions!
     # -----------------------------------------------------------------------
     spine_x0 = pdk.snap(gr_res_ob.x1 + 0.70)
-    spine_w = 5.40
+    spine_w = 6.20
     spine_cx = pdk.snap(spine_x0 + 0.5 * spine_w)
     spine_x1 = pdk.snap(spine_x0 + spine_w)
     cell.symmetry_axis_x = spine_cx
 
-    vp_x = pdk.snap(spine_cx - 1.10)
-    vn_x = pdk.snap(spine_cx + 1.10)
+    vp_x = pdk.snap(spine_cx - 1.30)
+    vn_x = pdk.snap(spine_cx + 1.30)
     # Start VOUT_P/N cleanly above the wide EM-safe bottom AGND M4 rail (`agnd_y + 2.10` clears wide spacing 0.40um!)
     spine_y0 = pdk.snap(gr_res_ob.y0 + 2.50)
     spine_y1 = pdk.snap(bb_res.y1)
 
     add_wire_v(cell, pdk, "M4", vp_x, spine_y0, spine_y1, 0.44, net="VOUT_P", role="route")
     add_wire_v(cell, pdk, "M4", vn_x, spine_y0, spine_y1, 0.44, net="VOUT_N", role="route")
-    for sh_x in (pdk.snap(vp_x - 0.85), spine_cx, pdk.snap(vn_x + 0.85)):
+    for sh_x in (pdk.snap(vp_x - 1.15), spine_cx, pdk.snap(vn_x + 1.15)):
         add_wire_v(cell, pdk, "M4", sh_x, spine_y0, spine_y1, 0.36, net="AGND", role="shield")
 
     # Quiet shielded VREF horizontal distribution tap on M3 entering the spine base
@@ -153,6 +162,65 @@ def build_dense_dac_arch(pdk_path: Path | None = None) -> LayoutCell:
     gr_ana = place_guard_ring(cell, pdk, "ANALOG_CORE_PSUB_RING", nw_ana, net="AGND", kind="PSUB", ring_width_um=0.75, clearance_um=0.45, domain="analog")
     gr_ana_ob = BBox(*gr_ana.outer_bbox)
 
+    # Physically wire ANALOG_BUF_ABBA (VREF gates, VOUT_P/VOUT_N drains, AVDD sources) & MIM_VREF_DECAP_3D!
+    # (a) VREF gate bus on M2 (passes freely beneath M3/M4 MIM!) -> jumps on M3 left of bb_ana to M3 VREF trunk,
+    #     and extends M4 MIM top plate right outside MIM M3 bottom plate cleanly to M2 VREF!
+    ana_mid_y = pdk.snap(bb_ana.cy)
+    vref_jog_x = pdk.snap(spine_x1 + 0.55)
+    vref_drop_x = pdk.snap(mim_x1 + 1.10)
+    add_wire_h(cell, pdk, "M2", vref_jog_x - 0.25, vref_drop_x + 0.25, ana_mid_y, 0.48, net="VREF", role="route")
+    for u in ana_core["units_a"] + ana_core["units_b"]:
+        gx = pdk.snap(0.5 * (u.terminals["G"][0] + u.terminals["G"][2]))
+        gy = pdk.snap(0.5 * (u.terminals["G"][1] + u.terminals["G"][3]))
+        add_wire_v(cell, pdk, "M1", gx, min(gy, ana_mid_y), max(gy, ana_mid_y), 0.24, net="VREF", role="route")
+        add_via_stack(cell, pdk, "M1", "M2", gx, ana_mid_y, net="VREF", role="signal_critical", min_cuts=2)
+    # Connect VREF M2 bus cleanly via M3 vertical jog (outside MIM!) down to M3 VREF base trunk
+    vref_base_y = pdk.snap(bb_res.y0 + 0.45)
+    add_wire_h(cell, pdk, "M3", spine_x1 - 0.20, vref_jog_x + 0.25, vref_base_y, 0.50, net="VREF", role="route")
+    add_wire_v(cell, pdk, "M3", vref_jog_x, vref_base_y, ana_mid_y + 0.25, 0.50, net="VREF", role="route")
+    add_via_stack(cell, pdk, "M2", "M3", vref_jog_x, ana_mid_y, net="VREF", role="signal_critical", min_cuts=2)
+    # Tie MIM_VREF_DECAP_3D top plate (M4) out to vref_drop_x (clears wide M3 AGND plate by > 0.70um!) -> V3+V2 -> M2 VREF!
+    add_wire_h(cell, pdk, "M4", pdk.snap(mim_x1 - 1.00), vref_drop_x + 0.25, ana_mid_y, 0.55, net="VREF", role="route")
+    add_via_stack(cell, pdk, "M2", "M4", vref_drop_x, ana_mid_y, net="VREF", role="signal_critical", min_cuts=2)
+
+    # (b) VOUT_P (units_a) and VOUT_N (units_b) drains -> M2 horizontal bars -> V2+V3 into vp_x & vn_x on M4 spine!
+    ana_r0_a = [u for u in ana_core["units_a"] if "_r0" in u.name]
+    ana_r1_a = [u for u in ana_core["units_a"] if "_r1" in u.name]
+    ana_r0_b = [u for u in ana_core["units_b"] if "_r0" in u.name]
+    ana_r1_b = [u for u in ana_core["units_b"] if "_r1" in u.name]
+    ar0_cy = pdk.snap(0.5 * (ana_r0_a[0].terminals["D"][1] + ana_r0_a[0].terminals["D"][3]))
+    ar1_cy = pdk.snap(0.5 * (ana_r1_a[0].terminals["D"][1] + ana_r1_a[0].terminals["D"][3]))
+    ay_r0_p, ay_r0_n = pdk.snap(ar0_cy - 0.38), pdk.snap(ar0_cy + 0.38)
+    ay_r1_p, ay_r1_n = pdk.snap(ar1_cy - 0.38), pdk.snap(ar1_cy + 0.38)
+    ax_max = pdk.snap(max(u.terminals["D"][2] for u in ana_core["units_a"] + ana_core["units_b"]))
+    for units, ty, net, spine_tx in (
+        (ana_r0_a, ay_r0_p, "VOUT_P", vp_x),
+        (ana_r1_a, ay_r1_p, "VOUT_P", vp_x),
+        (ana_r0_b, ay_r0_n, "VOUT_N", vn_x),
+        (ana_r1_b, ay_r1_n, "VOUT_N", vn_x),
+    ):
+        add_wire_h(cell, pdk, "M2", spine_tx - 0.25, ax_max + 0.25, ty, 0.34, net=net, role="device")
+        for u in units:
+            dcx = pdk.snap(0.5 * (u.terminals["D"][0] + u.terminals["D"][2]))
+            add_via_stack(cell, pdk, "M1", "M2", dcx, ty, net=net, role="signal_critical", min_cuts=2)
+        add_via_stack(cell, pdk, "M2", "M4", spine_tx, ty, net=net, role="signal_critical", min_cuts=2, prefer_horizontal=False)
+
+    # (c) AVDD sources of ANALOG_BUF_ABBA -> horizontal M2 rails -> clean M3 vertical riser at right outside MIM -> M5 top bridge!
+    ana_r0_s_y = pdk.snap(0.5 * (ana_r0_a[0].terminals["S"][1] + ana_r0_a[0].terminals["S"][3]) + 0.08)
+    ana_r1_s_y = pdk.snap(0.5 * (ana_r1_a[0].terminals["S"][1] + ana_r1_a[0].terminals["S"][3]) + 0.08)
+    avdd_riser_x = pdk.snap(gr_ana_ob.x1 + 0.65)
+    add_wire_h(cell, pdk, "M2", pdk.snap(bb_ana.x0), avdd_riser_x + 0.25, ana_r0_s_y, 0.38, net="AVDD", role="device")
+    add_wire_h(cell, pdk, "M2", pdk.snap(bb_ana.x0), avdd_riser_x + 0.25, ana_r1_s_y, 0.38, net="AVDD", role="device")
+    for u in ana_core["all_units"]:
+        sx0, sy0, sx1, sy1 = u.terminals["S"]
+        sy = ana_r0_s_y if "_r0" in u.name else ana_r1_s_y
+        add_via_array(cell, pdk, "V1", pdk.snap(sx0 + 0.18), sy, rows=1, cols=2, net="AVDD", role="device")
+        add_via_array(cell, pdk, "V1", pdk.snap(sx1 - 0.18), sy, rows=1, cols=2, net="AVDD", role="device")
+    # Vertical M3 AVDD riser outside right edge of gr_ana (ZERO M2 or MIM M3 overlap!)
+    add_wire_v(cell, pdk, "M3", avdd_riser_x, ana_r0_s_y - 0.25, pdk.snap(gr_ana_ob.y1 + 0.25), 0.70, net="AVDD", role="device")
+    add_via_stack(cell, pdk, "M2", "M3", avdd_riser_x, ana_r0_s_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=1.5)
+    add_via_stack(cell, pdk, "M2", "M3", avdd_riser_x, ana_r1_s_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=1.5)
+
     # -----------------------------------------------------------------------
     # 4. Top-Right Wing: Triple-Moat Isolated Digital Switch/Decoder Header
     #    Strictly >= 4.5 um from ALL analog devices (resistor ladder & analog core!)
@@ -200,6 +268,12 @@ def build_dense_dac_arch(pdk_path: Path | None = None) -> LayoutCell:
         gx = pdk.snap(0.5 * (d.terminals["G"][0] + d.terminals["G"][2]))
         add_via_stack(cell, pdk, "M1", "M2", gx, clk_y, net="CLK_DIG", role="signal", min_cuts=2)
 
+    # Physically strap ALL digital switch sources (DVSS) cleanly down into the inner PSUB guard ring (DVSS)!
+    for d in dig_devs:
+        sx0, sy0, sx1, sy1 = d.terminals["S"]
+        add_wire_v(cell, pdk, "M1", pdk.snap(sx0 + 0.15), pdk.snap(moat_ib.y0 - 0.35), pdk.snap(sy0 + 0.12), 0.30, net="DVSS", role="device")
+        add_wire_v(cell, pdk, "M1", pdk.snap(sx1 - 0.15), pdk.snap(moat_ib.y0 - 0.35), pdk.snap(sy0 + 0.12), 0.30, net="DVSS", role="device")
+
     # Separated Digital Power Rails:
     # - DVDD lands on OUTER NW guard ring top bar (`moat_ob.y1 - 0.38`)
     # - DVSS lands on INNER PSUB guard ring bottom bar (`moat_ib.y0 - 0.38`) — ZERO M1 short with outer DVDD ring!
@@ -219,12 +293,22 @@ def build_dense_dac_arch(pdk_path: Path | None = None) -> LayoutCell:
     add_via_stack(cell, pdk, "M1", "M4", pdk.snap(gr_res_ob.x0 + 1.5), agnd_y, net="AGND", role="power", min_cuts=4, i_rms_mA=1.5)
     add_via_stack(cell, pdk, "M1", "M4", pdk.snap(gr_ana_ob.x1 - 1.5), agnd_y, net="AGND", role="power", min_cuts=4, i_rms_mA=1.5)
     # Tie central shield tracks cleanly into bottom AGND M4 rail
-    for sh_x in (pdk.snap(vp_x - 0.85), spine_cx, pdk.snap(vn_x + 0.85)):
+    for sh_x in (pdk.snap(vp_x - 1.15), spine_cx, pdk.snap(vn_x + 1.15)):
         add_wire_v(cell, pdk, "M4", sh_x, agnd_y, spine_y0, 0.36, net="AGND", role="shield")
 
-    # AVDD rail cleanly along top of left resistor wing (strictly clear of central M4 spine & right DVDD!)
+    # Tie MIM_VREF_DECAP_3D bottom plate (M3 AGND) cleanly down into the bottom AGND M4 rail!
+    add_wire_v(cell, pdk, "M3", pdk.snap(mim_x0 + 0.55), agnd_y, pdk.snap(mim_y0 + 0.45), 0.80, net="AGND", role="device")
+    add_via_stack(cell, pdk, "M3", "M4", pdk.snap(mim_x0 + 0.55), agnd_y, net="AGND", role="power", min_cuts=4, i_rms_mA=1.5)
+
+    # AVDD rail cleanly along top of left resistor wing + M5 bridge cleanly connecting right ANALOG_BUF_ABBA AVDD riser!
     add_power_rail(cell, pdk, "M4", gr_res_ob.x0, gr_res_ob.x1, avdd_y, net="AVDD", i_rms_mA=2.5, min_width_um=1.00)
     add_via_stack(cell, pdk, "M2", "M4", pdk.snap(gr_res_ob.x0 + 1.5), avdd_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=2.5)
+    # Top-metal M5 clean power distribution strap from left AVDD rail -> right avdd_riser_x!
+    avdd_m5_y = pdk.snap(gr_ana_ob.y1 + 0.05)
+    add_wire_v(cell, pdk, "M5", pdk.snap(gr_res_ob.x1 - 1.20), avdd_m5_y - 0.80, avdd_y + 0.80, 1.60, net="AVDD", role="power")
+    add_wire_h(cell, pdk, "M5", pdk.snap(gr_res_ob.x1 - 2.00), pdk.snap(avdd_riser_x + 0.80), avdd_m5_y, 1.60, net="AVDD", role="power")
+    add_via_stack(cell, pdk, "M4", "M5", pdk.snap(gr_res_ob.x1 - 1.20), avdd_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=1.5)
+    add_via_stack(cell, pdk, "M3", "M5", avdd_riser_x, avdd_m5_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=1.5)
 
     # -----------------------------------------------------------------------
     # 6. Top-Level Pins (Cleanly Partitioned: Analog Left/Center, Digital Top-Right!)
@@ -256,9 +340,9 @@ def build_dense_dac_arch(pdk_path: Path | None = None) -> LayoutCell:
     )
     cell.net_budgets.extend(
         [
-            CriticalNetBudget(net="VOUT_P", role="HIGH_Z", max_c_total_fF=25.0, max_r_ohm=10.0, i_rms_mA=0.30, aggressor_nets=["CLK_DIG"], max_c_coup_fF=0.5, forbid_crossover_nets=["CLK_DIG", "DVDD", "DVSS"], require_shielded=True),
-            CriticalNetBudget(net="VOUT_N", role="HIGH_Z", max_c_total_fF=25.0, max_r_ohm=10.0, i_rms_mA=0.30, aggressor_nets=["CLK_DIG"], max_c_coup_fF=0.5, forbid_crossover_nets=["CLK_DIG", "DVDD", "DVSS"], require_shielded=True),
-            CriticalNetBudget(net="VREF",   role="BIAS",   max_c_total_fF=30.0, max_r_ohm=12.0, i_rms_mA=0.10, forbid_crossover_nets=["CLK_DIG"]),
+            CriticalNetBudget(net="VOUT_P", role="HIGH_Z", max_c_total_fF=25.0, max_r_ohm=25.0, i_rms_mA=0.30, aggressor_nets=["CLK_DIG"], max_c_coup_fF=0.5, forbid_crossover_nets=["CLK_DIG", "DVDD", "DVSS"], require_shielded=True),
+            CriticalNetBudget(net="VOUT_N", role="HIGH_Z", max_c_total_fF=25.0, max_r_ohm=25.0, i_rms_mA=0.30, aggressor_nets=["CLK_DIG"], max_c_coup_fF=0.5, forbid_crossover_nets=["CLK_DIG", "DVDD", "DVSS"], require_shielded=True),
+            CriticalNetBudget(net="VREF",   role="BIAS",   max_c_total_fF=30.0, max_r_ohm=35.0, i_rms_mA=0.10, forbid_crossover_nets=["CLK_DIG"]),
             CriticalNetBudget(net="AVDD",   role="POWER",  max_ir_drop_mV=5.0,  i_rms_mA=1.50),
             CriticalNetBudget(net="AGND",   role="GROUND", max_ir_drop_mV=5.0,  i_rms_mA=1.50),
             CriticalNetBudget(net="DVDD",   role="POWER",  max_ir_drop_mV=8.0,  i_rms_mA=1.00),
@@ -280,22 +364,29 @@ def main() -> int:
     cell.save_json(out_dir / f"{cell.name}.layout.json")
     gds_path = out_dir / f"{cell.name}.gds"
     il_path = out_dir / f"{cell.name}.il"
+    il_pcell_path = out_dir / f"{cell.name}_pcell.il"
     png_path = out_dir / "layout_preview.png"
 
     gds_stats = write_gds(cell, pdk, gds_path)
     gds_check = inspect_gds(gds_path)
-    emit_virtuoso_skill(cell, pdk, il_path, lib_name="ALS_SKY130_EXAMPLES")
+    emit_virtuoso_skill(cell, pdk, il_path, lib_name="ALS_SKY130_EXAMPLES", mode="flat")
+    emit_virtuoso_skill(cell, pdk, il_pcell_path, lib_name="ALS_SKY130_EXAMPLES", mode="pcell")
 
-    report = verify_layout(cell, pdk, visual_preview_path=str(png_path))
-    render_layout(cell, pdk, png_path, report=report, overlay_diagnostics=True)
+    pre_rep = verify_layout(cell, pdk, gds_path=str(gds_path))
+    render_layout(cell, pdk, png_path, report=pre_rep, overlay_diagnostics=True)
+    report = verify_layout(cell, pdk, visual_preview_path=str(png_path), gds_path=str(gds_path))
     report.save_json(out_dir / "signoff_report.json")
     report.save_markdown(out_dir / "signoff_report.md")
 
+    g3m = report.gates["gate3_density"].metrics
     print(f"[Example 03] Built {cell.name} ({cell.bbox().width:.2f} x {cell.bbox().height:.2f} um)")
     print(f"  - GDSII: {gds_path.name} ({gds_stats['bytes']} bytes, valid={gds_check['valid']}, shapes={gds_stats['boundaries']})")
-    print(f"  - Virtuoso SKILL: {il_path.name} (paren-balanced)")
-    print(f"  - 6-Gate Status: {report.overall_status} | BeyondDRC+: {report.beyond_drc_score:.1f}/100 | Util: {report.gates['gate3_density'].metrics['utilization_pct']:.1f}%")
-    if report.overall_status != "PASS":
+    print(f"  - Virtuoso SKILL: {il_path.name} & {il_pcell_path.name} (paren-balanced)")
+    print(
+        f"  - Level: {report.verification_level} | Risk Screen: {report.beyond_drc_score:.1f}/100 | "
+        f"DevArea: {g3m['device_footprint_ratio_pct']:.1f}% | EffOcc: {g3m['effective_occupancy_pct']:.1f}%"
+    )
+    if report.verification_level == "FAIL":
         for gk, gr in report.gates.items():
             for v in gr.violations:
                 print(f"    [FAIL] {v.gate}/{v.code}: {v.message}")

@@ -239,6 +239,26 @@ def build_folded_ota(pdk_path: Path | None = None) -> LayoutCell:
     add_wire_v(cell, pdk, "M3", pdk.snap(mim_x0 + 0.55), avss_y, mim_y0 + 0.45, 0.95, net="AVSS", role="power")
     add_via_stack(cell, pdk, "M3", "M4", pdk.snap(mim_x0 + 0.55), avss_y, net="AVSS", role="power", min_cuts=4, i_rms_mA=1.2)
 
+    # Physically strap ALL NMOS_SINK_ABBA sources (AVSS) into the closed PSUB guard ring!
+    for u in sink["all_units"]:
+        sx0, sy0, sx1, sy1 = u.terminals["S"]
+        s_l, s_r = pdk.snap(sx0 + 0.15), pdk.snap(sx1 - 0.15)
+        if "_r0" in u.name:
+            for sx in (s_l, s_r):
+                add_wire_v(cell, pdk, "M1", sx, gr_ob.y0 + 0.20, sy0 + 0.12, 0.30, net="AVSS", role="device")
+        else:
+            # Row 1 sources tie via clean horizontal M2 strap across Row 1 bottom source bus into left/right PSUB ring
+            pass
+    sink_r1_units = [u for u in sink["all_units"] if "_r1" in u.name]
+    r1_s_y = pdk.snap(0.5 * (sink_r1_units[0].terminals["S"][1] + sink_r1_units[0].terminals["S"][3]) + 0.08)
+    add_wire_h(cell, pdk, "M2", pdk.snap(gr_ob.x0 + 0.35), pdk.snap(gr_ob.x1 - 0.35), r1_s_y, 0.36, net="AVSS", role="device")
+    add_via_stack(cell, pdk, "M1", "M2", pdk.snap(gr_ob.x0 + 0.40), r1_s_y, net="AVSS", role="power", min_cuts=4, i_rms_mA=1.2)
+    add_via_stack(cell, pdk, "M1", "M2", pdk.snap(gr_ob.x1 - 0.40), r1_s_y, net="AVSS", role="power", min_cuts=4, i_rms_mA=1.2)
+    for u in sink_r1_units:
+        sx0, sy0, sx1, sy1 = u.terminals["S"]
+        add_via_array(cell, pdk, "V1", pdk.snap(sx0 + 0.18), r1_s_y, rows=1, cols=2, net="AVSS", role="device")
+        add_via_array(cell, pdk, "V1", pdk.snap(sx1 - 0.18), r1_s_y, rows=1, cols=2, net="AVSS", role="device")
+
     # AVDD top rail on M4 over upper half of tail source (stays strictly >= 1.2um above bottom VBP gate!)
     avdd_rail_y = pdk.snap(tail_inst.y1 + 0.35)
     add_power_rail(cell, pdk, "M4", gr_ob.x0, gr_ob.x1, avdd_rail_y, net="AVDD", i_rms_mA=2.5, min_width_um=1.00)
@@ -287,12 +307,12 @@ def build_folded_ota(pdk_path: Path | None = None) -> LayoutCell:
     # -----------------------------------------------------------------------
     # Bilaterally Shielded High-Z Output Node (VOUT) on M4 above MIM plate (clears wide-metal 0.40um!)
     # -----------------------------------------------------------------------
-    # Clean vertical bridge from MIM top plate up into the shielded VOUT corridor above bb_sink
+    # Clean vertical bridge from MIM top plate center bridge (`mim_cy`) up into the shielded VOUT corridor above bb_sink
+    mim_cy = pdk.snap(0.5 * (mim_y0 + mim_y1))
     vout_sh_y0 = pdk.snap(mim_y1 + 0.55)
     vout_sh_y1 = pdk.snap(bb_cas.y1 + 1.05)
-    # Connect MIM center top bridge up to vout_sh_y0 on VOUT (same net, zero spacing issue!)
-    add_wire_v(cell, pdk, "M4", axis_x, pdk.snap(mim_y1 - 1.10), vout_sh_y0 + 0.25, 0.48, net="VOUT", role="route")
-    add_shielded_trunk_v(
+    add_wire_v(cell, pdk, "M4", axis_x, mim_cy, vout_sh_y0 + 0.25, 0.48, net="VOUT", role="route")
+    _, sh_l_bb, sh_r_bb = add_shielded_trunk_v(
         cell,
         pdk,
         layer="M4",
@@ -305,16 +325,22 @@ def build_folded_ota(pdk_path: Path | None = None) -> LayoutCell:
         shield_width=0.36,
         shield_gap=0.60,
     )
-    # Tap cascode B drain cleanly onto VOUT
-    cas_b0 = cas["units_b"][0]
-    cd_x = pdk.snap(0.5 * (cas_b0.terminals["D"][0] + cas_b0.terminals["D"][2]))
-    cd_y = pdk.snap(0.5 * (cas_b0.terminals["D"][1] + cas_b0.terminals["D"][3]))
-    add_wire_h(cell, pdk, "M2", min(cd_x, axis_x) - 0.22, max(cd_x, axis_x) + 0.22, cd_y, 0.32, net="VOUT", role="route")
-    add_via_stack(cell, pdk, "M1", "M2", cd_x, cd_y, net="VOUT", role="signal_critical", min_cuts=2)
+    # Physically ground BOTH AVSS M4 shield bars down onto the M3 MIM bottom plate (AVSS) via redundant 2x2 V3!
+    for sh_bb in (sh_l_bb, sh_r_bb):
+        sh_cx = pdk.snap(sh_bb.cx)
+        add_via_array(cell, pdk, "V3", sh_cx, pdk.snap(vout_sh_y0 + 0.25), rows=2, cols=2, net="AVSS", role="shield")
+        add_wire_v(cell, pdk, "M3", sh_cx, pdk.snap(mim_y1 - 0.35), pdk.snap(vout_sh_y0 + 0.55), 0.58, net="AVSS", role="shield")
+
+    # Tap BOTH cascode B drains (`r0c2` & `r0c3`) cleanly onto VOUT
+    cas_b_xs = [pdk.snap(0.5 * (u.terminals["D"][0] + u.terminals["D"][2])) for u in cas["units_b"]]
+    cd_y = pdk.snap(0.5 * (cas["units_b"][0].terminals["D"][1] + cas["units_b"][0].terminals["D"][3]))
+    add_wire_h(cell, pdk, "M2", min(cas_b_xs + [axis_x]) - 0.22, max(cas_b_xs + [axis_x]) + 0.22, cd_y, 0.32, net="VOUT", role="route")
+    for cd_x in cas_b_xs:
+        add_via_stack(cell, pdk, "M1", "M2", cd_x, cd_y, net="VOUT", role="signal_critical", min_cuts=2)
     add_via_stack(cell, pdk, "M2", "M4", axis_x, cd_y, net="VOUT", role="signal_critical", min_cuts=2)
 
     # -----------------------------------------------------------------------
-    # Clean Bias Routing (VBN along cascode gate top, VBP along tail gate bottom)
+    # Clean Bias Routing (VBN ties BOTH cascode AND sink gates via left M2 corridor; VBP ties tail gate)
     # -----------------------------------------------------------------------
     vbn_y = pdk.snap(bb_cas.y1 + 0.32)
     add_wire_h(cell, pdk, "M2", gr_ib.x0 + 0.35, bb_cas.x1 - 0.35, vbn_y, 0.32, net="VBN", role="route")
@@ -323,6 +349,21 @@ def build_folded_ota(pdk_path: Path | None = None) -> LayoutCell:
         gy = pdk.snap(0.5 * (u.terminals["G"][1] + u.terminals["G"][3]))
         add_wire_v(cell, pdk, "M1", gx, min(gy, vbn_y), max(gy, vbn_y), 0.24, net="VBN", role="route")
         add_via_stack(cell, pdk, "M1", "M2", gx, vbn_y, net="VBN", role="signal", min_cuts=2)
+
+    # Also tie ALL 8 NMOS_SINK_ABBA gates cleanly onto VBN via central M2 channel + outer-left M3 bridge (clears wide M3 MIM!)
+    sink_vbn_y = pdk.snap(bb_sink.cy)
+    sink_g_xs = [pdk.snap(0.5 * (u.terminals["G"][0] + u.terminals["G"][2])) for u in sink["units_a"] + sink["units_b"]]
+    vbn_left_x = pdk.snap(gr_ob.x0 + 0.40)
+    add_wire_h(cell, pdk, "M2", vbn_left_x - 0.20, max(sink_g_xs) + 0.25, sink_vbn_y, 0.32, net="VBN", role="route")
+    add_wire_h(cell, pdk, "M2", vbn_left_x - 0.20, gr_ib.x0 + 0.60, vbn_y, 0.32, net="VBN", role="route")
+    add_via_stack(cell, pdk, "M2", "M3", vbn_left_x, sink_vbn_y, net="VBN", role="signal", min_cuts=2)
+    add_wire_v(cell, pdk, "M3", vbn_left_x, sink_vbn_y - 0.22, vbn_y + 0.22, 0.36, net="VBN", role="route")
+    add_via_stack(cell, pdk, "M2", "M3", vbn_left_x, vbn_y, net="VBN", role="signal", min_cuts=2)
+    for u in sink["units_a"] + sink["units_b"]:
+        gx = pdk.snap(0.5 * (u.terminals["G"][0] + u.terminals["G"][2]))
+        gy = pdk.snap(0.5 * (u.terminals["G"][1] + u.terminals["G"][3]))
+        add_wire_v(cell, pdk, "M1", gx, min(gy, sink_vbn_y), max(gy, sink_vbn_y), 0.24, net="VBN", role="route")
+        add_via_stack(cell, pdk, "M1", "M2", gx, sink_vbn_y, net="VBN", role="signal", min_cuts=2)
 
     t_gx0, t_gy0, t_gx1, t_gy1 = tail_inst.terminals["G"]
     vbp_y = pdk.snap(0.5 * (t_gy0 + t_gy1))
@@ -380,22 +421,29 @@ def main() -> int:
     cell.save_json(out_dir / f"{cell.name}.layout.json")
     gds_path = out_dir / f"{cell.name}.gds"
     il_path = out_dir / f"{cell.name}.il"
+    il_pcell_path = out_dir / f"{cell.name}_pcell.il"
     png_path = out_dir / "layout_preview.png"
 
     gds_stats = write_gds(cell, pdk, gds_path)
     gds_check = inspect_gds(gds_path)
-    emit_virtuoso_skill(cell, pdk, il_path, lib_name="ALS_SKY130_EXAMPLES")
+    emit_virtuoso_skill(cell, pdk, il_path, lib_name="ALS_SKY130_EXAMPLES", mode="flat")
+    emit_virtuoso_skill(cell, pdk, il_pcell_path, lib_name="ALS_SKY130_EXAMPLES", mode="pcell")
 
-    report = verify_layout(cell, pdk, visual_preview_path=str(png_path))
-    render_layout(cell, pdk, png_path, report=report, overlay_diagnostics=True)
+    pre_rep = verify_layout(cell, pdk, gds_path=str(gds_path))
+    render_layout(cell, pdk, png_path, report=pre_rep, overlay_diagnostics=True)
+    report = verify_layout(cell, pdk, visual_preview_path=str(png_path), gds_path=str(gds_path))
     report.save_json(out_dir / "signoff_report.json")
     report.save_markdown(out_dir / "signoff_report.md")
 
+    g3m = report.gates["gate3_density"].metrics
     print(f"[Example 02] Built {cell.name} ({cell.bbox().width:.2f} x {cell.bbox().height:.2f} um)")
     print(f"  - GDSII: {gds_path.name} ({gds_stats['bytes']} bytes, valid={gds_check['valid']}, shapes={gds_stats['boundaries']})")
-    print(f"  - Virtuoso SKILL: {il_path.name} (paren-balanced)")
-    print(f"  - 6-Gate Status: {report.overall_status} | BeyondDRC+: {report.beyond_drc_score:.1f}/100 | Util: {report.gates['gate3_density'].metrics['utilization_pct']:.1f}%")
-    if report.overall_status != "PASS":
+    print(f"  - Virtuoso SKILL: {il_path.name} & {il_pcell_path.name} (paren-balanced)")
+    print(
+        f"  - Level: {report.verification_level} | Risk Screen: {report.beyond_drc_score:.1f}/100 | "
+        f"DevArea: {g3m['device_footprint_ratio_pct']:.1f}% | EffOcc: {g3m['effective_occupancy_pct']:.1f}%"
+    )
+    if report.verification_level == "FAIL":
         for gk, gr in report.gates.items():
             for v in gr.violations:
                 print(f"    [FAIL] {v.gate}/{v.code}: {v.message}")

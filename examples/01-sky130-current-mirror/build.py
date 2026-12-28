@@ -124,7 +124,8 @@ def build_current_mirror(pdk_path: Path | None = None) -> LayoutCell:
     add_via_stack(cell, pdk, "M2", "M3", axis_x, vg_y, net="VG", role="signal_critical", min_cuts=2)
 
     # 4. Closed PSUB Guard Ring + Wide EM-Safe VSS Star Ground Rail (M2) + Outer Source Finger Ties!
-    gr = place_guard_ring(cell, pdk, "PSUB_RING_MAIN", bb, net="VSS", kind="PSUB", ring_width_um=0.80, clearance_um=0.55)
+    gr_w = max(0.80, float(pdk.reliability["min_guard_ring_width_um"]))
+    gr = place_guard_ring(cell, pdk, "PSUB_RING_MAIN", bb, net="VSS", kind="PSUB", ring_width_um=gr_w, clearance_um=0.55)
     gr_ob = gr.outer_bbox
     gr_ib = gr.inner_bbox
     vss_rail_y = pdk.snap(0.5 * (gr_ob[1] + gr_ib[1]))
@@ -190,22 +191,30 @@ def main() -> int:
     cell.save_json(out_dir / f"{cell.name}.layout.json")
     gds_path = out_dir / f"{cell.name}.gds"
     il_path = out_dir / f"{cell.name}.il"
+    il_pcell_path = out_dir / f"{cell.name}_pcell.il"
     png_path = out_dir / "layout_preview.png"
 
     gds_stats = write_gds(cell, pdk, gds_path)
     gds_check = inspect_gds(gds_path)
-    emit_virtuoso_skill(cell, pdk, il_path, lib_name="ALS_SKY130_EXAMPLES")
+    emit_virtuoso_skill(cell, pdk, il_path, lib_name="ALS_SKY130_EXAMPLES", mode="flat")
+    emit_virtuoso_skill(cell, pdk, il_pcell_path, lib_name="ALS_SKY130_EXAMPLES", mode="pcell")
 
-    report = verify_layout(cell, pdk, visual_preview_path=str(png_path))
-    render_layout(cell, pdk, png_path, report=report, overlay_diagnostics=True)
+    # Pre-verify -> render diagnostic PNG -> final verify with real on-disk preview & GDS SHA-256 binding!
+    pre_rep = verify_layout(cell, pdk, gds_path=str(gds_path))
+    render_layout(cell, pdk, png_path, report=pre_rep, overlay_diagnostics=True)
+    report = verify_layout(cell, pdk, visual_preview_path=str(png_path), gds_path=str(gds_path))
     report.save_json(out_dir / "signoff_report.json")
     report.save_markdown(out_dir / "signoff_report.md")
 
+    g3m = report.gates["gate3_density"].metrics
     print(f"[Example 01] Built {cell.name} ({cell.bbox().width:.2f} x {cell.bbox().height:.2f} um)")
     print(f"  - GDSII: {gds_path.name} ({gds_stats['bytes']} bytes, valid={gds_check['valid']}, shapes={gds_stats['boundaries']})")
-    print(f"  - Virtuoso SKILL: {il_path.name} (paren-balanced)")
-    print(f"  - 6-Gate Status: {report.overall_status} | BeyondDRC+: {report.beyond_drc_score:.1f}/100 | Util: {report.gates['gate3_density'].metrics['utilization_pct']:.1f}%")
-    if report.overall_status != "PASS":
+    print(f"  - Virtuoso SKILL: {il_path.name} & {il_pcell_path.name} (paren-balanced)")
+    print(
+        f"  - Level: {report.verification_level} | Risk Screen: {report.beyond_drc_score:.1f}/100 | "
+        f"DevArea: {g3m['device_footprint_ratio_pct']:.1f}% | EffOcc: {g3m['effective_occupancy_pct']:.1f}%"
+    )
+    if report.verification_level == "FAIL":
         for gk, gr in report.gates.items():
             for v in gr.violations:
                 print(f"    [FAIL] {v.gate}/{v.code}: {v.message}")

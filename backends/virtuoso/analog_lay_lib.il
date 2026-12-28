@@ -1,10 +1,10 @@
 ;; ============================================================================
-;; analog_lay_lib.il — PDK-Agnostic Cadence Virtuoso SKILL Helper Engine
+;; analog_lay_lib.il — PDK-Agnostic Cadence Virtuoso SKILL Engine (PCell + Routing)
 ;; ============================================================================
 ;; Part of analog-layout-skills (GPL-3.0).
 ;; Zero proprietary PDK rules are hardcoded in this file!
-;; All layer names and via definitions are injected at runtime from your local
-;; PDK profile JSON via als_reg_layer() and als_reg_via().
+;; Supports both native Foundry PCell instantiation (dbCreateParamInstByMasterName)
+;; and deterministic interconnect/guard-ring/via/pin generation.
 ;; ============================================================================
 
 defvar(ALS_LAYER_TBL makeTable("alsLayerTbl" nil))
@@ -36,6 +36,29 @@ procedure(als_open_cell(libName cellName @optional (viewName "layout"))
       error("[ALS] Failed to open %s/%s/%s for write." libName cellName viewName)
     )
     cv
+  )
+)
+
+procedure(als_pcell_inst(cv instName pdkLib pdkCell x y @optional (orient "R0") (paramList nil))
+  let((inst)
+    unless(ddGetObj(pdkLib pdkCell "layout")
+      error("[ALS] Native PDK PCell master %s/%s/layout not found! Check cds.lib and your local PDK profile." pdkLib pdkCell)
+    )
+    inst = dbCreateParamInstByMasterName(
+      cv
+      pdkLib
+      pdkCell
+      "layout"
+      instName
+      list(x y)
+      orient
+      1
+      paramList
+    )
+    unless(inst
+      error("[ALS] Failed to instantiate native PCell %s (%s/%s)." instName pdkLib pdkCell)
+    )
+    inst
   )
 )
 
@@ -81,7 +104,7 @@ procedure(als_via_array(cv logicalVia cx cy rows cols @optional (netName ""))
       )
       via
     else
-      printf("[ALS][WARN] ViaDef '%s' not found in techfile; check your local PDK profile.\n" viaDefName)
+      printf("[ALS][WARN] ViaDef '%s' not found in techfile; verify your local PDK profile.\n" viaDefName)
       nil
     )
   )
@@ -109,4 +132,4 @@ procedure(als_pin(cv logicalLayer pinName x0 y0 x1 y1 @optional (direction "inpu
   )
 )
 
-printf("[ALS] Loaded analog_lay_lib.il successfully.\n")
+printf("[ALS] Loaded analog_lay_lib.il (native PCell + routing engine) successfully.\n")

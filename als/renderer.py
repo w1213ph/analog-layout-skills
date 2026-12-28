@@ -314,19 +314,19 @@ def render_layout(
         spine.set_color("#334155")
     ax.grid(True, color="#1e293b", linestyle=":", linewidth=0.6, zorder=0)
 
-    # Header title + scorecard subtitle
-    title_str = f"{cell.name}  ({pdk.name}) — {bb.width:.2f} × {bb.height:.2f} µm ({bb.area:.1f} µm²)"
+    # Header title + scorecard subtitle (centered on figure so portrait layouts never clip)
+    title_str = f"{cell.name} ({pdk.name}) — {bb.width:.2f} × {bb.height:.2f} µm ({bb.area:.1f} µm²)"
     if report:
         g3m = report.gates["gate3_density"].metrics
         sub_str = (
-            f"6-Gate: {report.overall_status}  |  BeyondDRC+: {report.beyond_drc_score:.0f}/100  |  "
-            f"Util: {g3m['utilization_pct']:.1f}%  |  MaxVoid: {g3m['largest_void_ratio']*100:.1f}%  |  "
-            f"DRC Errs: {len(report.gates['gate1_drc'].violations)}  |  SHA: {report.layout_sha256[:10]}"
+            f"{report.verification_level} | Risk: {report.beyond_drc_score:.0f}/100 | "
+            f"DevArea: {g3m['device_footprint_ratio_pct']:.1f}% | EffOcc: {g3m['effective_occupancy_pct']:.1f}% | "
+            f"Void: {g3m['largest_void_ratio']*100:.1f}% | DRC: {len(report.gates['gate1_drc'].violations)} | SHA: {report.layout_sha256[:8]}"
         )
-        title_color = "#4ade80" if report.overall_status == "PASS" else "#f87171"
-        ax.set_title(title_str + "\n" + sub_str, color=title_color, fontsize=10, fontweight="bold", pad=12)
+        title_color = "#4ade80" if report.verification_level != "FAIL" else "#f87171"
+        fig.suptitle(title_str + "\n" + sub_str, color=title_color, fontsize=9.2, fontweight="bold", y=0.98)
     else:
-        ax.set_title(title_str, color="#f8fafc", fontsize=11, fontweight="bold", pad=10)
+        fig.suptitle(title_str, color="#f8fafc", fontsize=10.5, fontweight="bold", y=0.97)
 
     # Clean side legend
     legend_handles = []

@@ -1,4 +1,4 @@
-"""End-to-end tests for all 3 progressive examples, GDSII binary writer, Virtuoso SKILL emitter, and CLI scripts."""
+"""End-to-end tests for all 3 SKY130 examples, GDSII binary writer, native PCell Virtuoso emitter, sensitivity budgets, and CLI."""
 
 from __future__ import annotations
 
@@ -16,6 +16,13 @@ if str(ROOT) not in sys.path:
 from als.gds_writer import inspect_gds, write_gds
 from als.pdk import load_pdk
 from als.renderer import render_svg
+from als.sensitivity import (
+    MetricMarginSpec,
+    NetSensitivityRow,
+    compare_pre_post_metrics,
+    derive_budgets_from_sensitivity,
+    pole_shift_percent,
+)
 from als.verifier import verify_layout
 from als.virtuoso_emitter import check_skill_paren_balance, emit_virtuoso_skill
 
@@ -35,35 +42,34 @@ class TestExamplesAndBackends(unittest.TestCase):
         cls.pdk = load_pdk(cls.pdk_path)
 
     def _assert_example_clean(self, cell) -> None:
-        rep = verify_layout(cell, self.pdk, visual_preview_path="preview.png")
-        self.assertEqual(rep.overall_status, "PASS", rep.to_markdown())
-        self.assertEqual(rep.beyond_drc_score, 100.0, rep.to_markdown())
-        self.assertEqual(len(rep.gates["gate1_drc"].violations), 0)
-        self.assertEqual(len(rep.gates["gate2_lvs_lite"].violations), 0)
-        self.assertEqual(len(rep.gates["gate3_density"].violations), 0)
-        self.assertEqual(len(rep.gates["gate4_beyond_drc"].violations), 0)
-        self.assertEqual(len(rep.gates["gate5_parasitics"].violations), 0)
-
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
             gds_p = td / f"{cell.name}.gds"
-            il_p = td / f"{cell.name}.il"
+            il_flat_p = td / f"{cell.name}.il"
+            il_pcell_p = td / f"{cell.name}_pcell.il"
             svg_p = td / f"{cell.name}.svg"
 
             stats = write_gds(cell, self.pdk, gds_p)
             self.assertGreater(stats["bytes"], 200)
-            self.assertGreater(stats["boundaries"], 20)
             check = inspect_gds(gds_p)
             self.assertTrue(check["valid"])
             self.assertIn(cell.name, check["structures"])
 
-            emit_virtuoso_skill(cell, self.pdk, il_p)
-            check_skill_paren_balance(il_p.read_text(encoding="utf-8"))
+            render_svg(cell, self.pdk, svg_p)
+            rep = verify_layout(cell, self.pdk, visual_preview_path=str(svg_p), gds_path=str(gds_p))
+            self.assertEqual(rep.verification_level, "INTERNAL_CHECK_PASS", rep.to_markdown())
+            self.assertEqual(rep.beyond_drc_score, 100.0, rep.to_markdown())
+            for gk in ("gate1_drc", "gate2_lvs_lite", "gate3_density", "gate4_beyond_drc", "gate5_parasitics", "gate6_artifacts"):
+                self.assertEqual(rep.gates[gk].status, "PASS", f"{gk} failed:\n{rep.to_markdown()}")
 
-            render_svg(cell, self.pdk, svg_p, report=rep)
-            svg_txt = svg_p.read_text(encoding="utf-8")
-            self.assertIn("<svg", svg_txt)
-            self.assertIn(cell.name, svg_txt)
+            emit_virtuoso_skill(cell, self.pdk, il_flat_p, mode="flat")
+            emit_virtuoso_skill(cell, self.pdk, il_pcell_p, mode="pcell")
+            flat_code = il_flat_p.read_text(encoding="utf-8")
+            pcell_code = il_pcell_p.read_text(encoding="utf-8")
+            check_skill_paren_balance(flat_code)
+            check_skill_paren_balance(pcell_code)
+            self.assertIn("als_pcell_inst(", pcell_code)
+            self.assertNotIn('als_rect(cv "DIFF"', pcell_code)
 
     def test_example_01_current_mirror_passes_strict(self) -> None:
         mod = _load_module(ROOT / "examples" / "01-sky130-current-mirror" / "build.py", "ex01_mod")
@@ -77,36 +83,68 @@ class TestExamplesAndBackends(unittest.TestCase):
         mod = _load_module(ROOT / "examples" / "03-dense-dac-architecture" / "build.py", "ex03_mod")
         self._assert_example_clean(mod.build_dense_dac_arch(self.pdk_path))
 
-    def test_skill_paren_balance_catches_unbalanced_code(self) -> None:
+    def test_skill_paren_balance_and_helper_lib(self) -> None:
         check_skill_paren_balance('(procedure foo() (let ((x 1)) x))')
         with self.assertRaises(ValueError):
             check_skill_paren_balance('(procedure foo() (let ((x 1)) x)')
-        with self.assertRaises(ValueError):
-            check_skill_paren_balance('(procedure foo()) )')
-
-    def test_virtuoso_helper_library_has_balanced_parens(self) -> None:
         il_lib = (ROOT / "backends" / "virtuoso" / "analog_lay_lib.il").read_text(encoding="utf-8")
         check_skill_paren_balance(il_lib)
+        self.assertIn("procedure(als_pcell_inst(", il_lib)
 
-    def test_cli_new_layout_task_scaffolds_all_planning_docs(self) -> None:
+    def test_sensitivity_budget_and_pre_post_auditor(self) -> None:
+        f_pre, f_post, dpct = pole_shift_percent(1e6, 100.0, 10.0)
+        self.assertAlmostEqual(f_pre, 1.5915, places=3)
+        self.assertAlmostEqual(dpct, -9.09, places=1)
+
+        margins = [
+            MetricMarginSpec(name="GBW_MHz", pre_value=50.0, max_degradation_pct=6.0, direction="higher_is_better"),
+            MetricMarginSpec(name="PM_deg", pre_value=68.0, max_degradation_abs=4.0, direction="higher_is_better"),
+        ]
+        sens = [
+            NetSensitivityRow(
+                net="V_HIGHZ",
+                role="HIGH_Z",
+                d_metric_per_fF={"GBW_MHz": -0.15, "PM_deg": -0.20},
+                d_metric_per_ohm={"PM_deg": -0.05},
+                aggressor_nets=["CLK_DIG"],
+            ),
+            NetSensitivityRow(net="AVDD", role="POWER", i_rms_mA=2.0),
+        ]
+        budgets = derive_budgets_from_sensitivity(margins, sens, safety_factor=0.5)
+        b_hz = [b for b in budgets if b.net == "V_HIGHZ"][0]
+        self.assertIsNotNone(b_hz.max_c_total_fF)
+        self.assertLessEqual(b_hz.max_c_total_fF, 15.0)
+        self.assertTrue(b_hz.require_shielded)
+        self.assertIn("CLK_DIG", b_hz.forbid_crossover_nets)
+
+        cmp_ok = compare_pre_post_metrics(margins, {"GBW_MHz": 48.0, "PM_deg": 65.5})
+        self.assertEqual(cmp_ok["overall"], "PASS")
+        cmp_bad = compare_pre_post_metrics(margins, {"GBW_MHz": 42.0, "PM_deg": 65.5})
+        self.assertEqual(cmp_bad["overall"], "FAIL")
+
+    def test_cli_verify_layout_tier_enforcement(self) -> None:
+        mod = _load_module(ROOT / "examples" / "01-sky130-current-mirror" / "build.py", "ex01_cli")
+        cell = mod.build_current_mirror(self.pdk_path)
         with tempfile.TemporaryDirectory() as tmp:
-            res = subprocess.run(
-                [sys.executable, str(ROOT / "scripts" / "new_layout_task.py"), "--cell", "demo_amp", "--dir", tmp],
+            td = Path(tmp)
+            ir_p = cell.save_json(td / "cm.layout.json")
+            svg_p = td / "preview.svg"
+            render_svg(cell, self.pdk, svg_p)
+            # --strict passes at INTERNAL_CHECK_PASS
+            r1 = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "verify_layout.py"), "--layout", str(ir_p), "--pdk", str(self.pdk_path), "--preview", str(svg_p), "--strict"],
                 capture_output=True,
                 text=True,
-                check=True,
             )
-            self.assertIn("Initialized tapeout planning workspace", res.stdout)
-            plan_dir = Path(tmp) / "planning"
-            for fname in (
-                "01_layout_spec.md",
-                "02_device_budget.md",
-                "03_matching_and_isolation.md",
-                "04_critical_nets.md",
-                "05_floorplan_options.md",
-                "06_independent_audit.md",
-            ):
-                self.assertTrue((plan_dir / fname).exists(), f"Missing {fname}")
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertIn("INTERNAL_CHECK_PASS", r1.stdout)
+            # --require-tapeout-ready MUST fail when external signoff is NOT RUN!
+            r2 = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "verify_layout.py"), "--layout", str(ir_p), "--pdk", str(self.pdk_path), "--preview", str(svg_p), "--require-tapeout-ready"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r2.returncode, 0)
 
 
 if __name__ == "__main__":
