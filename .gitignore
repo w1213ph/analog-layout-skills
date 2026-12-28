@@ -13,7 +13,6 @@ out/
 runs/
 *.local.json
 profiles/*.local.json
-profiles/*smic*
 profiles/*tsmc*
 profiles/*gf_private*
 profiles/*umc*

@@ -1,0 +1,168 @@
+{
+  "name": "smic18mmrf",
+  "license_notice": "Sanitized 180nm 1P6M RF/Analog layout adapter profile for native Virtuoso PCell instantiation and internal pre-screen verification. Replace environment variable placeholders with your licensed local PDK signoff decks for foundry DRC/LVS/PEX.",
+  "node_nm": 180,
+  "mfg_grid_um": 0.005,
+  "gds_unit_m": 1e-6,
+  "gds_dbu_m": 1e-9,
+  "external_signoff_decks": {
+    "pdk_lib_path": "${SMIC18MMRF_PDK_DIR}/smic18mmrf",
+    "calibre_drc": "${SMIC18MMRF_CALIBRE_DRC}",
+    "calibre_antenna": "${SMIC18MMRF_CALIBRE_ANTENNA}",
+    "calibre_lvs": "${SMIC18MMRF_CALIBRE_LVS}",
+    "qrc_typ": "${SMIC18MMRF_QRC_TYP}",
+    "qrc_cmin": "${SMIC18MMRF_QRC_CMIN}",
+    "qrc_cmax": "${SMIC18MMRF_QRC_CMAX}",
+    "emx_kit": "${SMIC18MMRF_EMX_KIT}"
+  },
+  "layers": {
+    "NW":    { "virtuoso_name": "NW",   "gds_layer": 14,  "gds_datatype": 0, "min_width_um": 0.86, "min_spacing_um": 1.40, "preferred_dir": "ANY" },
+    "DNW":   { "virtuoso_name": "DNW",  "gds_layer": 19,  "gds_datatype": 0, "min_width_um": 3.00, "min_spacing_um": 5.00, "preferred_dir": "ANY" },
+    "PSUB":  { "virtuoso_name": "PSUB", "gds_layer": 85,  "gds_datatype": 0, "min_width_um": 0.84, "min_spacing_um": 0.84, "preferred_dir": "ANY" },
+    "DIFF":  { "virtuoso_name": "AA",   "gds_layer": 10,  "gds_datatype": 0, "min_width_um": 0.22, "min_spacing_um": 0.28, "preferred_dir": "ANY" },
+    "TAP":   { "virtuoso_name": "AA",   "gds_layer": 10,  "gds_datatype": 0, "min_width_um": 0.22, "min_spacing_um": 0.28, "preferred_dir": "ANY" },
+    "NSDM":  { "virtuoso_name": "SN",   "gds_layer": 40,  "gds_datatype": 0, "min_width_um": 0.44, "min_spacing_um": 0.44, "preferred_dir": "ANY" },
+    "PSDM":  { "virtuoso_name": "SP",   "gds_layer": 43,  "gds_datatype": 0, "min_width_um": 0.44, "min_spacing_um": 0.44, "preferred_dir": "ANY" },
+    "POLY":  { "virtuoso_name": "GT",   "gds_layer": 30,  "gds_datatype": 0, "min_width_um": 0.18, "min_spacing_um": 0.25, "r_sheet_ohm_sq": 8.0, "c_area_fF_um2": 0.095, "c_fringe_fF_um": 0.050, "preferred_dir": "V" },
+    "LI1":   { "virtuoso_name": "M1",   "gds_layer": 61,  "gds_datatype": 0, "pin_datatype": 0, "min_width_um": 0.23, "min_spacing_um": 0.23, "r_sheet_ohm_sq": 0.080, "c_area_fF_um2": 0.032, "c_fringe_fF_um": 0.044, "c_coup_fF_um_at_min_s": 0.085, "j_max_mA_um": 1.00, "preferred_dir": "H" },
+    "M1":    { "virtuoso_name": "M1",   "gds_layer": 61,  "gds_datatype": 0, "pin_datatype": 0, "min_width_um": 0.23, "min_spacing_um": 0.23, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.080, "c_area_fF_um2": 0.032, "c_fringe_fF_um": 0.044, "c_coup_fF_um_at_min_s": 0.085, "j_max_mA_um": 1.00, "preferred_dir": "H" },
+    "M2":    { "virtuoso_name": "M2",   "gds_layer": 62,  "gds_datatype": 0, "pin_datatype": 0, "min_width_um": 0.28, "min_spacing_um": 0.28, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.080, "c_area_fF_um2": 0.019, "c_fringe_fF_um": 0.040, "c_coup_fF_um_at_min_s": 0.082, "j_max_mA_um": 1.00, "preferred_dir": "V" },
+    "M3":    { "virtuoso_name": "M3",   "gds_layer": 63,  "gds_datatype": 0, "pin_datatype": 0, "min_width_um": 0.28, "min_spacing_um": 0.28, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.080, "c_area_fF_um2": 0.014, "c_fringe_fF_um": 0.038, "c_coup_fF_um_at_min_s": 0.080, "j_max_mA_um": 1.00, "preferred_dir": "H" },
+    "M4":    { "virtuoso_name": "M4",   "gds_layer": 64,  "gds_datatype": 0, "pin_datatype": 0, "min_width_um": 0.28, "min_spacing_um": 0.28, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.080, "c_area_fF_um2": 0.011, "c_fringe_fF_um": 0.036, "c_coup_fF_um_at_min_s": 0.078, "j_max_mA_um": 1.00, "preferred_dir": "V" },
+    "M5":    { "virtuoso_name": "M5",   "gds_layer": 65,  "gds_datatype": 0, "pin_datatype": 0, "min_width_um": 0.28, "min_spacing_um": 0.28, "wide_threshold_um": 10.0, "wide_spacing_um": 0.60, "r_sheet_ohm_sq": 0.080, "c_area_fF_um2": 0.009, "c_fringe_fF_um": 0.035, "c_coup_fF_um_at_min_s": 0.075, "j_max_mA_um": 1.00, "preferred_dir": "H" },
+    "M6":    { "virtuoso_name": "M6",   "gds_layer": 66,  "gds_datatype": 0, "pin_datatype": 0, "min_width_um": 2.60, "min_spacing_um": 2.50, "wide_threshold_um": 10.0, "wide_spacing_um": 2.50, "r_sheet_ohm_sq": 0.015, "c_area_fF_um2": 0.006, "c_fringe_fF_um": 0.055, "c_coup_fF_um_at_min_s": 0.068, "j_max_mA_um": 4.00, "preferred_dir": "ANY" },
+    "MIM":   { "virtuoso_name": "MIM",  "gds_layer": 58,  "gds_datatype": 0, "min_width_um": 4.00, "min_spacing_um": 1.20, "preferred_dir": "ANY" },
+    "RESID": { "virtuoso_name": "HRP",  "gds_layer": 39,  "gds_datatype": 0, "min_width_um": 0.44, "min_spacing_um": 0.44, "preferred_dir": "ANY" },
+    "M1B":   { "virtuoso_name": "M1B",  "gds_layer": 151, "gds_datatype": 0, "min_width_um": 1.00, "min_spacing_um": 0.50, "preferred_dir": "ANY" },
+    "M2B":   { "virtuoso_name": "M2B",  "gds_layer": 152, "gds_datatype": 0, "min_width_um": 1.00, "min_spacing_um": 0.50, "preferred_dir": "ANY" },
+    "M3B":   { "virtuoso_name": "M3B",  "gds_layer": 153, "gds_datatype": 0, "min_width_um": 1.00, "min_spacing_um": 0.50, "preferred_dir": "ANY" },
+    "M4B":   { "virtuoso_name": "M4B",  "gds_layer": 154, "gds_datatype": 0, "min_width_um": 1.00, "min_spacing_um": 0.50, "preferred_dir": "ANY" },
+    "M5B":   { "virtuoso_name": "M5B",  "gds_layer": 155, "gds_datatype": 0, "min_width_um": 1.00, "min_spacing_um": 0.50, "preferred_dir": "ANY" },
+    "M6B":   { "virtuoso_name": "M6B",  "gds_layer": 156, "gds_datatype": 0, "min_width_um": 1.00, "min_spacing_um": 0.50, "preferred_dir": "ANY" },
+    "PRB":   { "virtuoso_name": "prBoundary", "gds_layer": 235, "gds_datatype": 4, "min_width_um": 0.01, "min_spacing_um": 0.0, "preferred_dir": "ANY" }
+  },
+  "vias": {
+    "LICON": { "virtuoso_via_def": "M1_AA", "bottom_layer": "DIFF", "top_layer": "LI1", "cut_size_um": 0.22, "cut_spacing_um": 0.25, "enc_bottom_um": 0.10, "enc_top_um": 0.06, "r_via_ohm": 10.0, "i_max_mA_per_cut": 0.15, "gds_layer": 50, "gds_datatype": 0 },
+    "MCON":  { "virtuoso_via_def": "M1_AA", "bottom_layer": "LI1",  "top_layer": "M1",  "cut_size_um": 0.22, "cut_spacing_um": 0.25, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 10.0, "i_max_mA_per_cut": 0.15, "gds_layer": 50, "gds_datatype": 0 },
+    "V1":    { "virtuoso_via_def": "M2_M1", "bottom_layer": "M1",   "top_layer": "M2",  "cut_size_um": 0.26, "cut_spacing_um": 0.26, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.5,  "i_max_mA_per_cut": 0.30, "gds_layer": 70, "gds_datatype": 0 },
+    "V2":    { "virtuoso_via_def": "M3_M2", "bottom_layer": "M2",   "top_layer": "M3",  "cut_size_um": 0.26, "cut_spacing_um": 0.26, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.5,  "i_max_mA_per_cut": 0.30, "gds_layer": 71, "gds_datatype": 0 },
+    "V3":    { "virtuoso_via_def": "M4_M3", "bottom_layer": "M3",   "top_layer": "M4",  "cut_size_um": 0.26, "cut_spacing_um": 0.26, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.5,  "i_max_mA_per_cut": 0.30, "gds_layer": 72, "gds_datatype": 0 },
+    "V4":    { "virtuoso_via_def": "M5_M4", "bottom_layer": "M4",   "top_layer": "M5",  "cut_size_um": 0.26, "cut_spacing_um": 0.26, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.5,  "i_max_mA_per_cut": 0.30, "gds_layer": 73, "gds_datatype": 0 },
+    "V5":    { "virtuoso_via_def": "M6_M5", "bottom_layer": "M5",   "top_layer": "M6",  "cut_size_um": 0.36, "cut_spacing_um": 0.35, "enc_bottom_um": 0.06, "enc_top_um": 0.45, "r_via_ohm": 1.2,  "i_max_mA_per_cut": 1.20, "gds_layer": 74, "gds_datatype": 0 }
+  },
+  "devices": {
+    "nmos": {
+      "virtuoso_lib": "smic18mmrf",
+      "virtuoso_cell": "n18_ckt",
+      "min_l_um": 0.18,
+      "min_fw_um": 0.42,
+      "sd_width_um": 0.50,
+      "poly_ext_um": 0.22,
+      "imp_enc_um": 0.18,
+      "nw_enc_um": 0.0,
+      "pcell_param_map": {
+        "fw_um": ["fw", "um_str"],
+        "l_um": ["l", "um_str"],
+        "nf": ["fingers", "int_str"]
+      }
+    },
+    "pmos": {
+      "virtuoso_lib": "smic18mmrf",
+      "virtuoso_cell": "p18_ckt",
+      "min_l_um": 0.18,
+      "min_fw_um": 0.42,
+      "sd_width_um": 0.50,
+      "poly_ext_um": 0.22,
+      "imp_enc_um": 0.18,
+      "nw_enc_um": 0.43,
+      "pcell_param_map": {
+        "fw_um": ["fw", "um_str"],
+        "l_um": ["l", "um_str"],
+        "nf": ["fingers", "int_str"]
+      }
+    },
+    "dnw_nmos": {
+      "virtuoso_lib": "smic18mmrf",
+      "virtuoso_cell": "n18_dnw_ckt",
+      "min_l_um": 0.18,
+      "min_fw_um": 0.42,
+      "pcell_param_map": {
+        "fw_um": ["fw", "um_str"],
+        "l_um": ["l", "um_str"],
+        "nf": ["fingers", "int_str"]
+      },
+      "extra_pcell_params": {
+        "rmDnwGR": { "type": "bool", "value": false }
+      }
+    },
+    "rf_nmos": {
+      "virtuoso_lib": "smic18mmrf",
+      "virtuoso_cell": "n18_ckt_rf",
+      "min_l_um": 0.18,
+      "min_fw_um": 1.00,
+      "pcell_param_map": {
+        "fw_um": ["w", "um_str"],
+        "l_um": ["l", "um_str"],
+        "nf": ["fingers", "int_str"]
+      },
+      "extra_pcell_params": {
+        "Guardring": { "type": "bool", "value": true }
+      }
+    },
+    "rf_pmos": {
+      "virtuoso_lib": "smic18mmrf",
+      "virtuoso_cell": "p18_ckt_rf",
+      "min_l_um": 0.18,
+      "min_fw_um": 1.00,
+      "pcell_param_map": {
+        "fw_um": ["w", "um_str"],
+        "l_um": ["l", "um_str"],
+        "nf": ["fingers", "int_str"]
+      },
+      "extra_pcell_params": {
+        "Guardring": { "type": "bool", "value": true }
+      }
+    },
+    "resistor": {
+      "virtuoso_lib": "smic18mmrf",
+      "virtuoso_cell": "rhrpo_ckt",
+      "r_sheet_ohm_sq": 1000.0,
+      "min_w_um": 0.50,
+      "max_seg_l_um": 100.0,
+      "seg_pitch_extra_um": 0.50,
+      "head_ext_um": 0.60,
+      "pcell_param_map": {
+        "w_um": ["segW", "um_str"],
+        "seg_l_um": ["segL", "um_str"]
+      },
+      "extra_pcell_params": {
+        "leftDummy": { "type": "bool", "value": true },
+        "rightDummy": { "type": "bool", "value": true },
+        "cntOnDummy": { "type": "bool", "value": true }
+      }
+    },
+    "mim_cap": {
+      "virtuoso_lib": "smic18mmrf",
+      "virtuoso_cell": "mim2_ckt",
+      "bottom_metal": "M5",
+      "top_metal": "M6",
+      "cap_density_fF_um2": 2.0,
+      "margin_um": 1.20,
+      "legal_over_active": true,
+      "pcell_param_map": {
+        "w_um": ["w", "um_str"],
+        "l_um": ["l", "um_str"]
+      }
+    }
+  },
+  "reliability": {
+    "min_guard_ring_width_um": 0.84,
+    "min_analog_digital_sep_um": 5.0,
+    "min_vias_power": 4,
+    "min_vias_signal_critical": 2,
+    "max_centroid_err_um": 0.15,
+    "max_wpe_delta_um": 0.25,
+    "target_macro_utilization_pct": 85.0,
+    "max_unexplained_void_ratio": 0.12
+  }
+}

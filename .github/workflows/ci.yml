@@ -27,7 +27,12 @@ jobs:
         run: |
           python - <<'EOF'
           import pathlib, sys
-          forbidden_text = ["smic18", "tsmc28", "bridge_ed25519", "192.168."]
+          forbidden_text = [
+              "bridge_ed25519", "192.168.", "/home/eda/", "/home/wangph/",
+              "tsmc18", "tsmc28", "tsmc90", "ripple_to", "bthp_layout",
+              "rivierawaves", "smic18rf-to", "spdk18mserf", "smic_caldrc",
+              "smic_callvs", "smic_cciqrc",
+          ]
           forbidden_suffixes = (".tf", ".drf", ".scs", ".key", ".pem", ".gds", ".oa")
           hits = []
           for p in pathlib.Path(".").rglob("*"):
@@ -51,7 +56,7 @@ jobs:
       - name: Run full fault-injection & backend unit test suite
         run: python -m unittest discover -s tests -v
 
-      - name: Build and strictly verify all 3 SKY130 progressive examples
+      - name: Build and strictly verify all 4 progressive examples (SKY130 + smic18mmrf)
         run: |
           python examples/01-sky130-current-mirror/build.py
           python scripts/verify_layout.py --layout examples/01-sky130-current-mirror/out/sky130_abba_current_mirror.layout.json --pdk profiles/sky130A_public.json --strict
@@ -59,6 +64,8 @@ jobs:
           python scripts/verify_layout.py --layout examples/02-sky130-folded-ota/out/sky130_folded_cascode_ota.layout.json --pdk profiles/sky130A_public.json --strict
           python examples/03-dense-dac-architecture/build.py
           python scripts/verify_layout.py --layout examples/03-dense-dac-architecture/out/sky130_dense_mixed_signal_dac.layout.json --pdk profiles/sky130A_public.json --strict
+          python examples/04-smic18mmrf-pcell-mirror/build.py
+          python scripts/verify_layout.py --layout examples/04-smic18mmrf-pcell-mirror/out/smic18mmrf_abba_current_mirror.layout.json --pdk profiles/smic18mmrf.json --strict
 
       - name: Upload generated GDSII, SKILL, PNG previews, and signoff reports
         uses: actions/upload-artifact@v4

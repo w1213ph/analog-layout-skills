@@ -182,7 +182,7 @@ class TestAntiBombGates(unittest.TestCase):
             if d.name.startswith("NMOS_MIRROR_ABBA_A_r0"):
                 d.x0 += 3.0
                 d.x1 += 3.0
-                d.orientation = "R90"
+                d.orientation = "MY"
                 break
         cell.matching_groups[0].dummies.clear()
         cell.add_rect("M3", 25.0, 2.0, 25.4, 22.0, net="IREF", role="route")
@@ -205,6 +205,20 @@ class TestAntiBombGates(unittest.TestCase):
             "ANTENNA_RATIO_RISK",
         ):
             self.assertIn(expected, codes)
+
+    def test_09b_gate4_catches_orientation_axis_and_inconsistent_unit_size(self) -> None:
+        cell = self._fresh_cm()
+        # Even if mirrored R0/MY were allowed (require_same_orientation=False), mixing 0-deg & 90-deg MUST FAIL!
+        cell.matching_groups[0].require_same_orientation = False
+        for d in cell.devices:
+            if d.name.startswith("NMOS_MIRROR_ABBA_A_r0"):
+                d.orientation = "R90"
+                d.params["fw_um"] = 1.80  # breaks uniform unit quantization!
+                break
+        rep = verify_layout(cell, self.pdk)
+        codes = {v.code for v in rep.gates["gate4_beyond_drc"].violations}
+        self.assertIn("ORIENTATION_AXIS_MISMATCH", codes)
+        self.assertIn("INCONSISTENT_UNIT_SIZE", codes)
 
     def test_10_gate5_catches_crossover_missing_shield_and_fill_keepout(self) -> None:
         cell = self._fresh_cm()

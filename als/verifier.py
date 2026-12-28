@@ -1041,9 +1041,21 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
                     f"Matching group '{mg.name}' centroid error dX={worst_dx:.3f}um, dY={worst_dy:.3f}um > max {max_cerr:.3f}um",
                 )
             )
-        if mg.require_same_orientation and active_devs_mg:
+        if active_devs_mg:
             orients = {d.orientation for d in active_devs_mg}
-            if len(orients) > 1:
+            # Single-axis gate orientation discipline (never mix 0/180-deg and 90/270-deg poly axes in matched banks!)
+            axes = {"90_DEG" if ("90" in o or "270" in o) else "0_DEG" for o in orients}
+            if len(axes) > 1:
+                match_fail += 1
+                viols.append(
+                    Violation(
+                        "gate4_beyond_drc",
+                        "ORIENTATION_AXIS_MISMATCH",
+                        "CRITICAL",
+                        f"Matching group '{mg.name}' mixes 0-deg and 90-deg poly orientation axes ({sorted(orients)})",
+                    )
+                )
+            elif mg.require_same_orientation and len(orients) > 1:
                 match_fail += 1
                 viols.append(
                     Violation(
@@ -1053,6 +1065,24 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
                         f"Matching group '{mg.name}' mixes orientations {sorted(orients)}",
                     )
                 )
+            # Uniform unit-transistor quantization check (same unit finger width fw_um and channel length l_um)
+            mos_active = [d for d in active_devs_mg if d.kind in ("nmos", "pmos", "rf_nmos", "rf_pmos", "dnw_nmos")]
+            if len(mos_active) >= 2:
+                unit_sigs = {
+                    (round(float(d.params["fw_um"]), 4), round(float(d.params["l_um"]), 4))
+                    for d in mos_active
+                    if "fw_um" in d.params and "l_um" in d.params
+                }
+                if len(unit_sigs) > 1:
+                    match_fail += 1
+                    viols.append(
+                        Violation(
+                            "gate4_beyond_drc",
+                            "INCONSISTENT_UNIT_SIZE",
+                            "HIGH",
+                            f"Matching group '{mg.name}' uses inconsistent MOS unit (fw_um, l_um) sizes {sorted(unit_sigs)}",
+                        )
+                    )
         dum_insts = [dev_map[dn] for dn in mg.dummies if dn in dev_map]
         if len(dum_insts) < 2:
             match_fail += 1

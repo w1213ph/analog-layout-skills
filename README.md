@@ -4,7 +4,7 @@
 
 面向模拟与混合信号集成电路的 AI 辅助版图设计工具，支持约束提取、参数化器件排列、层次化布线、GDSII 与 Cadence Virtuoso SKILL（含原生 PDK PCell 实例化）双后端生成，以及几何连通性、匹配、可靠性与寄生风险预检。
 
-项目提供开源 SKY130A 示例与商业 PDK（如 180 nm 射频/模拟/BCD 工艺）的本地私有化适配接口。**内置检查用于版图设计阶段的快速风险筛查（`INTERNAL_CHECK_PASS`），不能替代目标工艺的独立 Foundry 物理验证（DRC / LVS / ERC / Antenna / Density）与分布式 PEX 全角后仿真。**
+项目提供开源 **SKY130A** 示例与 **SMIC 0.18 µm RF/Analog (`smic18mmrf`)** 脱敏工程框架（含原生 Virtuoso PCell 映射、1P6M 正交分层规范与本地签核接入模板）。**内置检查用于版图设计阶段的快速风险筛查（`INTERNAL_CHECK_PASS`），不能替代目标工艺的独立 Foundry 物理验证（DRC / LVS / ERC / Antenna / Density）与分布式 PEX 全角后仿真。**
 
 ---
 
@@ -54,27 +54,31 @@ python examples/02-sky130-folded-ota/build.py
 # 3. 混合信号示例：高密度分段 DAC 架构（Dummy 填孔电阻阵 + 屏蔽差分通道 + 隔离数字区）
 python examples/03-dense-dac-architecture/build.py
 
-# 4. 运行 18 项故障注入与后端单元测试（验证物理开路、缺孔、短路、端子错连、篡改报告均被拦截）
+# 4. SMIC 0.18 µm RF/Analog 示例：原生 PCell 2D ABBA 电流镜（精确 X=0 对称轴 + 2×2 多孔 + M1B..M6B 阻挡）
+python examples/04-smic18mmrf-pcell-mirror/build.py
+
+# 5. 运行 20 项故障注入与后端单元测试（验证物理开路、缺孔、短路、端子错连、混轴朝向、单元尺寸不一致、篡改报告均被拦截）
 python -m unittest discover -s tests -v
 ```
 
-### 开源 SKY130 示例渲染与实测指标
+### 端到端示例渲染与实测指标（SKY130A + SMIC18MMRF）
 
 > 说明：面积指标明确区分 **Active Area Ratio**（原始 `DIFF+TAP+POLY+MIM` 面积比）、**Device Footprint Ratio**（原始器件与保护环包围盒占比）与 **Effective Occupancy**（考虑合理布线预留后用于空白区定位的有效占用率），不把后者直接等同于 100% 物理硅片占比。
 
-| 示例 | 尺寸 (µm) | Active Area | Device Footprint | Effective Occupancy | Largest Void | 验证级别（内部预检） |
-|---|---|---:|---:|---:|---:|---|
-| 01 · 2D ABBA 电流镜 | `20.63 × 10.67` | 66.0% | 76.8% | 100.0% | 0.0% | `INTERNAL_CHECK_PASS` |
-| 02 · Folded-Cascode OTA | `22.03 × 32.17` | 60.6% | 68.4% | 98.6% | 0.4% | `INTERNAL_CHECK_PASS` |
-| 03 · 混合信号分段 DAC 架构 | `44.51 × 23.56` | 56.5% | 60.6% | 89.6% | 5.0% | `INTERNAL_CHECK_PASS` |
+| 示例 | 工艺 | 尺寸 (µm) | Active Area | Device Footprint | Effective Occupancy | Largest Void | 验证级别（内部预检） |
+|---|---|---|---:|---:|---:|---:|---|
+| 01 · 2D ABBA 电流镜 | `sky130A` | `20.63 × 10.67` | 66.0% | 76.8% | 100.0% | 0.0% | `INTERNAL_CHECK_PASS` |
+| 02 · Folded-Cascode OTA | `sky130A` | `22.03 × 32.17` | 60.6% | 68.4% | 98.6% | 0.4% | `INTERNAL_CHECK_PASS` |
+| 03 · 混合信号分段 DAC 架构 | `sky130A` | `44.51 × 23.56` | 56.5% | 60.6% | 89.6% | 5.0% | `INTERNAL_CHECK_PASS` |
+| 04 · 原生 PCell 2D ABBA 电流镜 | `smic18mmrf` | `22.99 × 14.45` | 65.9% | 76.6% | 100.0% | 0.0% | `INTERNAL_CHECK_PASS` |
 
-| 01 · 2D ABBA 电流镜 | 02 · 全对称 Folded-Cascode OTA |
+| 01 · SKY130 2D ABBA 电流镜 | 02 · SKY130 Folded-Cascode OTA |
 |---|---|
 | ![SKY130 2D ABBA Current Mirror](docs/images/01_current_mirror.png) | ![SKY130 Folded-Cascode OTA](docs/images/02_folded_ota.png) |
 
-**03 · 混合信号分段 DAC 参考架构（左侧匹配电阻阵 / 中部屏蔽差分通道 / 右下 3D MIM 模拟核心 / 右上隔离数字区）**
-
-![SKY130 Dense Mixed-Signal DAC Architecture](docs/images/03_dense_dac_arch.png)
+| 03 · SKY130 混合信号分段 DAC 架构 | 04 · SMIC18MMRF 原生 PCell 电流镜 (`X=0` + `M1B..M6B`) |
+|---|---|
+| ![SKY130 Dense Mixed-Signal DAC Architecture](docs/images/03_dense_dac_arch.png) | ![SMIC18MMRF Native PCell Mirror](docs/images/04_smic18mmrf_mirror.png) |
 
 ---
 
@@ -85,7 +89,8 @@ python -m unittest discover -s tests -v
 - **器件层**：通过 `emit_virtuoso_skill(..., mode="pcell")` 与 `backends/virtuoso/analog_lay_lib.il` 中的 `als_pcell_inst()`（底层调用 `dbCreateParamInstByMasterName`）直接实例化目标 PDK 的原生 MOS / RF MOS / 电阻 / MIM / 电感 PCell；
 - **互联与通孔**：金属布线、保护环补强、屏蔽通道、原生 `techFindViaDefByName` 通孔阵与顶层端口由确定性 SKILL 生成；
 - **前仿敏感度闭环**：`als/sensitivity.py` 与 `scripts/budget_from_sensitivity.py` 支持导入前仿节点寄生敏感度（$\partial M_i / \partial P_j$），自动生成分网络 `R / C / C_coup` 预算并在 PEX 后仿完成后对比指标退化；
-- **NDA 保密边界**：公开仓库不包含任何受 NDA 保护的商业 PDK 文件、规则数值或专有网表；本地私有配置必须存放在 `.gitignore` 自动排除的 `profiles/*.local.json` 与 `work/` 目录中。详见 [docs/VIRTUOSO_BRIDGE.md](docs/VIRTUOSO_BRIDGE.md)。
+- **SMIC 0.18 µm RF/Analog (`smic18mmrf`) 开箱适配**：仓库内置脱敏后的 [profiles/smic18mmrf.json](profiles/smic18mmrf.json)、完整工程手册 [docs/SMIC18MMRF_GUIDE.md](docs/SMIC18MMRF_GUIDE.md) 及端到端原生 PCell 示例 [examples/04-smic18mmrf-pcell-mirror/](examples/04-smic18mmrf-pcell-mirror/)；
+- **NDA 保密边界**：公开仓库不含任何受 NDA 保护的 Foundry 原始规则文件、服务器内部路径/IP 或第三方商业 IP 数据；本地私有 Deck 路径与实验数据存放在 `.gitignore` 自动排除的 `profiles/*.local.json` 与 `work/` 目录中。详见 [docs/SMIC18MMRF_GUIDE.md](docs/SMIC18MMRF_GUIDE.md) 与 [docs/VIRTUOSO_BRIDGE.md](docs/VIRTUOSO_BRIDGE.md)。
 
 ---
 
@@ -94,10 +99,11 @@ python -m unittest discover -s tests -v
 ```text
 analog-layout-skills/
 ├── AGENTS.md                          # AI Agent 工作流规范（P0→P4 优先级、五步流程、反虚假通过）
-├── profiles/                          # PDK 工艺配置契约（私有配置必须使用 *.local.json，已 gitignore）
+├── profiles/                          # PDK 工艺配置契约（本地私有路径使用 *.local.json，已 gitignore）
 │   ├── pdk_schema.json                # PDK Profile Schema 校验规范
 │   ├── sky130A_public.json            # 公开开源 SkyWater SKY130A 规则摘要（Apache-2.0）
-│   └── custom_pdk.template.json       # 180nm 级商业工艺本地适配模板（含 PCell 参数映射与 Deck 占位）
+│   ├── smic18mmrf.json                # SMIC 0.18 µm 1P6M RF/Analog 脱敏适配配置（原生 PCell 映射 + 环境变量占位）
+│   └── custom_pdk.template.json       # 通用商业工艺本地适配模板（含 PCell 参数映射与 Deck 占位）
 ├── skills/                            # 分工协作的 4 套 Agent Skills
 │   ├── analog-layout-architect/       # 约束提取、面积预算、LDE/隔离规划、双方案 Floorplan 评审
 │   ├── analog-layout-builder/         # 网格化参数原语、对称与屏蔽布线、GDSII & Virtuoso 双后端导出
@@ -121,13 +127,14 @@ analog-layout-skills/
 │   ├── verify_layout.py               # 命令行 6 门禁与 3 层签核验证（含报告过期检测）
 │   ├── render_layout.py               # 命令行高清诊断图渲染
 │   └── budget_from_sensitivity.py     # 由前仿敏感度 JSON 自动推导分网络寄生预算
-├── examples/                          # 3 个 SKY130 可运行端到端示例
+├── examples/                          # 4 个可运行端到端示例（3 个 SKY130A + 1 个 SMIC18MMRF 原生 PCell）
 ├── docs/
+│   ├── SMIC18MMRF_GUIDE.md            # SMIC 0.18 µm RF/Analog 工艺规范、原生 PCell 映射与签核指南
 │   ├── TAPEOUT_QUALITY_STANDARD.md    # 10 维模拟/混合信号/射频版图流片工程标准
 │   ├── BEGINNER.md                    # 模拟版图基础概念与工作流入门
 │   ├── PAPERS_AND_ECOSYSTEM.md        # 2024–2026 AI 模拟版图论文与开源生态综述
 │   └── VIRTUOSO_BRIDGE.md             # 商业 Cadence Virtuoso + Calibre/PEX 签核接入指南
-├── tests/                             # 18 项故障注入（开路/缺孔/短路/错连/篡改等）与双后端单测
+├── tests/                             # 20 项故障注入（开路/缺孔/短路/错连/混轴朝向/尺寸失配/篡改等）与双后端单测
 └── .github/workflows/ci.yml           # GitHub Actions CI（防泄密守卫 + 全量单测 + SKY130 Magic 模板）
 ```
 
