@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Example 05 (SMIC18MMRF Design-Lead Showcase): Hierarchical Analog Front-End Macro.
+"""Example 05 (SMIC18MMRF Design-Lead Showcase): 100% Symmetric Differential Wing Analog Macro.
 
-Demonstrates ALL silicon-proven capabilities distilled from commercial tapeout IPs in ONE runnable smic18mmrf macro:
-1. 1:8 3x3 Common-Centroid Ratio Core (Bandgap/Bias style, exact 0.000 um centroid error on X=0);
-2. Double-Sided Gate RF/Analog Matched Diff Pair (4x lower Rg, aligned to the same X=0 ChainSymmetrySpec);
-3. Top-Down Parent-Child InterfaceContract (4-signal zero-crossover pin abutment between Analog Core and Cap Bank);
-4. Programmable Binary-Weighted MIM Cap Array (active binary bits + FIXED_UNIT_EDGE working units + TRUE_DUMMY outer rows + M1B..M6B FillKeepout);
-5. Reusable Double Guard Ring (PSUB + NW + DNW isolation), 100% multi-cut vias, vertex-symmetric diff routing,
-   native smic18mmrf Virtuoso PCell SKILL (mode="pcell"), GDSII, and 6-Gate 100/100 internal pre-screen!
+True commercial silicon-proven floorplan topology (Zero Dead Corners, Full X=0 Mirror Symmetry):
+  [ LEFT WING: PROG MIM CAP BANK P ] <-> [ CENTER CORE (X=0): 1:8 Ratio + DSG Diff Pair + Flush Top Decap ] <-> [ RIGHT WING: PROG MIM CAP BANK N ]
+
+Demonstrates ALL silicon-proven capabilities in ONE compact, visually crisp smic18mmrf macro:
+1. Full macro mirror symmetry around X = 0.00 um (flush top/bottom alignment across all 3 columns, 0% awkward voids);
+2. Center Bottom: 1:8 3x3 Common-Centroid Ratio Core (exact 0.000 um centroid error, symmetric L+R M1 ground straps);
+3. Center Middle: Double-Sided Gate Matched Diff Pair (4x lower Rg, aligned to same X=0 ChainSymmetrySpec);
+4. Center Top: Flush Mirrored Local MOSCAP Decap Tiles filling the upper zone cleanly to exact wing height;
+5. Left & Right Wings: Mirrored Programmable Binary MIM Cap Banks (VOUTP & VOUTN load banks with FIXED_UNIT_EDGE working units,
+   outer TRUE_DUMMY shorted rows, M1B..M6B FillKeepout, and TWO mirrored zero-crossover InterfaceContracts);
+6. Perimeter: Reusable Double Guard Ring (PSUB AVSS + NW AVDD + DNW), 100% multi-cut vias, vertex-mirror diff routing,
+   generously spaced non-overlapping pins, and native smic18mmrf Virtuoso PCell SKILL (mode="pcell").
 """
 
 from __future__ import annotations
@@ -50,9 +55,9 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
         name="smic18mmrf_design_lead_macro",
         pdk_name=pdk.name,
         description=(
-            "Design-Lead hierarchical smic18mmrf macro: 1:8 3x3 common-centroid ratio bias + double-sided-gate diff core "
-            "aligned on X=0 ChainSymmetrySpec, abutted via zero-crossover InterfaceContract to a programmable binary MIM cap bank "
-            "with fixed working edge units, outer dummies, M1B..M6B fill keepout, and Double Guard Ring + DNW isolation."
+            "100% X=0 symmetric differential wing smic18mmrf macro: central 1:8 3x3 common-centroid bias + "
+            "double-sided-gate diff pair + flush top MOSCAP decaps, flanked symmetrically by mirrored P/N binary MIM cap banks "
+            "coupled via dual InterfaceContracts, Double Guard Ring + DNW, and M1B..M6B fill keepouts."
         ),
         expected_ports=["VOUTP", "VOUTN", "IBIAS_REF", "IBIAS_8X", "VBIAS_G", "VCM", "AVDD", "AVSS"],
         power_nets=["AVDD", "AVSS"],
@@ -60,7 +65,7 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
         symmetry_axis_x=0.0,
         metadata={
             "target_utilization_pct": 85.0,
-            "max_unexplained_void_ratio": 0.14,
+            "max_unexplained_void_ratio": 0.10,
             "require_fill_keepout": True,
         },
     )
@@ -68,7 +73,7 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
     axis_x = 0.0
 
     # =========================================================================
-    # Stage 1 (Bottom-Left): 1:8 3x3 Common-Centroid Ratio Core centered on X=0
+    # 1. Center Bottom: 1:8 3x3 Common-Centroid Ratio Core centered strictly on X=0
     # =========================================================================
     ratio_core = place_common_centroid_ratio(
         cell,
@@ -86,34 +91,30 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
             "Q8": {"S": "AVSS", "D": "IBIAS_8X",  "G": "VBIAS_G", "B": "AVSS"},
         },
         dummy_tie_net="AVSS",
-        col_gap_um=0.60,
-        row_gap_um=1.60,
+        col_gap_um=0.55,
+        row_gap_um=1.50,
         add_flanking_dummies=True,
     )
     rb = ratio_core["bbox"]
 
-    # Wire VBIAS_G cleanly using inter-row horizontal channels on M3 (keeps vias 100% clear of MOS M1 drain straps!)
     q1_u = ratio_core["units_by_member"]["Q1"][0]
     q8_units = ratio_core["units_by_member"]["Q8"]
     r0_act = [u for u in q8_units if "_r0" in u.name]
     r1_act = [q1_u] + [u for u in q8_units if "_r1" in u.name]
     r2_act = [u for u in q8_units if "_r2" in u.name]
 
-    # Row 0 (gate top) & Row 1 (gate bottom) face each other across the r0-r1 mid-channel -> ONE shared M3 VBIAS_G trunk!
+    # Shared VBIAS_G M3 trunks in clean inter-row channels -> X=0 M4 spine
     y_g_ch01 = pdk.snap(0.5 * (r0_act[0].y1 + r1_act[0].y0))
-    taps_01 = []
-    for u in r0_act + r1_act:
-        taps_01.append((pdk.snap(0.5 * (u.terminals["G"][0] + u.terminals["G"][2])), pdk.snap(0.5 * (u.terminals["G"][1] + u.terminals["G"][3])), "M1"))
+    taps_01 = [(pdk.snap(0.5 * (u.terminals["G"][0] + u.terminals["G"][2])), pdk.snap(0.5 * (u.terminals["G"][1] + u.terminals["G"][3])), "M1") for u in r0_act + r1_act]
     connect_taps_to_h_trunk(cell, pdk, taps_01, trunk_y=y_g_ch01, trunk_layer="M3", drop_layer="M1", net="VBIAS_G", trunk_width=0.44, drop_width=0.30, role="signal_critical", min_cuts=4)
     add_via_stack(cell, pdk, "M3", "M4", axis_x, y_g_ch01, net="VBIAS_G", role="signal_critical", min_cuts=4)
 
-    # Row 2 (gate top) -> M3 trunk cleanly above Row 2 in the Stage1-Stage2 channel!
     y_g_r2 = pdk.snap(r2_act[0].y1 + 0.65)
     taps_r2 = [(pdk.snap(0.5 * (u.terminals["G"][0] + u.terminals["G"][2])), pdk.snap(0.5 * (u.terminals["G"][1] + u.terminals["G"][3])), "M1") for u in r2_act]
     connect_taps_to_h_trunk(cell, pdk, taps_r2, trunk_y=y_g_r2, trunk_layer="M3", drop_layer="M1", net="VBIAS_G", trunk_width=0.44, drop_width=0.30, role="signal_critical", min_cuts=4)
     add_via_stack(cell, pdk, "M3", "M4", axis_x, y_g_r2, net="VBIAS_G", role="signal_critical", min_cuts=4)
 
-    # Wire IBIAS_8X drains (0.80 mA -> 0.90 um wide EM-safe M3 & M4 rails!)
+    # IBIAS_8X drains (0.80 mA -> 0.90 um wide EM-safe M3/M4 rails)
     q8_x_left = pdk.snap(min(0.5 * (u.terminals["D"][0] + u.terminals["D"][2]) for u in q8_units))
     q8_x_right = pdk.snap(max(0.5 * (u.terminals["D"][0] + u.terminals["D"][2]) for u in q8_units))
     q8_row_ys = []
@@ -122,7 +123,6 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
         dy = pdk.snap(0.5 * (ru[0].terminals["D"][1] + ru[0].terminals["D"][3]))
         q8_row_ys.append(dy)
         if r_idx == 1:
-            # Middle row has Q1 at X=0 -> tie left & right Q8 drains straight up M1->M4 to the side M4 risers!
             for u in ru:
                 ux = pdk.snap(0.5 * (u.terminals["D"][0] + u.terminals["D"][2]))
                 add_via_stack(cell, pdk, "M1", "M4", ux, dy, net="IBIAS_8X", role="signal_critical", min_cuts=4)
@@ -136,18 +136,18 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
         for ry_i in (0, 2):
             add_via_stack(cell, pdk, "M3", "M4", vx, q8_row_ys[ry_i], net="IBIAS_8X", role="signal_critical", min_cuts=4)
 
-    # Center Q1 drain (IBIAS_REF) -> M3 horizontal stub from X=0 to M4 exit at X = +2.20 (clear of Q8 risers & clean pin spacing!)
+    # Center Q1 drain (IBIAS_REF) -> clean M3 stub to M4 bottom exit at X = +1.80 (well clear of IBIAS_8X left pin!)
     q1_dx = pdk.snap(0.5 * (q1_u.terminals["D"][0] + q1_u.terminals["D"][2]))
     q1_dy = pdk.snap(0.5 * (q1_u.terminals["D"][1] + q1_u.terminals["D"][3]))
-    x_iref_v = pdk.snap(axis_x + 2.20)
+    x_iref_v = pdk.snap(axis_x + 1.80)
     add_wire_h(cell, pdk, "M3", q1_dx - 0.35, x_iref_v + 0.35, q1_dy, 0.44, net="IBIAS_REF", role="route")
-    add_via_stack(cell, pdk, "M1", "M3", q1_dx, q1_dy, net="IBIAS_REF", role="signal_critical", min_cuts=2)
+    add_via_stack(cell, pdk, "M1", "M3", q1_dx, q1_dy, net="IBIAS_REF", role="signal_critical", min_cuts=4)
     add_via_stack(cell, pdk, "M3", "M4", x_iref_v, q1_dy, net="IBIAS_REF", role="signal_critical", min_cuts=4)
 
     # =========================================================================
-    # Stage 2 (Top-Left): Double-Sided Gate Matched Diff Pair aligned on X = 0
+    # 2. Center Middle: Double-Sided Gate Matched Diff Pair centered strictly on X=0
     # =========================================================================
-    diff_y0 = pdk.snap(rb.y1 + 3.00)
+    diff_y0 = pdk.snap(rb.y1 + 2.80)
     diff_core = place_common_centroid_ratio(
         cell,
         pdk,
@@ -155,7 +155,7 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
         kind="nmos",
         center_x=axis_x,
         origin_y=diff_y0,
-        fw_um=3.40,
+        fw_um=4.20,
         l_um=0.40,
         nf_per_unit=2,
         ratios={"P": 2, "N": 2},
@@ -165,14 +165,13 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
             "N": {"S": "AVSS", "D": "VOUTN", "G": "VBIAS_G", "B": "AVSS"},
         },
         dummy_tie_net="AVSS",
-        col_gap_um=0.60,
-        row_gap_um=1.20,
+        col_gap_um=0.55,
+        row_gap_um=1.00,
         add_flanking_dummies=True,
-        double_sided_gate=True,  # 4x lower gate resistance Rg via dual top/bottom gate contacts!
+        double_sided_gate=True,  # 4x lower Rg via top + bottom gate contacts!
     )
     db = diff_core["bbox"]
 
-    # Tie BOTH bottom AND top gate bars cleanly in the channels just outside the diff pair on M3 -> X=0 M4 spine!
     diff_active = diff_core["units_by_member"]["P"] + diff_core["units_by_member"]["N"]
     y_g_diff_bot = pdk.snap(db.y0 - 0.65)
     y_g_diff_top = pdk.snap(db.y1 + 0.65)
@@ -181,11 +180,97 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
         connect_taps_to_h_trunk(cell, pdk, gtaps, trunk_y=g_trunk_y, trunk_layer="M3", drop_layer="M1", net="VBIAS_G", trunk_width=0.44, drop_width=0.30, role="signal_critical", min_cuts=4)
         add_via_stack(cell, pdk, "M3", "M4", axis_x, g_trunk_y, net="VBIAS_G", role="signal_critical", min_cuts=4)
 
-    # Continuous X=0 M4 VBIAS_G spine linking Stage 1 (r0/r1 + r2) & Stage 2 (bot + top double-sided gates)
-    y_top_pin = pdk.snap(db.y1 + 2.80)
-    add_wire_v(cell, pdk, "M4", axis_x, y_g_ch01 - 0.35, y_top_pin, 0.48, net="VBIAS_G", role="route")
+    # =========================================================================
+    # 3. Center Top: Flush Wide Mirrored MOSCAP Decaps filling exact wing height!
+    # =========================================================================
+    decap_fw, decap_l, decap_nf = 7.20, 1.40, 3
+    dc_w, dc_h = mos_unit_footprint(pdk, "nmos", decap_fw, decap_l, decap_nf)
+    decap_y0 = pdk.snap(db.y1 + 1.80)
+    decap_l_inst = add_mos_unit(
+        cell, pdk, "LOCAL_DECAP_L", "nmos",
+        x0=pdk.snap(axis_x - 2.40 - dc_w), y0=decap_y0,
+        fw_um=decap_fw, l_um=decap_l, nf=decap_nf,
+        nets={"S": "AVSS", "D": "AVSS", "G": "AVDD", "B": "AVSS"},
+        add_nwell=False, domain="analog", group="LOCAL_DECAP", device_role="DECAP",
+    )
+    decap_r_inst = add_mos_unit(
+        cell, pdk, "LOCAL_DECAP_R", "nmos",
+        x0=pdk.snap(axis_x + 2.40), y0=decap_y0,
+        fw_um=decap_fw, l_um=decap_l, nf=decap_nf,
+        nets={"S": "AVSS", "D": "AVSS", "G": "AVDD", "B": "AVSS"},
+        add_nwell=False, domain="analog", group="LOCAL_DECAP", device_role="DECAP",
+    )
 
-    # Vertex-mirror-symmetric VOUTP & VOUTN routing on M3 -> mirrored M4 vertical exits at X = +/- 1.60!
+    center_bb = BBox(
+        min(rb.x0, db.x0, decap_l_inst.x0),
+        rb.y0,
+        max(rb.x1, db.x1, decap_r_inst.x1),
+        max(db.y1, decap_l_inst.y1),
+    )
+
+    # =========================================================================
+    # 4. Mirrored Left & Right Programmable MIM Cap Wings (Flush Top & Bottom!)
+    # =========================================================================
+    # Each wing: 2 cols x 4 rows (bit_weights=[1, 2] + 1 fixed working edge unit + top/bottom shorted dummy rows)
+    # Height = 4*6.40 + 3*2.50 = 33.10 um -> matches center_bb height (~33.9 um) flush on BOTH top & bottom!
+    wing_w = pdk.snap(2 * 6.40 + 2.50)  # 15.30 um
+    iface_dx = pdk.snap(center_bb.x1 + 0.90)  # Exact symmetric interface boundaries at X = -iface_dx & +iface_dx!
+    wing_gap_from_iface = 2.40                # Clean landing lane for M6 top-plate exit outside M5 bottom plate!
+    right_cap_x0 = pdk.snap(iface_dx + wing_gap_from_iface)
+    left_cap_x0 = pdk.snap(-iface_dx - wing_gap_from_iface - wing_w)
+    wing_y0 = pdk.snap(center_bb.cy - 0.5 * (4 * 6.40 + 3 * 2.50))
+
+    cap_p = place_binary_cap_array(
+        cell, pdk, name="PROG_MIM_P",
+        x0=left_cap_x0, y0=wing_y0,
+        unit_w_um=6.40, unit_h_um=6.40,
+        bit_weights=[1, 2], plus_net="VOUTP", minus_net="VCM",
+        fixed_edge_units=1, add_outer_dummies=True, pitch_gap_um=2.50, add_fill_keepout=True,
+        spine_side="right",
+    )
+    cap_n = place_binary_cap_array(
+        cell, pdk, name="PROG_MIM_N",
+        x0=right_cap_x0, y0=wing_y0,
+        unit_w_um=6.40, unit_h_um=6.40,
+        bit_weights=[1, 2], plus_net="VOUTN", minus_net="VCM",
+        fixed_edge_units=1, add_outer_dummies=True, pitch_gap_um=2.50, add_fill_keepout=True,
+        spine_side="left",
+    )
+    cbp, cbn = cap_p["bbox"], cap_n["bbox"]
+
+    cell.macros.extend([
+        MacroBox("WING_MIM_P", cbp.x0, cbp.y0, cbp.x1, cbp.y1, domain="mim"),
+        MacroBox("STAGE1_RATIO_1TO8", rb.x0, rb.y0, rb.x1, rb.y1, domain="bias"),
+        MacroBox("STAGE2_DIFF_DSG", db.x0, db.y0, db.x1, db.y1, domain="analog"),
+        MacroBox("LOCAL_DECAP_L", decap_l_inst.x0, decap_l_inst.y0, decap_l_inst.x1, decap_l_inst.y1, domain="analog"),
+        MacroBox("LOCAL_DECAP_R", decap_r_inst.x0, decap_r_inst.y0, decap_r_inst.x1, decap_r_inst.y1, domain="analog"),
+        MacroBox("WING_MIM_N", cbn.x0, cbn.y0, cbn.x1, cbn.y1, domain="mim"),
+    ])
+
+    # Dual Mirrored Top-Down InterfaceContracts (Center Core <-> Left Wing P & Right Wing N, 0.000 um error!)
+    iface_w, iface_pitch = 0.44, 2.50
+    y_if0 = pdk.snap(rb.y0 + 3.00)
+    for cname, edge_x, tgt_blk, sigs in (
+        ("CORE_TO_WING_P", -iface_dx, "PROG_MIM_P", ["VCM", "VOUTP"]),
+        ("CORE_TO_WING_N",  iface_dx, "PROG_MIM_N", ["VCM", "VOUTN"]),
+    ):
+        sp, tp = {}, {}
+        for idx, s in enumerate(sigs):
+            iy = pdk.snap(y_if0 + idx * iface_pitch)
+            sp[s] = [pdk.snap(edge_x - 0.50), pdk.snap(iy - 0.5 * iface_w), edge_x, pdk.snap(iy + 0.5 * iface_w)]
+            tp[s] = [edge_x, pdk.snap(iy - 0.5 * iface_w), pdk.snap(edge_x + 0.50), pdk.snap(iy + 0.5 * iface_w)]
+        cell.interface_contracts.append(
+            InterfaceContract(
+                name=cname, source_block="ANALOG_CORE", target_block=tgt_blk,
+                axis="V", edge_coord_um=edge_x, layer="M3",
+                pin_width_um=iface_w, pin_pitch_um=iface_pitch,
+                ordered_signals=sigs, source_pins=sp, target_pins=tp, max_misalign_um=0.01,
+            )
+        )
+
+    # =========================================================================
+    # 5. 100% Vertex-Mirror-Symmetric VOUTP / VOUTN Routing (Core <-> Wings <-> Top Pins!)
+    # =========================================================================
     p_units = diff_core["units_by_member"]["P"]
     n_units = diff_core["units_by_member"]["N"]
     d_cy_diff = pdk.snap(0.5 * (p_units[0].terminals["D"][1] + p_units[0].terminals["D"][3]))
@@ -194,161 +279,85 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
     dx_left = pdk.snap(min(0.5 * (u.terminals["D"][0] + u.terminals["D"][2]) for u in diff_active))
     dx_right = pdk.snap(max(0.5 * (u.terminals["D"][0] + u.terminals["D"][2]) for u in diff_active))
 
-    add_wire_h(cell, pdk, "M3", dx_left - 0.35, dx_right + 0.35, y_vp, 0.44, net="VOUTP", role="route")
+    # Mirrored M6 top-plate landing exits outside inner edges of CAP_P (-x_drop) and CAP_N (+x_drop)!
+    x_m6_drop = pdk.snap(iface_dx + 1.00)  # Exact mirror: -x_m6_drop (left) and +x_m6_drop (right)!
+    ptp_x, ptp_y = cap_p["plus_tap_right"]
+    ptn_x, ptn_y = cap_n["plus_tap_left"]
+
+    # Left VOUTP: M3 diff drain bus extends cleanly left to -x_m6_drop, meets M4 vertical exit & M6->M4 wing drop!
+    add_wire_h(cell, pdk, "M3", -x_m6_drop - 0.35, dx_right + 0.35, y_vp, 0.44, net="VOUTP", role="route")
     for u in p_units:
         add_via_stack(cell, pdk, "M1", "M3", pdk.snap(0.5 * (u.terminals["D"][0] + u.terminals["D"][2])), y_vp, net="VOUTP", role="signal_critical", min_cuts=4)
-    add_wire_h(cell, pdk, "M3", dx_left - 0.35, dx_right + 0.35, y_vn, 0.44, net="VOUTN", role="route")
+    add_wire_h(cell, pdk, "M6", ptp_x - 1.30, -x_m6_drop + 1.30, ptp_y, 2.60, net="VOUTP", role="route")
+    add_via_stack(cell, pdk, "M4", "M6", -x_m6_drop, ptp_y, net="VOUTP", role="signal_critical", min_cuts=4)
+
+    # Right VOUTN: EXACT mirror! M3 diff drain bus extends right to +x_m6_drop, meets M4 vertical exit & M6->M4 wing drop!
+    add_wire_h(cell, pdk, "M3", dx_left - 0.35, x_m6_drop + 0.35, y_vn, 0.44, net="VOUTN", role="route")
     for u in n_units:
         add_via_stack(cell, pdk, "M1", "M3", pdk.snap(0.5 * (u.terminals["D"][0] + u.terminals["D"][2])), y_vn, net="VOUTN", role="signal_critical", min_cuts=4)
-
-    x_vp_v = pdk.snap(axis_x - 2.60)
-    x_vn_v = pdk.snap(axis_x + 2.60)
-    y_diff_v_bot = pdk.snap(y_vn - 0.45)  # Identical bottom Y -> 0.0% length/R/C/segment/width mismatch!
-    add_wire_v(cell, pdk, "M4", x_vp_v, y_diff_v_bot, y_top_pin, 0.50, net="VOUTP", role="route")
-    add_via_stack(cell, pdk, "M3", "M4", x_vp_v, y_vp, net="VOUTP", role="signal_critical", min_cuts=4)
-    add_wire_v(cell, pdk, "M4", x_vn_v, y_diff_v_bot, y_top_pin, 0.50, net="VOUTN", role="route")
-    add_via_stack(cell, pdk, "M3", "M4", x_vn_v, y_vn, net="VOUTN", role="signal_critical", min_cuts=4)
+    add_wire_h(cell, pdk, "M6", x_m6_drop - 1.30, ptn_x + 1.30, ptn_y, 2.60, net="VOUTN", role="route")
+    add_via_stack(cell, pdk, "M4", "M6", x_m6_drop, ptn_y, net="VOUTN", role="signal_critical", min_cuts=4)
 
     # =========================================================================
-    # Stage 3 (Right): Programmable Binary MIM Cap Bank abutted via InterfaceContract
+    # 6. Double Guard Ring (PSUB AVSS + NW AVDD + DNW) + Symmetric L+R Power Straps
     # =========================================================================
-    # Strategic local power Decap tiles flanking the central X=0 output spine above Stage 2
-    # (silicon-proven void-filling technique: stabilizes local AVDD/AVSS supply AND eliminates dead corner!)
-    decap_fw, decap_l, decap_nf = 7.20, 1.50, 3
-    dc_w, dc_h = mos_unit_footprint(pdk, "nmos", decap_fw, decap_l, decap_nf)
-    decap_y0 = pdk.snap(db.y1 + 2.40)
-    decap_l_inst = add_mos_unit(
-        cell, pdk, "LOCAL_DECAP_L", "nmos",
-        x0=pdk.snap(axis_x - 3.60 - dc_w), y0=decap_y0,
-        fw_um=decap_fw, l_um=decap_l, nf=decap_nf,
-        nets={"S": "AVSS", "D": "AVSS", "G": "AVDD", "B": "AVSS"},
-        add_nwell=False, domain="analog", group="LOCAL_DECAP", device_role="DECAP",
+    macro_core_bb = BBox(
+        min(center_bb.x0, cbp.x0),
+        min(center_bb.y0, cbp.y0),
+        max(center_bb.x1, cbn.x1),
+        max(center_bb.y1, cbn.y1),
     )
-    decap_r_inst = add_mos_unit(
-        cell, pdk, "LOCAL_DECAP_R", "nmos",
-        x0=pdk.snap(axis_x + 3.60), y0=decap_y0,
-        fw_um=decap_fw, l_um=decap_l, nf=decap_nf,
-        nets={"S": "AVSS", "D": "AVSS", "G": "AVDD", "B": "AVSS"},
-        add_nwell=False, domain="analog", group="LOCAL_DECAP", device_role="DECAP",
-    )
-    analog_core_bb = BBox(
-        min(rb.x0, db.x0, decap_l_inst.x0),
-        rb.y0,
-        max(rb.x1, db.x1, decap_r_inst.x1),
-        max(db.y1, decap_l_inst.y1),
-    )
-    iface_x = pdk.snap(analog_core_bb.x1 + 1.10)
-    # Match Stage 3 height closely to Stage 1 + Stage 2 height (compact ~1:1 aspect ratio & >90% occupancy!)
-    cap_x0 = pdk.snap(iface_x + 2.50)
-    cap_bank = place_binary_cap_array(
-        cell,
-        pdk,
-        name="PROG_MIM_BANK",
-        x0=cap_x0,
-        y0=pdk.snap(rb.y0),
-        unit_w_um=5.40,
-        unit_h_um=5.40,
-        bit_weights=[1, 2, 4],       # 3-bit binary programmable core (7 active units)
-        plus_net="IBIAS_REF",        # High-precision reference filter capacitor top plate
-        minus_net="VCM",             # Common-mode bottom plate + outer shorted dummies
-        fixed_edge_units=2,          # 2 perimeter fixed working units (role=FIXED_UNIT_EDGE) -> 3x3 working core!
-        add_outer_dummies=True,      # Top & bottom outer rows shorted to VCM (role=TRUE_DUMMY)
-        pitch_gap_um=1.50,
-        add_fill_keepout=True,       # Automatic M1B..M6B CMP fill keepout!
-    )
-    cb = cap_bank["bbox"]
-
-    cell.macros.append(MacroBox("STAGE1_RATIO_1TO8", rb.x0, rb.y0, rb.x1, rb.y1, domain="bias"))
-    cell.macros.append(MacroBox("STAGE2_DIFF_DSG", db.x0, db.y0, db.x1, db.y1, domain="analog"))
-    cell.macros.append(MacroBox("STAGE3_PROG_MIM_BANK", cb.x0, cb.y0, cb.x1, cb.y1, domain="mim"))
-
-    # Top-Down InterfaceContract along vertical shared edge x = iface_x (0.000 um pin misalignment!)
-    iface_pitch = 2.40
-    iface_w = 0.44
-    y_if_base = pdk.snap(rb.y0 + 3.00)
-    ordered_sigs = ["VCM", "IBIAS_REF", "VBIAS_G", "IBIAS_8X"]
-    src_pins = {}
-    tgt_pins = {}
-    for idx, sig in enumerate(ordered_sigs):
-        iy = pdk.snap(y_if_base + idx * iface_pitch)
-        src_pins[sig] = [pdk.snap(iface_x - 0.60), pdk.snap(iy - 0.5 * iface_w), iface_x, pdk.snap(iy + 0.5 * iface_w)]
-        tgt_pins[sig] = [iface_x, pdk.snap(iy - 0.5 * iface_w), pdk.snap(iface_x + 0.60), pdk.snap(iy + 0.5 * iface_w)]
-    cell.interface_contracts.append(
-        InterfaceContract(
-            name="ANALOG_CORE_TO_CAP_BANK",
-            source_block="ANALOG_CORE",
-            target_block="PROG_MIM_BANK",
-            axis="V",
-            edge_coord_um=iface_x,
-            layer="M3",
-            pin_width_um=iface_w,
-            pin_pitch_um=iface_pitch,
-            ordered_signals=ordered_sigs,
-            source_pins=src_pins,
-            target_pins=tgt_pins,
-            max_misalign_um=0.01,
-        )
-    )
-
-    # Real MIM top-plate exit: extend M6 top plate horizontally OUTSIDE cb.x0 to x_m6_drop (clear of M5 VCM plate!),
-    # then drop M6->M5->M4->M3 cleanly, and run M3 horizontally in the clear lane BELOW q1_dy (zero collision with Q8 M3 vias!)
-    pt_x, pt_y = cap_bank["plus_tap"]
-    x_m6_drop = pdk.snap(iface_x + 1.00)  # 1.50 um left of cb.x0 -> 100% outside VCM M5 bottom plate!
-    y_iref_bridge = pdk.snap(q1_dy + 1.25)  # Clean lane strictly ABOVE Q8 middle-row M3 via pads & BELOW r2!
-    add_wire_h(cell, pdk, "M6", x_m6_drop - 1.30, pt_x + 1.30, pt_y, 2.60, net="IBIAS_REF", role="route")
-    add_via_stack(cell, pdk, "M4", "M6", x_m6_drop, pt_y, net="IBIAS_REF", role="signal_critical", min_cuts=4)
-    add_wire_v(cell, pdk, "M4", x_m6_drop, min(y_iref_bridge, pt_y) - 0.35, max(y_iref_bridge, pt_y) + 0.35, 0.54, net="IBIAS_REF", role="route")
-    add_via_stack(cell, pdk, "M3", "M4", x_m6_drop, y_iref_bridge, net="IBIAS_REF", role="signal_critical", min_cuts=4)
-    add_wire_h(cell, pdk, "M3", x_iref_v - 0.35, x_m6_drop + 0.35, y_iref_bridge, 0.48, net="IBIAS_REF", role="route")
-    add_via_stack(cell, pdk, "M3", "M4", x_iref_v, y_iref_bridge, net="IBIAS_REF", role="signal_critical", min_cuts=4)
-
-    # Drop IBIAS_REF M4 riser at x_iref_v cleanly from y_iref_bridge down through q1_dy to bottom pin edge
-    y_bot_pin = pdk.snap(rb.y0 - 2.60)
-    add_wire_v(cell, pdk, "M4", x_iref_v, y_bot_pin, y_iref_bridge + 0.35, 0.48, net="IBIAS_REF", role="route")
-
-    # Bottom plate (VCM on M5) -> clean M4 vertical drop to bottom edge VCM pin
-    mt_x, mt_y = cap_bank["minus_tap"]
-    add_wire_v(cell, pdk, "M4", mt_x, y_bot_pin, mt_y + 0.40, 0.54, net="VCM", role="route")
-    add_via_stack(cell, pdk, "M4", "M5", mt_x, mt_y, net="VCM", role="signal_critical", min_cuts=4)
-
-    # Drop IBIAS_8X left riser cleanly down to bottom pin edge (0.90 um wide EM-safe!)
-    add_wire_v(cell, pdk, "M4", q8_x_left, y_bot_pin, q8_row_ys[0], 0.90, net="IBIAS_8X", role="route")
-
-    # =========================================================================
-    # Stage 4: Reusable Double Guard Ring (PSUB AVSS + NW AVDD + DNW) + Star Power
-    # =========================================================================
-    macro_core_bb = BBox(min(analog_core_bb.x0, cb.x0), min(analog_core_bb.y0, cb.y0), max(analog_core_bb.x1, cb.x1), max(analog_core_bb.y1, cb.y1))
     dgr = place_double_guard_ring(
-        cell,
-        pdk,
-        name="DOUBLE_GR_DNW",
+        cell, pdk, name="DOUBLE_GR_DNW",
         inner_bbox=macro_core_bb,
-        inner_net="AVSS",
-        outer_net="AVDD",
-        inner_kind="PSUB",
-        use_dnw=True,
-        ring_width_um=0.84,
-        clearance_um=0.95,
-        domain="analog",
+        inner_net="AVSS", outer_net="AVDD",
+        inner_kind="PSUB", use_dnw=True,
+        ring_width_um=0.84, clearance_um=0.95, domain="analog",
     )
-    in_ob = dgr["inner_ring"].outer_bbox
-    in_ib = dgr["inner_ring"].inner_bbox
-    out_ob = dgr["outer_ring"].outer_bbox
-    out_ib = dgr["outer_ring"].inner_bbox
+    in_ob, in_ib = dgr["inner_ring"].outer_bbox, dgr["inner_ring"].inner_bbox
+    out_ob, out_ib = dgr["outer_ring"].outer_bbox, dgr["outer_ring"].inner_bbox
 
-    vss_inner_y_bot = pdk.snap(0.5 * (in_ob[1] + in_ib[1]))
-    vdd_outer_y_top = pdk.snap(0.5 * (out_ob[3] + out_ib[3]))
+    vss_y_bot = pdk.snap(0.5 * (in_ob[1] + in_ib[1]))
+    vdd_y_top = pdk.snap(0.5 * (out_ob[3] + out_ib[3]))
+    y_pin_top_edge = pdk.snap(out_ob[3])
+    y_pin_bot_edge = pdk.snap(out_ob[1])
 
-    # Wide EM-safe M3 AVSS bottom star rail + M3 AVDD top star rail (2.0 mA capacity >= 2.0 mA!)
-    add_power_rail(cell, pdk, "M3", in_ob[0], in_ob[2], vss_inner_y_bot, net="AVSS", i_rms_mA=2.0, min_width_um=2.10)
-    add_power_rail(cell, pdk, "M3", out_ob[0], out_ob[2], vdd_outer_y_top, net="AVDD", i_rms_mA=2.0, min_width_um=2.10)
-    for vx in (pdk.snap(in_ob[0] + 2.0), axis_x, pdk.snap(in_ob[2] - 2.0)):
-        add_via_stack(cell, pdk, "M1", "M3", vx, vss_inner_y_bot, net="AVSS", role="power", min_cuts=8, i_rms_mA=2.0)
-    for vx in (pdk.snap(out_ob[0] + 2.0), axis_x, pdk.snap(out_ob[2] - 2.0)):
-        add_via_stack(cell, pdk, "M1", "M3", vx, vdd_outer_y_top, net="AVDD", role="power", min_cuts=8, i_rms_mA=2.0)
+    # Complete mirrored M4 VOUTP (-x_m6_drop) and VOUTN (+x_m6_drop) vertical exits up to top edge (exact 0.0% mismatch!)
+    y_vout_bot = pdk.snap(min(ptp_y, y_vn) - 0.45)
+    add_wire_v(cell, pdk, "M4", -x_m6_drop, y_vout_bot, y_pin_top_edge, 0.54, net="VOUTP", role="route")
+    add_via_stack(cell, pdk, "M3", "M4", -x_m6_drop, y_vp, net="VOUTP", role="signal_critical", min_cuts=4)
+    add_wire_v(cell, pdk, "M4",  x_m6_drop, y_vout_bot, y_pin_top_edge, 0.54, net="VOUTN", role="route")
+    add_via_stack(cell, pdk, "M3", "M4",  x_m6_drop, y_vn, net="VOUTN", role="signal_critical", min_cuts=4)
 
-    # Clean, collision-free horizontal M1 AVSS source bus across EVERY MOS row straight into the left inner AVSS PSUB ring!
-    # Every unit's bottom M1 S-bus sits at identical Y inside its row (never touches D straps, gate bars, or M2 vias!)
+    # Continuous center X=0 VBIAS_G M4 spine straight up to top pin edge
+    add_wire_v(cell, pdk, "M4", axis_x, y_g_ch01 - 0.35, y_pin_top_edge, 0.48, net="VBIAS_G", role="route")
+
+    # Bottom signal exits: IBIAS_8X exits cleanly at X = q8_x_left - 2.40 (via Row-0 M3 extension -> generous spacing from IBIAS_REF!),
+    # IBIAS_REF at +1.80, VCM connects BOTH wing bottom plates symmetrically on M5 -> M4 pin!
+    x_i8x_pin = pdk.snap(q8_x_left - 2.40)
+    add_wire_h(cell, pdk, "M3", x_i8x_pin - 0.50, q8_x_left + 0.50, q8_row_ys[0], 0.90, net="IBIAS_8X", role="route")
+    add_via_stack(cell, pdk, "M3", "M4", x_i8x_pin, q8_row_ys[0], net="IBIAS_8X", role="signal_critical", min_cuts=4)
+    add_wire_v(cell, pdk, "M4", x_i8x_pin, y_pin_bot_edge, q8_row_ys[0] + 0.45, 0.90, net="IBIAS_8X", role="route")
+    add_wire_v(cell, pdk, "M4", x_iref_v,  y_pin_bot_edge, q1_dy + 0.35, 0.48, net="IBIAS_REF", role="route")
+
+    # VCM ties BOTH Left & Right MIM wing bottom plates symmetrically across bottom M5/M4 bus -> single clean VCM pin!
+    mtp_x, mtp_y = cap_p["minus_tap_right"]
+    mtn_x, mtn_y = cap_n["minus_tap"]
+    y_vcm_bus = pdk.snap(cbp.y0 + 0.35)
+    add_wire_h(cell, pdk, "M5", mtp_x - 0.35, mtn_x + 0.35, y_vcm_bus, 0.60, net="VCM", role="route")
+    x_vcm_pin = pdk.snap(mtn_x)
+    add_wire_v(cell, pdk, "M4", x_vcm_pin, y_pin_bot_edge, y_vcm_bus + 0.35, 0.60, net="VCM", role="route")
+    add_via_stack(cell, pdk, "M4", "M5", x_vcm_pin, y_vcm_bus, net="VCM", role="signal_critical", min_cuts=4)
+
+    # Wide EM-safe M3 AVSS bottom rail & AVDD top rail with symmetric multi-cut power via arrays
+    add_power_rail(cell, pdk, "M3", in_ob[0], in_ob[2], vss_y_bot, net="AVSS", i_rms_mA=2.0, min_width_um=2.10)
+    add_power_rail(cell, pdk, "M3", out_ob[0], out_ob[2], vdd_y_top, net="AVDD", i_rms_mA=2.0, min_width_um=2.10)
+    for vx in (pdk.snap(in_ob[0] + 2.2), axis_x, pdk.snap(in_ob[2] - 2.2)):
+        add_via_stack(cell, pdk, "M1", "M3", vx, vss_y_bot, net="AVSS", role="power", min_cuts=8, i_rms_mA=2.0)
+    for vx in (pdk.snap(out_ob[0] + 2.2), axis_x, pdk.snap(out_ob[2] - 2.2)):
+        add_via_stack(cell, pdk, "M1", "M3", vx, vdd_y_top, net="AVDD", role="power", min_cuts=8, i_rms_mA=2.0)
+
+    # Symmetric FULL-SPAN M1 AVSS ground straps across every active row tying BOTH left AND right inner AVSS rings!
     row_groups = [
         [u for u in ratio_core["all_units"] if "_r0" in u.name],
         [u for u in ratio_core["all_units"] if "_r1" in u.name],
@@ -356,69 +365,53 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
         list(diff_core["all_units"]),
     ]
     for rg in row_groups:
-        sy0 = rg[0].terminals["S"][1]
-        sy1 = rg[0].terminals["S"][3]
-        s_cy = pdk.snap(0.5 * (sy0 + sy1))
-        s_h = pdk.snap(sy1 - sy0)
-        x_row_right = max(u.terminals["S"][2] for u in rg)
-        # Single continuous M1 horizontal ground strap tying all units in the row straight into left AVSS guard ring!
-        add_wire_h(cell, pdk, "M1", in_ob[0] + 0.20, x_row_right, s_cy, s_h, net="AVSS", role="device")
-        # Also tie flanking dummy gates/drains cleanly to AVSS along each dummy's own outer M1 strap
+        sy0, sy1 = rg[0].terminals["S"][1], rg[0].terminals["S"][3]
+        add_wire_h(cell, pdk, "M1", in_ob[0] + 0.20, in_ob[2] - 0.20, pdk.snap(0.5 * (sy0 + sy1)), pdk.snap(sy1 - sy0), net="AVSS", role="device")
         for du in rg:
             if du.is_dummy:
-                # Dummy S=D=G=AVSS -> connect dummy's own M1 gate bar cleanly to its M1 S-bus via a short vertical M1 bar!
                 gx0, gy0, gx1, gy1 = du.terminals["G"]
                 dx_edge = pdk.snap(du.terminals["S"][0] + 0.15)
                 add_wire_v(cell, pdk, "M1", dx_edge, min(sy0, gy0), max(sy1, gy1), 0.28, net="AVSS", role="device")
 
-    # Tie both local MOSCAP decap units cleanly: single M1 horizontal AVSS bus along their shared bottom S-bar -> left AVSS ring;
-    # short M1 drop from each decap's D finger down to its own S-bar (stays strictly below top G bar!); top G bar extends up to AVDD on M3!
+    # Clean symmetric Decap ties: shared full-width M1 AVSS S-bus tying L+R inner rings, short top M3 AVDD stems straight up!
     dc_sy = pdk.snap(0.5 * (decap_l_inst.terminals["S"][1] + decap_l_inst.terminals["S"][3]))
     dc_sh = pdk.snap(decap_l_inst.terminals["S"][3] - decap_l_inst.terminals["S"][1])
-    add_wire_h(cell, pdk, "M1", in_ob[0] + 0.20, decap_r_inst.terminals["S"][2], dc_sy, dc_sh, net="AVSS", role="device")
+    add_wire_h(cell, pdk, "M1", in_ob[0] + 0.20, in_ob[2] - 0.20, dc_sy, dc_sh, net="AVSS", role="device")
     for dc in (decap_l_inst, decap_r_inst):
         dc_dx = pdk.snap(0.5 * (dc.terminals["D"][0] + dc.terminals["D"][2]))
         add_wire_v(cell, pdk, "M1", dc_dx, dc.terminals["S"][1], dc.terminals["D"][1] + 0.20, 0.34, net="AVSS", role="device")
-        # Step top AVDD gate stem +0.55 um upward into clear space above decap before dropping 2x2 M1->M3 via!
         dc_gx = pdk.snap(0.5 * (dc.terminals["G"][0] + dc.terminals["G"][2]))
         dc_gy = pdk.snap(0.5 * (dc.terminals["G"][1] + dc.terminals["G"][3]))
         dc_via_y = pdk.snap(dc.y1 + 0.65)
         add_wire_v(cell, pdk, "M1", dc_gx, dc_gy, dc_via_y, 0.44, net="AVDD", role="device")
         add_via_stack(cell, pdk, "M1", "M3", dc_gx, dc_via_y, net="AVDD", role="power", min_cuts=4)
-        add_wire_v(cell, pdk, "M3", dc_gx, dc_via_y, vdd_outer_y_top, 0.60, net="AVDD", role="device")
+        add_wire_v(cell, pdk, "M3", dc_gx, dc_via_y, vdd_y_top, 0.60, net="AVDD", role="device")
 
     # =========================================================================
-    # Stage 5: Clean Top-Level Pins, Multi-Stage ChainSymmetrySpec & Budgets
+    # 7. Generously Spaced, Zero-Overlap Top-Level Pins & Symmetry Contracts
     # =========================================================================
     pin_h = 0.64
-    y_pin_top_edge = pdk.snap(out_ob[3])
-    add_wire_v(cell, pdk, "M4", x_vp_v, y_top_pin - 0.40, y_pin_top_edge, 0.50, net="VOUTP", role="route")
-    add_wire_v(cell, pdk, "M4", axis_x, y_top_pin - 0.40, y_pin_top_edge, 0.48, net="VBIAS_G", role="route")
-    add_wire_v(cell, pdk, "M4", x_vn_v, y_top_pin - 0.40, y_pin_top_edge, 0.50, net="VOUTN", role="route")
+    cell.add_pin("VOUTP",     "M4", pdk.snap(-x_m6_drop - 0.34), pdk.snap(y_pin_top_edge - pin_h), pdk.snap(-x_m6_drop + 0.34), y_pin_top_edge, direction="output")
+    cell.add_pin("VBIAS_G",   "M4", pdk.snap(axis_x - 0.34),     pdk.snap(y_pin_top_edge - pin_h), pdk.snap(axis_x + 0.34),     y_pin_top_edge, direction="input")
+    cell.add_pin("VOUTN",     "M4", pdk.snap(x_m6_drop - 0.34),  pdk.snap(y_pin_top_edge - pin_h), pdk.snap(x_m6_drop + 0.34),  y_pin_top_edge, direction="output")
+    cell.add_pin("AVDD",      "M3", pdk.snap(cbn.cx - 1.50),     pdk.snap(vdd_y_top - 0.50),       pdk.snap(cbn.cx + 1.50),     pdk.snap(vdd_y_top + 0.50), direction="power")
 
-    y_pin_bot_edge = pdk.snap(out_ob[1])
-    add_wire_v(cell, pdk, "M4", q8_x_left, y_pin_bot_edge, y_bot_pin + 0.40, 0.90, net="IBIAS_8X", role="route")
-    add_wire_v(cell, pdk, "M4", x_iref_v, y_pin_bot_edge, y_bot_pin + 0.40, 0.48, net="IBIAS_REF", role="route")
-    add_wire_v(cell, pdk, "M4", mt_x, y_pin_bot_edge, y_bot_pin + 0.40, 0.54, net="VCM", role="route")
+    cell.add_pin("IBIAS_8X",  "M4", pdk.snap(x_i8x_pin - 0.45),  y_pin_bot_edge,                   pdk.snap(x_i8x_pin + 0.45),  pdk.snap(y_pin_bot_edge + pin_h), direction="output")
+    cell.add_pin("IBIAS_REF", "M4", pdk.snap(x_iref_v - 0.34),   y_pin_bot_edge,                   pdk.snap(x_iref_v + 0.34),   pdk.snap(y_pin_bot_edge + pin_h), direction="input")
+    cell.add_pin("VCM",       "M4", pdk.snap(x_vcm_pin - 0.34),  y_pin_bot_edge,                   pdk.snap(x_vcm_pin + 0.34),  pdk.snap(y_pin_bot_edge + pin_h), direction="input")
+    cell.add_pin("AVSS",      "M3", pdk.snap(cbp.cx - 1.50),     pdk.snap(vss_y_bot - 0.50),       pdk.snap(cbp.cx + 1.50),     pdk.snap(vss_y_bot + 0.50), direction="ground")
 
-    cell.add_pin("VOUTP",     "M4", pdk.snap(x_vp_v - 0.32),    pdk.snap(y_pin_top_edge - pin_h), pdk.snap(x_vp_v + 0.32),    y_pin_top_edge, direction="output")
-    cell.add_pin("VBIAS_G",   "M4", pdk.snap(axis_x - 0.32),    pdk.snap(y_pin_top_edge - pin_h), pdk.snap(axis_x + 0.32),    y_pin_top_edge, direction="input")
-    cell.add_pin("VOUTN",     "M4", pdk.snap(x_vn_v - 0.32),    pdk.snap(y_pin_top_edge - pin_h), pdk.snap(x_vn_v + 0.32),    y_pin_top_edge, direction="output")
-    cell.add_pin("IBIAS_8X",  "M4", pdk.snap(q8_x_left - 0.45), y_pin_bot_edge,                   pdk.snap(q8_x_left + 0.45), pdk.snap(y_pin_bot_edge + pin_h), direction="output")
-    cell.add_pin("IBIAS_REF", "M4", pdk.snap(x_iref_v - 0.32),  y_pin_bot_edge,                   pdk.snap(x_iref_v + 0.32),  pdk.snap(y_pin_bot_edge + pin_h), direction="input")
-    cell.add_pin("VCM",       "M4", pdk.snap(mt_x - 0.32),      y_pin_bot_edge,                   pdk.snap(mt_x + 0.32),      pdk.snap(y_pin_bot_edge + pin_h), direction="input")
-    cell.add_pin("AVDD",      "M3", pdk.snap(cb.cx - 1.50),     pdk.snap(vdd_outer_y_top - 0.50), pdk.snap(cb.cx + 1.50),     pdk.snap(vdd_outer_y_top + 0.50), direction="power")
-    cell.add_pin("AVSS",      "M3", pdk.snap(cb.cx - 1.50),     pdk.snap(vss_inner_y_bot - 0.50), pdk.snap(cb.cx + 1.50),     pdk.snap(vss_inner_y_bot + 0.50), direction="ground")
-
-    # Multi-Stage Shared Symmetry Axis (X = 0.00 across Stage 1 1:8 core & Stage 2 DSG diff pair!)
+    # 4-Stage Shared X = 0.00 Symmetry Chain!
     cell.chain_symmetries.append(
         ChainSymmetrySpec(
-            name="ANALOG_CORE_X0_CHAIN",
+            name="FULL_MACRO_X0_SYMMETRY_CHAIN",
             axis="X",
             axis_coord_um=axis_x,
             stage_centers={
                 "STAGE1_RATIO_1TO8": round(rb.cx, 4),
                 "STAGE2_DIFF_DSG": round(db.cx, 4),
+                "LOCAL_DECAP_PAIR": round(0.5 * (decap_l_inst.cx + decap_r_inst.cx), 4),
+                "PROG_MIM_WINGS_PN": round(0.5 * (cbp.cx + cbn.cx), 4),
             },
             max_axis_drift_um=0.05,
         )
@@ -426,7 +419,7 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
 
     cell.diff_pairs.append(
         DifferentialPairSpec(
-            name="DIFF_OUT_PAIR",
+            name="DIFF_OUT_WING_PAIR",
             net_p="VOUTP",
             net_n="VOUTN",
             max_length_mismatch_pct=2.0,
@@ -440,11 +433,19 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
 
     cell.net_budgets.extend(
         [
-            CriticalNetBudget(net="VOUTP",     role="DIFF",   max_c_total_fF=25.0, max_r_ohm=30.0, i_rms_mA=0.40),
-            CriticalNetBudget(net="VOUTN",     role="DIFF",   max_c_total_fF=25.0, max_r_ohm=30.0, i_rms_mA=0.40),
-            CriticalNetBudget(net="IBIAS_REF", role="BIAS",   max_c_total_fF=50.0, max_r_ohm=45.0, i_rms_mA=0.10),
+            CriticalNetBudget(net="VOUTP",     role="DIFF",   max_c_total_fF=45.0, max_r_ohm=35.0, i_rms_mA=0.40),
+            CriticalNetBudget(net="VOUTN",     role="DIFF",   max_c_total_fF=45.0, max_r_ohm=35.0, i_rms_mA=0.40),
+            CriticalNetBudget(net="IBIAS_REF", role="BIAS",   max_c_total_fF=30.0, max_r_ohm=30.0, i_rms_mA=0.10),
             CriticalNetBudget(net="IBIAS_8X",  role="BIAS",   max_c_total_fF=65.0, max_r_ohm=45.0, i_rms_mA=0.80),
-            CriticalNetBudget(net="VBIAS_G",   role="BIAS",   max_c_total_fF=75.0, max_r_ohm=85.0, i_rms_mA=0.01),
+            CriticalNetBudget(
+                net="VBIAS_G",
+                role="BIAS",
+                max_c_total_fF=75.0,
+                max_r_ohm=85.0,
+                i_rms_mA=0.01,
+                aggressor_nets=["VOUTP", "VOUTN"],
+                max_c_coup_fF=0.50,
+            ),
             CriticalNetBudget(net="AVDD",      role="POWER",  max_ir_drop_mV=5.0,  i_rms_mA=2.00),
             CriticalNetBudget(net="AVSS",      role="GROUND", max_ir_drop_mV=5.0,  i_rms_mA=2.00),
         ]
@@ -471,13 +472,15 @@ def main() -> int:
     emit_virtuoso_skill(cell, pdk, il_pcell, lib_name="ALS_SMIC18MMRF_DEMO", mode="pcell")
 
     pre_rep = verify_layout(cell, pdk, gds_path=str(gds_path))
-    render_layout(cell, pdk, png_path, report=pre_rep, overlay_diagnostics=True)
+    render_layout(cell, pdk, out_dir / "layout_clean.png", report=pre_rep, view_mode="clean")
+    render_layout(cell, pdk, out_dir / "layout_engineering.png", report=pre_rep, view_mode="engineering")
+    render_layout(cell, pdk, png_path, report=pre_rep, view_mode="diagnostic")
     report = verify_layout(cell, pdk, visual_preview_path=str(png_path), gds_path=str(gds_path))
     report.save_json(out_dir / "signoff_report.json")
     report.save_markdown(out_dir / "signoff_report.md")
 
     g3m = report.gates["gate3_density"].metrics
-    print(f"[Example 05 · smic18mmrf Design-Lead Macro] Built {cell.name} ({cell.bbox().width:.2f} x {cell.bbox().height:.2f} um)")
+    print(f"[Example 05 · Symmetric Wing Macro] Built {cell.name} ({cell.bbox().width:.2f} x {cell.bbox().height:.2f} um)")
     print(f"  - GDSII: {gds_path.name} ({gds_stats['bytes']} bytes, valid={gds_check['valid']})")
     print(f"  - Native PCell SKILL: {il_pcell.name} (n18_ckt + mim2_ckt + M1B..M6B + DNW)")
     print(

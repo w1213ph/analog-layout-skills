@@ -133,6 +133,7 @@ class SignoffReport:
             lines.append(f"| Device Footprint Ratio | `{gm.get('device_footprint_ratio_pct')}%` | Unexpanded union of raw device & guard-ring bboxes / total area |")
             lines.append(f"| Effective Occupancy | `{gm.get('effective_occupancy_pct')}%` | Halo-expanded occupancy (used for unexplained void detection) |")
             lines.append(f"| Largest Unexplained Void | `{round(gm.get('largest_void_ratio', 0.0)*100, 2)}%` | Largest continuous empty rectangle outside declared keepouts |")
+            lines.append(f"| Device-Only Empty Void | `{round(gm.get('device_only_void_ratio', 0.0)*100, 2)}%` | Largest continuous device-only empty rectangle (ignoring routing wires!) |")
             pld = gm.get("per_layer_density_pct", {})
             if pld:
                 layer_str = ", ".join(f"`{k}: {v}%`" for k, v in pld.items())
@@ -779,7 +780,9 @@ def check_density(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
             BBox(ob.x0, ib.y0, ib.x0, ib.y1),
             BBox(ib.x1, ib.y0, ob.x1, ib.y1),
         ])
-    device_footprint_ratio_pct, _ = _raster_fill_pct(raw_dev_boxes, bb, nx=nx, ny=ny)
+    device_footprint_ratio_pct, raw_occ = _raster_fill_pct(raw_dev_boxes, bb, nx=nx, ny=ny)
+    dev_void_area, dev_void_box = _largest_empty_rect_on_grid(raw_occ, bb.x0, bb.y0, dx, dy)
+    device_only_void_ratio = round(dev_void_area / total_area, 4)
 
     # 3. Effective Occupancy (halo-expanded for unexplained void detection; honors intentional keepouts!)
     halo = max(0.45, pdk.layer_spacing("M1") * 2.5)
@@ -806,7 +809,7 @@ def check_density(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
 
     # 4. Per-layer raw geometric fill density (%)
     per_layer_density: Dict[str, float] = {}
-    for lyr in ("POLY", "M1", "M2", "M3", "M4", "M5"):
+    for lyr in ("POLY", "M1", "M2", "M3", "M4", "M5", "M6"):
         lboxes = [r.bbox for r in cell.rects if r.layer == lyr]
         if lboxes:
             pct, _ = _raster_fill_pct(lboxes, bb, nx=80, ny=80)
@@ -814,6 +817,7 @@ def check_density(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
 
     target_occ = float(cell.metadata.get("target_occupancy_pct", cell.metadata.get("target_utilization_pct", pdk.reliability["target_macro_utilization_pct"])))
     max_void = float(cell.metadata.get("max_unexplained_void_ratio", pdk.reliability["max_unexplained_void_ratio"]))
+    max_dev_void = float(cell.metadata.get("max_device_only_void_ratio", 0.22))
     max_aspect = float(cell.metadata.get("max_aspect_ratio", 4.0))
 
     if effective_occupancy_pct < target_occ:
@@ -834,6 +838,16 @@ def check_density(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                 "HIGH",
                 f"Largest unexplained empty void covers {void_ratio*100:.1f}% of cell area (> max {max_void*100:.1f}%) at {void_box.to_list()}",
                 void_box.to_list(),
+            )
+        )
+    if device_only_void_ratio > max_dev_void:
+        viols.append(
+            Violation(
+                "gate3_density",
+                "LARGE_DEVICE_ONLY_VOID",
+                "HIGH",
+                f"Device-only empty void (ignoring routing wires!) covers {device_only_void_ratio*100:.1f}% of cell area (> max {max_dev_void*100:.1f}%) at {dev_void_box.to_list()}",
+                dev_void_box.to_list(),
             )
         )
     if aspect > max_aspect:
@@ -862,6 +876,8 @@ def check_density(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
             "target_occupancy_pct": target_occ,
             "largest_void_ratio": void_ratio,
             "largest_void_bbox": void_box.to_list(),
+            "device_only_void_ratio": device_only_void_ratio,
+            "device_only_void_bbox": dev_void_box.to_list(),
             "per_layer_density_pct": per_layer_density,
         },
         violations=viols,

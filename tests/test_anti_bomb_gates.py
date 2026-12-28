@@ -26,8 +26,10 @@ from als.primitives import (
     place_binary_cap_array,
     place_common_centroid_ratio,
     place_double_guard_ring,
+    place_ldo_power_fet,
+    place_r2r_ladder,
 )
-from als.renderer import render_svg
+from als.renderer import render_layout, render_svg
 from als.verifier import verify_layout, verify_report_freshness
 
 sys.path.insert(0, str(ROOT / "examples" / "01-sky130-current-mirror"))
@@ -182,6 +184,21 @@ class TestAntiBombGates(unittest.TestCase):
         codes = {v.code for v in rep.gates["gate3_density"].violations}
         self.assertIn("LOW_EFFECTIVE_OCCUPANCY", codes)
         self.assertIn("LARGE_EMPTY_VOID", codes)
+        self.assertIn("LARGE_DEVICE_ONLY_VOID", codes)
+
+    def test_08b_device_only_void_not_fooled_by_skinny_routing_wires(self) -> None:
+        """Skinny routing wires slicing an empty corner MUST NOT hide a LARGE_DEVICE_ONLY_VOID!"""
+        cell = self._fresh_cm()
+        bb = cell.bbox(include_pr_boundary=True)
+        # Expand top boundary significantly to create a huge empty upper region, then slice it with skinny M4 wires
+        cell.pr_boundary = [bb.x0, bb.y0, bb.x1, bb.y1 + 14.0]
+        for wx in (bb.x0 + 4.0, bb.x0 + 8.0, bb.x0 + 12.0, bb.x0 + 16.0):
+            cell.add_rect("M4", wx, bb.y1, wx + 0.40, bb.y1 + 13.5, net="DUMMY_SLICE", role="route")
+        rep = verify_layout(cell, self.pdk)
+        g3m = rep.gates["gate3_density"].metrics
+        codes = {v.code for v in rep.gates["gate3_density"].violations}
+        self.assertGreater(g3m["device_only_void_ratio"], 0.30)
+        self.assertIn("LARGE_DEVICE_ONLY_VOID", codes)
 
     def test_09_gate4_catches_single_via_em_guard_ring_matching_diff_thermal_antenna(self) -> None:
         cell = self._fresh_cm()
@@ -308,6 +325,53 @@ class TestAntiBombGates(unittest.TestCase):
 
         dgr = place_double_guard_ring(c, smic_pdk, "DGR", r18["bbox"], inner_net="VSS", outer_net="VDD", use_dnw=True)
         self.assertIsNotNone(dgr["dnw_bbox"])
+
+    def test_09e_ldo_power_fet_and_r2r_ladder_primitives(self) -> None:
+        from als.ir import LayoutCell
+        smic_pdk = load_pdk(ROOT / "profiles" / "smic18mmrf.json")
+        c = LayoutCell(name="pmic_r2r_check", pdk_name=smic_pdk.name)
+        ldo = place_ldo_power_fet(
+            c, smic_pdk, "LDO_PASS", x0=0.0, y0=0.0,
+            fw_um=4.0, l_um=0.35, nf_per_tile=4, rows=2, cols=2,
+            power_mW=25.0, i_load_mA=30.0,
+        )
+        self.assertEqual(len(ldo["tiles"]), 4)
+        self.assertEqual(len(c.thermal_sources), 1)
+        self.assertEqual(c.thermal_sources[0].name, "LDO_PASS")
+        self.assertIsNotNone(ldo["kelvin_tap"])
+
+        r2r = place_r2r_ladder(
+            c, smic_pdk, "R2R_6B", x0=40.0, y0=0.0,
+            n_bits=6, unit_w_um=1.0, unit_l_um=8.0, dummies_per_side=2,
+        )
+        # 6 bits -> 3*6 + 1 = 19 uniform active unit bars + 4 flanking dummies = 23 total, 100% single orientation R0!
+        self.assertEqual(len(r2r["active"]), 19)
+        self.assertEqual(len(r2r["dummies"]), 4)
+        self.assertGreaterEqual(r2r["dummy_ratio_pct"], 12.5)
+        self.assertEqual({d.orientation for d in r2r["active"]}, {"R0"})
+        self.assertEqual({(d.params["w_um"], d.params["seg_l_um"]) for d in r2r["active"]}, {(1.0, 8.0)})
+        self.assertTrue(any(fk.name == "R2R_6B_FILL_KEEPOUT" for fk in c.fill_keepouts))
+
+    def test_12_renderer_three_views_and_no_li1_leak_on_smic18mmrf(self) -> None:
+        smic_pdk = load_pdk(ROOT / "profiles" / "smic18mmrf.json")
+        sys.path.insert(0, str(ROOT / "examples" / "05-smic18mmrf-design-lead-analog-macro"))
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "ex05_build", ROOT / "examples" / "05-smic18mmrf-design-lead-analog-macro" / "build.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        cell = mod.build_design_lead_macro(ROOT / "profiles" / "smic18mmrf.json")
+        # Confirm ZERO fake SKY130 LI1 rects are emitted on smic18mmrf!
+        self.assertEqual([r for r in cell.rects if r.layer == "LI1"], [])
+        self.assertTrue(any(r.layer == "M6" for r in cell.rects))
+        rep = verify_layout(cell, smic_pdk)
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode in ("clean", "engineering", "diagnostic"):
+                out_p = Path(tmp) / f"view_{mode}.png"
+                res_p = render_layout(cell, smic_pdk, out_p, report=rep, view_mode=mode)
+                self.assertTrue(res_p.exists() and res_p.stat().st_size > 1000)
 
     def test_10_gate5_catches_crossover_missing_shield_and_fill_keepout(self) -> None:
         cell = self._fresh_cm()

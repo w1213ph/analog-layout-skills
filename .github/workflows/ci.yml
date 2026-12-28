@@ -9,7 +9,7 @@ on:
 
 jobs:
   anti-bomb-gates-and-examples:
-    name: 6-Gate Anti-Bomb Unit Tests & All 3 Examples
+    name: 6-Gate Anti-Bomb Unit Tests & All 5 Examples
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -32,6 +32,8 @@ jobs:
               "tsmc18", "tsmc28", "tsmc90", "ripple_to", "bthp_layout",
               "rivierawaves", "smic18rf-to", "spdk18mserf", "smic_caldrc",
               "smic_callvs", "smic_cciqrc",
+              "ldo_gt", "sar_adc_14bits", "bs2801", "bs2802",
+              "gtall", "tcas_i_pga", "sadc_top_ana", "cksxc8368", "rf61",
           ]
           forbidden_suffixes = (".tf", ".drf", ".scs", ".key", ".pem", ".gds", ".oa")
           hits = []

@@ -42,7 +42,7 @@
     "PRB":   { "virtuoso_name": "prBoundary", "gds_layer": 235, "gds_datatype": 4, "min_width_um": 0.01, "min_spacing_um": 0.0, "preferred_dir": "ANY" }
   },
   "vias": {
-    "LICON": { "virtuoso_via_def": "M1_AA", "bottom_layer": "DIFF", "top_layer": "LI1", "cut_size_um": 0.22, "cut_spacing_um": 0.25, "enc_bottom_um": 0.10, "enc_top_um": 0.06, "r_via_ohm": 10.0, "i_max_mA_per_cut": 0.15, "gds_layer": 50, "gds_datatype": 0 },
+    "LICON": { "virtuoso_via_def": "M1_AA", "bottom_layer": "DIFF", "top_layer": "M1",  "cut_size_um": 0.22, "cut_spacing_um": 0.25, "enc_bottom_um": 0.10, "enc_top_um": 0.06, "r_via_ohm": 10.0, "i_max_mA_per_cut": 0.15, "gds_layer": 50, "gds_datatype": 0 },
     "MCON":  { "virtuoso_via_def": "M1_AA", "bottom_layer": "LI1",  "top_layer": "M1",  "cut_size_um": 0.22, "cut_spacing_um": 0.25, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 10.0, "i_max_mA_per_cut": 0.15, "gds_layer": 50, "gds_datatype": 0 },
     "V1":    { "virtuoso_via_def": "M2_M1", "bottom_layer": "M1",   "top_layer": "M2",  "cut_size_um": 0.26, "cut_spacing_um": 0.26, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.5,  "i_max_mA_per_cut": 0.30, "gds_layer": 70, "gds_datatype": 0 },
     "V2":    { "virtuoso_via_def": "M3_M2", "bottom_layer": "M2",   "top_layer": "M3",  "cut_size_um": 0.26, "cut_spacing_um": 0.26, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 4.5,  "i_max_mA_per_cut": 0.30, "gds_layer": 71, "gds_datatype": 0 },

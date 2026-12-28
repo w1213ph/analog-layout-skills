@@ -15,6 +15,7 @@ from .verifier import SignoffReport
 LAYER_STYLES: Dict[str, Tuple[str, str, float, int]] = {
     # layer: (facecolor, edgecolor, alpha, zorder)
     "PRB":   ("none",    "#94a3b8", 0.90, 1),
+    "DNW":   ("#1e3a8a", "#60a5fa", 0.12, 1),
     "NW":    ("#0e7490", "#22d3ee", 0.16, 2),
     "NSDM":  ("#166534", "#4ade80", 0.14, 3),
     "PSDM":  ("#9a3412", "#fb923c", 0.14, 3),
@@ -28,7 +29,8 @@ LAYER_STYLES: Dict[str, Tuple[str, str, float, int]] = {
     "M3":    ("#16a34a", "#4ade80", 0.68, 15),
     "MIM":   ("#06b6d4", "#67e8f9", 0.34, 16),
     "M4":    ("#c026d3", "#e879f9", 0.66, 17),
-    "M5":    ("#eab308", "#fde047", 0.72, 19),
+    "M5":    ("#eab308", "#fde047", 0.68, 19),
+    "M6":    ("#f43f5e", "#fda4af", 0.62, 20),
 }
 
 
@@ -107,8 +109,13 @@ def render_layout(
     report: Optional[SignoffReport] = None,
     overlay_diagnostics: bool = True,
     dpi: int = 180,
+    view_mode: str = "diagnostic",
 ) -> Path:
-    """Render high-resolution CAD PNG (via matplotlib if installed, else SVG fallback)."""
+    """Render high-resolution CAD PNG (view_mode='clean' | 'engineering' | 'diagnostic')."""
+    if view_mode == "clean":
+        overlay_diagnostics = False
+    elif view_mode == "engineering":
+        overlay_diagnostics = False
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.suffix.lower() == ".svg":
@@ -177,48 +184,57 @@ def render_layout(
                     )
                 )
 
-    # Subtle macro labels for multi-block architectures
-    if len(cell.macros) >= 2:
-        for m in cell.macros:
+    # Subtle macro labels & auto-staggered non-overlapping pin badges (suppressed in clean view!)
+    if view_mode != "clean":
+        if len(cell.macros) >= 2:
+            for m in cell.macros:
+                ax.text(
+                    m.bbox.cx,
+                    m.bbox.cy,
+                    m.name,
+                    color="#e2e8f0",
+                    fontsize=7.2,
+                    ha="center",
+                    va="center",
+                    alpha=0.72,
+                    zorder=28,
+                    bbox=dict(boxstyle="round,pad=0.15", facecolor="#0f172a", edgecolor="#475569", alpha=0.65, lw=0.6),
+                )
+
+        # Auto-stagger nearby pin labels vertically so badges NEVER collide visually
+        placed_badges: List[Tuple[float, float]] = []
+        min_dx_badge = max(bb.width * 0.085, 3.2)
+        min_dy_badge = max(bb.height * 0.055, 1.8)
+        for pin in cell.pins:
+            ax.add_patch(
+                Rectangle(
+                    (pin.x0, pin.y0),
+                    max(pin.x1 - pin.x0, 0.2),
+                    max(pin.y1 - pin.y0, 0.2),
+                    facecolor="#fef08a",
+                    edgecolor="#ca8a04",
+                    alpha=0.35,
+                    linewidth=1.1,
+                    zorder=29,
+                )
+            )
+            lx, ly = pin.cx, pin.cy
+            for px, py in placed_badges:
+                if abs(lx - px) < min_dx_badge and abs(ly - py) < min_dy_badge:
+                    ly += min_dy_badge if pin.cy >= bb.cy else -min_dy_badge
+            placed_badges.append((lx, ly))
             ax.text(
-                m.bbox.cx,
-                m.bbox.cy,
-                m.name,
-                color="#e2e8f0",
-                fontsize=7.5,
+                lx,
+                ly,
+                pin.name,
+                color="#fef9c3",
+                fontsize=8.0,
+                fontweight="bold",
                 ha="center",
                 va="center",
-                alpha=0.72,
-                zorder=28,
-                bbox=dict(boxstyle="round,pad=0.16", facecolor="#0f172a", edgecolor="#475569", alpha=0.68, lw=0.6),
+                zorder=30,
+                bbox=dict(boxstyle="round,pad=0.16", facecolor="#1e293b", edgecolor="#facc15", alpha=0.88, lw=0.8),
             )
-
-    # Crisp pin badges
-    for pin in cell.pins:
-        ax.add_patch(
-            Rectangle(
-                (pin.x0, pin.y0),
-                max(pin.x1 - pin.x0, 0.2),
-                max(pin.y1 - pin.y0, 0.2),
-                facecolor="#fef08a",
-                edgecolor="#ca8a04",
-                alpha=0.35,
-                linewidth=1.1,
-                zorder=29,
-            )
-        )
-        ax.text(
-            pin.cx,
-            pin.cy,
-            pin.name,
-            color="#fef9c3",
-            fontsize=8.5,
-            fontweight="bold",
-            ha="center",
-            va="center",
-            zorder=30,
-            bbox=dict(boxstyle="round,pad=0.18", facecolor="#1e293b", edgecolor="#facc15", alpha=0.88, lw=0.8),
-        )
 
     # Diagnostic overlays
     if overlay_diagnostics:
@@ -234,7 +250,7 @@ def render_layout(
             )
             ax.text(
                 cell.symmetry_axis_x,
-                bb.y1 + pad * 0.35,
+                bb.y1 + pad * 0.78,
                 f"Symmetry Axis X={cell.symmetry_axis_x:.2f}µm",
                 color="#cbd5e1",
                 fontsize=7.5,
@@ -305,7 +321,7 @@ def render_layout(
                         )
 
     ax.set_xlim(bb.x0 - pad, bb.x1 + pad)
-    ax.set_ylim(bb.y0 - pad, bb.y1 + pad)
+    ax.set_ylim(bb.y0 - pad, bb.y1 + pad * 1.18)
     ax.set_aspect("equal", adjustable="box")
     ax.set_xlabel("X (µm)", color="#cbd5e1", fontsize=9)
     ax.set_ylabel("Y (µm)", color="#cbd5e1", fontsize=9)
@@ -321,19 +337,26 @@ def render_layout(
         sub_str = (
             f"{report.verification_level} | Risk: {report.beyond_drc_score:.0f}/100 | "
             f"DevArea: {g3m['device_footprint_ratio_pct']:.1f}% | EffOcc: {g3m['effective_occupancy_pct']:.1f}% | "
-            f"Void: {g3m['largest_void_ratio']*100:.1f}% | DRC: {len(report.gates['gate1_drc'].violations)} | SHA: {report.layout_sha256[:8]}"
+            f"DevVoid: {g3m.get('device_only_void_ratio', g3m['largest_void_ratio'])*100:.1f}% | DRC: {len(report.gates['gate1_drc'].violations)} | SHA: {report.layout_sha256[:8]}"
         )
         title_color = "#4ade80" if report.verification_level != "FAIL" else "#f87171"
         fig.suptitle(title_str + "\n" + sub_str, color=title_color, fontsize=9.2, fontweight="bold", y=0.98)
     else:
         fig.suptitle(title_str, color="#f8fafc", fontsize=10.5, fontweight="bold", y=0.97)
 
-    # Clean side legend
+    # Clean side legend using actual PDK layer names (e.g. AA/GT/M1..M6 for smic18mmrf, never leaking SKY130 LI1!)
     legend_handles = []
-    for lyr in ("NW", "DIFF", "TAP", "POLY", "RESID", "LI1", "M1", "M2", "M3", "MIM", "M4", "M5"):
+    seen_labels = set()
+    for lyr in ("DNW", "NW", "DIFF", "TAP", "POLY", "RESID", "LI1", "M1", "M2", "M3", "MIM", "M4", "M5", "M6"):
         if lyr in layers_present:
             fc, ec, alpha, _ = LAYER_STYLES[lyr]
-            legend_handles.append(Patch(facecolor=fc, edgecolor=ec, alpha=min(0.95, alpha + 0.2), label=lyr))
+            vname = str(pdk.layers.get(lyr, {}).get("virtuoso_name", lyr))
+            lbl = vname if vname == lyr else f"{vname} ({lyr})"
+            if lyr == "TAP" and vname == str(pdk.layers.get("DIFF", {}).get("virtuoso_name", "")):
+                lbl = f"{vname} (Tap)"
+            if lbl not in seen_labels:
+                seen_labels.add(lbl)
+                legend_handles.append(Patch(facecolor=fc, edgecolor=ec, alpha=min(0.95, alpha + 0.2), label=lbl))
     legend_handles.append(Patch(facecolor="#f8fafc", edgecolor="#0f172a", label="Via Cuts"))
     if overlay_diagnostics and cell.symmetry_axis_x is not None:
         legend_handles.append(Patch(facecolor="none", edgecolor="#f1f5f9", linestyle="--", label="Symmetry Axis"))
