@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Analog Layout Skills PDK Profile Schema",
+  "type": "object",
+  "required": [
+    "name",
+    "node_nm",
+    "mfg_grid_um",
+    "layers",
+    "vias",
+    "devices",
+    "reliability"
+  ],
+  "properties": {
+    "name": { "type": "string" },
+    "license_notice": { "type": "string" },
+    "node_nm": { "type": "number" },
+    "mfg_grid_um": { "type": "number", "exclusiveMinimum": 0 },
+    "gds_unit_m": { "type": "number" },
+    "gds_dbu_m": { "type": "number" },
+    "layers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["gds_layer", "gds_datatype"],
+        "properties": {
+          "virtuoso_name": { "type": "string" },
+          "gds_layer": { "type": "integer" },
+          "gds_datatype": { "type": "integer" },
+          "pin_datatype": { "type": "integer" },
+          "min_width_um": { "type": "number" },
+          "min_spacing_um": { "type": "number" },
+          "wide_threshold_um": { "type": "number" },
+          "wide_spacing_um": { "type": "number" },
+          "r_sheet_ohm_sq": { "type": "number" },
+          "c_area_fF_um2": { "type": "number" },
+          "c_fringe_fF_um": { "type": "number" },
+          "c_coup_fF_um_at_min_s": { "type": "number" },
+          "j_max_mA_um": { "type": "number" },
+          "preferred_dir": { "type": "string", "enum": ["H", "V", "ANY"] }
+        }
+      }
+    },
+    "vias": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["bottom_layer", "top_layer", "cut_size_um", "cut_spacing_um", "enc_bottom_um", "enc_top_um", "gds_layer", "gds_datatype"],
+        "properties": {
+          "virtuoso_via_def": { "type": "string" },
+          "bottom_layer": { "type": "string" },
+          "top_layer": { "type": "string" },
+          "cut_size_um": { "type": "number" },
+          "cut_spacing_um": { "type": "number" },
+          "enc_bottom_um": { "type": "number" },
+          "enc_top_um": { "type": "number" },
+          "r_via_ohm": { "type": "number" },
+          "i_max_mA_per_cut": { "type": "number" },
+          "gds_layer": { "type": "integer" },
+          "gds_datatype": { "type": "integer" }
+        }
+      }
+    },
+    "devices": {
+      "type": "object",
+      "required": ["nmos", "pmos", "resistor", "mim_cap"],
+      "properties": {
+        "nmos": { "type": "object" },
+        "pmos": { "type": "object" },
+        "resistor": { "type": "object" },
+        "mim_cap": { "type": "object" }
+      }
+    },
+    "reliability": {
+      "type": "object",
+      "required": [
+        "min_guard_ring_width_um",
+        "min_analog_digital_sep_um",
+        "min_vias_power",
+        "min_vias_signal_critical",
+        "max_centroid_err_um",
+        "max_wpe_delta_um",
+        "target_macro_utilization_pct",
+        "max_unexplained_void_ratio"
+      ]
+    }
+  }
+}

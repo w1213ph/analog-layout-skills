@@ -1,0 +1,83 @@
+{
+  "name": "sky130A_public",
+  "license_notice": "Derived strictly from public open-source SkyWater SKY130A PDK documentation (Apache-2.0). Safe for public GitHub CI and offline learning; always run Magic DRC & Netgen LVS for actual SKY130 shuttle tapeout.",
+  "node_nm": 130,
+  "mfg_grid_um": 0.005,
+  "gds_unit_m": 1e-6,
+  "gds_dbu_m": 1e-9,
+  "layers": {
+    "NW":   { "virtuoso_name": "nwell", "gds_layer": 64, "gds_datatype": 20, "min_width_um": 0.84, "min_spacing_um": 1.27, "preferred_dir": "ANY" },
+    "DIFF": { "virtuoso_name": "diff",  "gds_layer": 65, "gds_datatype": 20, "min_width_um": 0.15, "min_spacing_um": 0.27, "preferred_dir": "ANY" },
+    "TAP":  { "virtuoso_name": "tap",   "gds_layer": 65, "gds_datatype": 44, "min_width_um": 0.15, "min_spacing_um": 0.27, "preferred_dir": "ANY" },
+    "NSDM": { "virtuoso_name": "nsdm",  "gds_layer": 93, "gds_datatype": 44, "min_width_um": 0.38, "min_spacing_um": 0.38, "preferred_dir": "ANY" },
+    "PSDM": { "virtuoso_name": "psdm",  "gds_layer": 94, "gds_datatype": 20, "min_width_um": 0.38, "min_spacing_um": 0.38, "preferred_dir": "ANY" },
+    "POLY": { "virtuoso_name": "poly",  "gds_layer": 66, "gds_datatype": 20, "min_width_um": 0.15, "min_spacing_um": 0.21, "r_sheet_ohm_sq": 48.2, "c_area_fF_um2": 0.106, "c_fringe_fF_um": 0.055, "preferred_dir": "V" },
+    "LI1":  { "virtuoso_name": "li1",   "gds_layer": 67, "gds_datatype": 20, "pin_datatype": 16, "min_width_um": 0.17, "min_spacing_um": 0.17, "r_sheet_ohm_sq": 12.8,  "c_area_fF_um2": 0.037, "c_fringe_fF_um": 0.040, "c_coup_fF_um_at_min_s": 0.065, "j_max_mA_um": 0.35, "preferred_dir": "ANY" },
+    "M1":   { "virtuoso_name": "met1",  "gds_layer": 68, "gds_datatype": 20, "pin_datatype": 16, "min_width_um": 0.14, "min_spacing_um": 0.14, "wide_threshold_um": 3.0, "wide_spacing_um": 0.28, "r_sheet_ohm_sq": 0.125, "c_area_fF_um2": 0.026, "c_fringe_fF_um": 0.041, "c_coup_fF_um_at_min_s": 0.085, "j_max_mA_um": 0.80, "preferred_dir": "H" },
+    "M2":   { "virtuoso_name": "met2",  "gds_layer": 69, "gds_datatype": 20, "pin_datatype": 16, "min_width_um": 0.14, "min_spacing_um": 0.14, "wide_threshold_um": 3.0, "wide_spacing_um": 0.28, "r_sheet_ohm_sq": 0.125, "c_area_fF_um2": 0.017, "c_fringe_fF_um": 0.038, "c_coup_fF_um_at_min_s": 0.080, "j_max_mA_um": 0.80, "preferred_dir": "H" },
+    "M3":   { "virtuoso_name": "met3",  "gds_layer": 70, "gds_datatype": 20, "pin_datatype": 16, "min_width_um": 0.30, "min_spacing_um": 0.30, "wide_threshold_um": 3.0, "wide_spacing_um": 0.40, "r_sheet_ohm_sq": 0.047, "c_area_fF_um2": 0.012, "c_fringe_fF_um": 0.044, "c_coup_fF_um_at_min_s": 0.095, "j_max_mA_um": 1.60, "preferred_dir": "V" },
+    "M4":   { "virtuoso_name": "met4",  "gds_layer": 71, "gds_datatype": 20, "pin_datatype": 16, "min_width_um": 0.30, "min_spacing_um": 0.30, "wide_threshold_um": 3.0, "wide_spacing_um": 0.40, "r_sheet_ohm_sq": 0.047, "c_area_fF_um2": 0.009, "c_fringe_fF_um": 0.042, "c_coup_fF_um_at_min_s": 0.090, "j_max_mA_um": 1.60, "preferred_dir": "H" },
+    "M5":   { "virtuoso_name": "met5",  "gds_layer": 72, "gds_datatype": 20, "pin_datatype": 16, "min_width_um": 1.60, "min_spacing_um": 1.60, "wide_threshold_um": 10.0, "wide_spacing_um": 1.60, "r_sheet_ohm_sq": 0.029, "c_area_fF_um2": 0.007, "c_fringe_fF_um": 0.052, "c_coup_fF_um_at_min_s": 0.070, "j_max_mA_um": 3.20, "preferred_dir": "V" },
+    "MIM":  { "virtuoso_name": "capm",  "gds_layer": 89, "gds_datatype": 44, "min_width_um": 1.00, "min_spacing_um": 0.84, "preferred_dir": "ANY" },
+    "RESID":{ "virtuoso_name": "poly_res", "gds_layer": 66, "gds_datatype": 13, "min_width_um": 0.35, "min_spacing_um": 0.35, "preferred_dir": "ANY" },
+    "PRB":  { "virtuoso_name": "prBoundary", "gds_layer": 235, "gds_datatype": 4, "min_width_um": 0.01, "min_spacing_um": 0.0, "preferred_dir": "ANY" }
+  },
+  "vias": {
+    "LICON": { "virtuoso_via_def": "M1_DIFF", "bottom_layer": "DIFF", "top_layer": "LI1", "cut_size_um": 0.17, "cut_spacing_um": 0.17, "enc_bottom_um": 0.06, "enc_top_um": 0.08, "r_via_ohm": 15.0, "i_max_mA_per_cut": 0.10, "gds_layer": 66, "gds_datatype": 44 },
+    "MCON":  { "virtuoso_via_def": "M1_LI1",  "bottom_layer": "LI1",  "top_layer": "M1",  "cut_size_um": 0.17, "cut_spacing_um": 0.19, "enc_bottom_um": 0.06, "enc_top_um": 0.06, "r_via_ohm": 9.3,  "i_max_mA_per_cut": 0.15, "gds_layer": 67, "gds_datatype": 44 },
+    "V1":    { "virtuoso_via_def": "M2_M1",   "bottom_layer": "M1",   "top_layer": "M2",  "cut_size_um": 0.15, "cut_spacing_um": 0.17, "enc_bottom_um": 0.085,"enc_top_um": 0.085,"r_via_ohm": 4.5,  "i_max_mA_per_cut": 0.25, "gds_layer": 68, "gds_datatype": 44 },
+    "V2":    { "virtuoso_via_def": "M3_M2",   "bottom_layer": "M2",   "top_layer": "M3",  "cut_size_um": 0.20, "cut_spacing_um": 0.20, "enc_bottom_um": 0.085,"enc_top_um": 0.085,"r_via_ohm": 3.4,  "i_max_mA_per_cut": 0.40, "gds_layer": 69, "gds_datatype": 44 },
+    "V3":    { "virtuoso_via_def": "M4_M3",   "bottom_layer": "M3",   "top_layer": "M4",  "cut_size_um": 0.20, "cut_spacing_um": 0.20, "enc_bottom_um": 0.09, "enc_top_um": 0.09, "r_via_ohm": 3.4,  "i_max_mA_per_cut": 0.50, "gds_layer": 70, "gds_datatype": 44 },
+    "V4":    { "virtuoso_via_def": "M5_M4",   "bottom_layer": "M4",   "top_layer": "M5",  "cut_size_um": 0.80, "cut_spacing_um": 0.80, "enc_bottom_um": 0.19, "enc_top_um": 0.31, "r_via_ohm": 0.4,  "i_max_mA_per_cut": 2.00, "gds_layer": 71, "gds_datatype": 44 }
+  },
+  "devices": {
+    "nmos": {
+      "virtuoso_lib": "sky130_fd_pr",
+      "virtuoso_cell": "nfet_01v8",
+      "min_l_um": 0.15,
+      "min_fw_um": 0.42,
+      "sd_width_um": 0.44,
+      "poly_ext_um": 0.13,
+      "imp_enc_um": 0.13,
+      "nw_enc_um": 0.0
+    },
+    "pmos": {
+      "virtuoso_lib": "sky130_fd_pr",
+      "virtuoso_cell": "pfet_01v8",
+      "min_l_um": 0.15,
+      "min_fw_um": 0.42,
+      "sd_width_um": 0.44,
+      "poly_ext_um": 0.13,
+      "imp_enc_um": 0.13,
+      "nw_enc_um": 0.32
+    },
+    "resistor": {
+      "virtuoso_lib": "sky130_fd_pr",
+      "virtuoso_cell": "res_high_po",
+      "r_sheet_ohm_sq": 300.0,
+      "min_w_um": 0.35,
+      "max_seg_l_um": 100.0,
+      "seg_pitch_extra_um": 0.40,
+      "head_ext_um": 0.50
+    },
+    "mim_cap": {
+      "virtuoso_lib": "sky130_fd_pr",
+      "virtuoso_cell": "cap_mim_m3_1",
+      "bottom_metal": "M3",
+      "top_metal": "M4",
+      "cap_density_fF_um2": 2.0,
+      "margin_um": 0.80,
+      "legal_over_active": true
+    }
+  },
+  "reliability": {
+    "min_guard_ring_width_um": 0.70,
+    "min_analog_digital_sep_um": 4.0,
+    "min_vias_power": 4,
+    "min_vias_signal_critical": 2,
+    "max_centroid_err_um": 0.15,
+    "max_wpe_delta_um": 0.20,
+    "target_macro_utilization_pct": 85.0,
+    "max_unexplained_void_ratio": 0.12
+  }
+}

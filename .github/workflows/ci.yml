@@ -1,0 +1,91 @@
+name: Analog Layout Anti-Bomb CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  anti-bomb-gates-and-examples:
+    name: 6-Gate Anti-Bomb Unit Tests & All 3 Examples
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install optional rendering dependency (matplotlib)
+        run: python -m pip install --upgrade pip && pip install matplotlib
+
+      - name: Guard against proprietary PDK or secret leaks
+        run: |
+          python - <<'EOF'
+          import pathlib, sys
+          forbidden = ["smic18", "tsmc28", "bridge_ed25519", "192.168.", ".local.json"]
+          hits = []
+          for p in pathlib.Path(".").rglob("*"):
+              if not p.is_file() or ".git" in p.parts or p.name in ("ci.yml", ".gitignore"):
+                  continue
+              if p.suffix in (".png", ".gds", ".pyc"):
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore").lower()
+              for pat in forbidden:
+                  if pat in txt:
+                      hits.append((str(p), pat))
+          if hits:
+              print("PROPRIETARY/SECRET LEAK DETECTED:", hits)
+              sys.exit(1)
+          print("Proprietary leak guard passed (0 hits).")
+          EOF
+
+      - name: Run full fault-injection & backend unit test suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Build and strictly verify all 3 SKY130 progressive examples
+        run: |
+          python examples/01-sky130-current-mirror/build.py
+          python scripts/verify_layout.py --layout examples/01-sky130-current-mirror/out/sky130_abba_current_mirror.layout.json --pdk profiles/sky130A_public.json --strict
+          python examples/02-sky130-folded-ota/build.py
+          python scripts/verify_layout.py --layout examples/02-sky130-folded-ota/out/sky130_folded_cascode_ota.layout.json --pdk profiles/sky130A_public.json --strict
+          python examples/03-dense-dac-architecture/build.py
+          python scripts/verify_layout.py --layout examples/03-dense-dac-architecture/out/sky130_dense_mixed_signal_dac.layout.json --pdk profiles/sky130A_public.json --strict
+
+      - name: Upload generated GDSII, SKILL, PNG previews, and signoff reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: analog-layout-examples-artifacts
+          path: |
+            examples/*/out/*.gds
+            examples/*/out/*.il
+            examples/*/out/*.png
+            examples/*/out/signoff_report.*
+
+  # Optional full open-source Foundry signoff template (Magic DRC + Netgen LVS on SKY130A)
+  # Uncomment / trigger manually on Linux runners with container support when targeting real SKY130 MPW tapeout.
+  sky130-magic-drc-template:
+    name: SKY130 Magic DRC Template (Manual Dispatch)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container:
+      image: hpretl/iic-osic-tools:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate SKY130 current mirror GDS
+        run: python3 examples/01-sky130-current-mirror/build.py
+      - name: Run Magic DRC smoke check
+        run: |
+          magic -dnull -noconsole -rcfile $PDK_ROOT/sky130A/libs.tech/magic/sky130A.magicrc <<'EOF'
+          gds read examples/01-sky130-current-mirror/out/sky130_abba_current_mirror.gds
+          load sky130_abba_current_mirror
+          select top cell
+          drc check
+          drc catchup
+          drc count total
+          quit -noprompt
+          EOF

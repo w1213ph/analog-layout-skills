@@ -1,0 +1,358 @@
+"""High-resolution CAD-style layout renderer (Matplotlib PNG + zero-dep SVG fallback) with diagnostic overlays."""
+
+from __future__ import annotations
+
+import html
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from .ir import BBox, LayoutCell
+from .pdk import PDKProfile
+from .verifier import SignoffReport
+
+
+# Distinct dark-theme CAD color palette (KLayout / Virtuoso inspired)
+LAYER_STYLES: Dict[str, Tuple[str, str, float, int]] = {
+    # layer: (facecolor, edgecolor, alpha, zorder)
+    "PRB":   ("none",    "#94a3b8", 0.90, 1),
+    "NW":    ("#0e7490", "#22d3ee", 0.16, 2),
+    "NSDM":  ("#166534", "#4ade80", 0.14, 3),
+    "PSDM":  ("#9a3412", "#fb923c", 0.14, 3),
+    "DIFF":  ("#65a30d", "#a3e635", 0.65, 5),
+    "TAP":   ("#ca8a04", "#facc15", 0.62, 5),
+    "POLY":  ("#dc2626", "#f87171", 0.78, 7),
+    "RESID": ("#be185d", "#f472b6", 0.55, 8),
+    "LI1":   ("#6366f1", "#a5b4fc", 0.50, 9),
+    "M1":    ("#0284c7", "#38bdf8", 0.65, 11),
+    "M2":    ("#ea580c", "#fb923c", 0.68, 13),
+    "M3":    ("#16a34a", "#4ade80", 0.68, 15),
+    "MIM":   ("#06b6d4", "#67e8f9", 0.34, 16),
+    "M4":    ("#c026d3", "#e879f9", 0.66, 17),
+    "M5":    ("#eab308", "#fde047", 0.72, 19),
+}
+
+
+def render_svg(
+    cell: LayoutCell,
+    pdk: PDKProfile,
+    out_path: str | Path,
+    report: Optional[SignoffReport] = None,
+    overlay_diagnostics: bool = True,
+) -> Path:
+    """Zero-dependency pure-Python SVG renderer (works everywhere even without matplotlib)."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    bb = cell.bbox(include_pr_boundary=True)
+    pad = max(bb.width, bb.height) * 0.08 + 1.0
+    vx0, vy0 = bb.x0 - pad, bb.y0 - pad
+    vw, vh = max(bb.width + 2 * pad, 1.0), max(bb.height + 2 * pad, 1.0)
+    scale = 900.0 / max(vw, vh)
+    svg_w = max(640, int(vw * scale) + 220)
+    svg_h = max(480, int(vh * scale) + 90)
+
+    def sx(x: float) -> float:
+        return 30.0 + (x - vx0) * scale
+
+    def sy(y: float) -> float:
+        return 55.0 + (vy0 + vh - y) * scale
+
+    elems: List[str] = []
+    elems.append(f'<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w}" height="{svg_h}" style="background:#0b1120;font-family:Consolas,monospace;">')
+    title = f"{cell.name} | {bb.width:.1f} x {bb.height:.1f} um ({bb.area:.1f} um^2)"
+    if report:
+        title += f" | {report.overall_status} | BeyondDRC+: {report.beyond_drc_score:.0f}/100"
+    elems.append(f'<text x="30" y="32" fill="#f8fafc" font-size="16" font-weight="bold">{html.escape(title)}</text>')
+
+    sorted_rects = sorted(cell.rects, key=lambda r: LAYER_STYLES.get(r.layer, ("#64748b", "#cbd5e1", 0.5, 10))[3])
+    for r in sorted_rects:
+        fc, ec, alpha, _ = LAYER_STYLES.get(r.layer, ("#64748b", "#cbd5e1", 0.5, 10))
+        x = sx(r.x0)
+        y = sy(r.y1)
+        w = max(0.6, (r.x1 - r.x0) * scale)
+        h = max(0.6, (r.y1 - r.y0) * scale)
+        dash = ' stroke-dasharray="6,4"' if r.layer == "PRB" else ""
+        elems.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{w:.2f}" height="{h:.2f}" fill="{fc}" fill-opacity="{alpha}" stroke="{ec}" stroke-width="0.9"{dash}/>')
+
+    for va in cell.vias:
+        vspec = pdk.via(va.via_type)
+        cs, sp = float(vspec["cut_size_um"]), float(vspec["cut_spacing_um"])
+        aw = va.cols * cs + max(0, va.cols - 1) * sp
+        ah = va.rows * cs + max(0, va.rows - 1) * sp
+        for ir in range(va.rows):
+            for ic in range(va.cols):
+                cx0 = va.cx - 0.5 * aw + ic * (cs + sp)
+                cy0 = va.cy - 0.5 * ah + ir * (cs + sp)
+                elems.append(
+                    f'<rect x="{sx(cx0):.2f}" y="{sy(cy0 + cs):.2f}" width="{max(1.2, cs*scale):.2f}" height="{max(1.2, cs*scale):.2f}" fill="#f8fafc" stroke="#0f172a" stroke-width="0.4"/>'
+                )
+
+    for pin in cell.pins:
+        elems.append(
+            f'<text x="{sx(pin.cx):.2f}" y="{sy(pin.cy):.2f}" fill="#fef08a" font-size="11" font-weight="bold" text-anchor="middle">{html.escape(pin.name)}</text>'
+        )
+
+    if overlay_diagnostics and cell.symmetry_axis_x is not None:
+        ax = sx(cell.symmetry_axis_x)
+        elems.append(f'<line x1="{ax:.2f}" y1="{sy(bb.y1):.2f}" x2="{ax:.2f}" y2="{sy(bb.y0):.2f}" stroke="#e2e8f0" stroke-width="1.2" stroke-dasharray="6,4" opacity="0.75"/>')
+
+    elems.append("</svg>")
+    out.write_text("\n".join(elems), encoding="utf-8")
+    return out
+
+
+def render_layout(
+    cell: LayoutCell,
+    pdk: PDKProfile,
+    out_path: str | Path,
+    report: Optional[SignoffReport] = None,
+    overlay_diagnostics: bool = True,
+    dpi: int = 180,
+) -> Path:
+    """Render high-resolution CAD PNG (via matplotlib if installed, else SVG fallback)."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.suffix.lower() == ".svg":
+        return render_svg(cell, pdk, out, report=report, overlay_diagnostics=overlay_diagnostics)
+
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Patch, Rectangle
+    except ImportError:
+        svg_fallback = out.with_suffix(".svg")
+        return render_svg(cell, pdk, svg_fallback, report=report, overlay_diagnostics=overlay_diagnostics)
+
+    bb = cell.bbox(include_pr_boundary=True)
+    pad = max(bb.width, bb.height) * 0.08 + 0.8
+    aspect = (bb.width + 2 * pad) / max(bb.height + 2 * pad, 1e-6)
+    fig_h = 7.4
+    fig_w = max(8.8, min(14.5, fig_h * aspect + 2.8))
+
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), facecolor="#0b1120")
+    ax.set_facecolor("#0f172a")
+
+    layers_present = set()
+    sorted_rects = sorted(cell.rects, key=lambda r: LAYER_STYLES.get(r.layer, ("#64748b", "#cbd5e1", 0.5, 10))[3])
+    for r in sorted_rects:
+        fc, ec, alpha, zo = LAYER_STYLES.get(r.layer, ("#64748b", "#cbd5e1", 0.5, 10))
+        layers_present.add(r.layer)
+        ls = "--" if r.layer == "PRB" else "-"
+        lw = 1.4 if r.layer in ("PRB", "MIM", "NW") else 0.7
+        hatch = "///" if r.layer == "MIM" else None
+        patch = Rectangle(
+            (r.x0, r.y0),
+            r.width,
+            r.height,
+            facecolor=fc,
+            edgecolor=ec,
+            alpha=alpha,
+            linewidth=lw,
+            linestyle=ls,
+            hatch=hatch,
+            zorder=zo,
+        )
+        ax.add_patch(patch)
+
+    # Render crisp via cuts
+    for va in cell.vias:
+        vspec = pdk.via(va.via_type)
+        cs, sp = float(vspec["cut_size_um"]), float(vspec["cut_spacing_um"])
+        aw = va.cols * cs + max(0, va.cols - 1) * sp
+        ah = va.rows * cs + max(0, va.rows - 1) * sp
+        for ir in range(va.rows):
+            for ic in range(va.cols):
+                cx0 = va.cx - 0.5 * aw + ic * (cs + sp)
+                cy0 = va.cy - 0.5 * ah + ir * (cs + sp)
+                ax.add_patch(
+                    Rectangle(
+                        (cx0, cy0),
+                        cs,
+                        cs,
+                        facecolor="#f8fafc",
+                        edgecolor="#0f172a",
+                        linewidth=0.35,
+                        alpha=0.92,
+                        zorder=25,
+                    )
+                )
+
+    # Subtle macro labels for multi-block architectures
+    if len(cell.macros) >= 2:
+        for m in cell.macros:
+            ax.text(
+                m.bbox.cx,
+                m.bbox.cy,
+                m.name,
+                color="#e2e8f0",
+                fontsize=7.5,
+                ha="center",
+                va="center",
+                alpha=0.72,
+                zorder=28,
+                bbox=dict(boxstyle="round,pad=0.16", facecolor="#0f172a", edgecolor="#475569", alpha=0.68, lw=0.6),
+            )
+
+    # Crisp pin badges
+    for pin in cell.pins:
+        ax.add_patch(
+            Rectangle(
+                (pin.x0, pin.y0),
+                max(pin.x1 - pin.x0, 0.2),
+                max(pin.y1 - pin.y0, 0.2),
+                facecolor="#fef08a",
+                edgecolor="#ca8a04",
+                alpha=0.35,
+                linewidth=1.1,
+                zorder=29,
+            )
+        )
+        ax.text(
+            pin.cx,
+            pin.cy,
+            pin.name,
+            color="#fef9c3",
+            fontsize=8.5,
+            fontweight="bold",
+            ha="center",
+            va="center",
+            zorder=30,
+            bbox=dict(boxstyle="round,pad=0.18", facecolor="#1e293b", edgecolor="#facc15", alpha=0.88, lw=0.8),
+        )
+
+    # Diagnostic overlays
+    if overlay_diagnostics:
+        # 1. Symmetry axis
+        if cell.symmetry_axis_x is not None:
+            ax.axvline(
+                cell.symmetry_axis_x,
+                color="#f1f5f9",
+                linestyle=(0, (6, 4)),
+                linewidth=1.2,
+                alpha=0.72,
+                zorder=31,
+            )
+            ax.text(
+                cell.symmetry_axis_x,
+                bb.y1 + pad * 0.35,
+                f"Symmetry Axis X={cell.symmetry_axis_x:.2f}µm",
+                color="#cbd5e1",
+                fontsize=7.5,
+                ha="center",
+                va="bottom",
+                zorder=32,
+            )
+
+        # 2. Matching group centroids
+        dev_map = {d.name: d for d in cell.devices}
+        for mg in cell.matching_groups:
+            insts = [dev_map[dn] for dlist in mg.members.values() for dn in dlist if dn in dev_map]
+            if insts:
+                cx = sum(i.cx for i in insts) / len(insts)
+                cy = sum(i.cy for i in insts) / len(insts)
+                ax.plot(cx, cy, marker="+", color="#38bdf8", markersize=11, markeredgewidth=1.8, zorder=33)
+
+        # 3. Fill keepouts
+        for fk in cell.fill_keepouts:
+            ax.add_patch(
+                Rectangle(
+                    (fk.x0, fk.y0),
+                    fk.x1 - fk.x0,
+                    fk.y1 - fk.y0,
+                    facecolor="none",
+                    edgecolor="#22d3ee",
+                    linestyle=":",
+                    linewidth=1.4,
+                    zorder=32,
+                )
+            )
+
+        # 4. Report violations & largest void box
+        if report:
+            g3 = report.gates.get("gate3_density")
+            if g3 and g3.metrics.get("largest_void_bbox"):
+                vx0, vy0, vx1, vy1 = g3.metrics["largest_void_bbox"]
+                if (vx1 - vx0) * (vy1 - vy0) > 1e-3:
+                    v_bad = g3.status == "FAIL"
+                    ax.add_patch(
+                        Rectangle(
+                            (vx0, vy0),
+                            vx1 - vx0,
+                            vy1 - vy0,
+                            facecolor="#ef4444" if v_bad else "none",
+                            edgecolor="#ef4444" if v_bad else "#facc15",
+                            alpha=0.22 if v_bad else 0.75,
+                            linestyle="--",
+                            linewidth=1.4,
+                            zorder=34,
+                        )
+                    )
+            for gr in report.gates.values():
+                for viol in gr.violations:
+                    if viol.bbox:
+                        x0, y0, x1, y1 = viol.bbox
+                        ax.add_patch(
+                            Rectangle(
+                                (x0, y0),
+                                max(x1 - x0, 0.4),
+                                max(y1 - y0, 0.4),
+                                facecolor="#ef4444",
+                                edgecolor="#fca5a5",
+                                alpha=0.32,
+                                linewidth=1.6,
+                                zorder=36,
+                            )
+                        )
+
+    ax.set_xlim(bb.x0 - pad, bb.x1 + pad)
+    ax.set_ylim(bb.y0 - pad, bb.y1 + pad)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlabel("X (µm)", color="#cbd5e1", fontsize=9)
+    ax.set_ylabel("Y (µm)", color="#cbd5e1", fontsize=9)
+    ax.tick_params(colors="#94a3b8", labelsize=8)
+    for spine in ax.spines.values():
+        spine.set_color("#334155")
+    ax.grid(True, color="#1e293b", linestyle=":", linewidth=0.6, zorder=0)
+
+    # Header title + scorecard subtitle
+    title_str = f"{cell.name}  ({pdk.name}) — {bb.width:.2f} × {bb.height:.2f} µm ({bb.area:.1f} µm²)"
+    if report:
+        g3m = report.gates["gate3_density"].metrics
+        sub_str = (
+            f"6-Gate: {report.overall_status}  |  BeyondDRC+: {report.beyond_drc_score:.0f}/100  |  "
+            f"Util: {g3m['utilization_pct']:.1f}%  |  MaxVoid: {g3m['largest_void_ratio']*100:.1f}%  |  "
+            f"DRC Errs: {len(report.gates['gate1_drc'].violations)}  |  SHA: {report.layout_sha256[:10]}"
+        )
+        title_color = "#4ade80" if report.overall_status == "PASS" else "#f87171"
+        ax.set_title(title_str + "\n" + sub_str, color=title_color, fontsize=10, fontweight="bold", pad=12)
+    else:
+        ax.set_title(title_str, color="#f8fafc", fontsize=11, fontweight="bold", pad=10)
+
+    # Clean side legend
+    legend_handles = []
+    for lyr in ("NW", "DIFF", "TAP", "POLY", "RESID", "LI1", "M1", "M2", "M3", "MIM", "M4", "M5"):
+        if lyr in layers_present:
+            fc, ec, alpha, _ = LAYER_STYLES[lyr]
+            legend_handles.append(Patch(facecolor=fc, edgecolor=ec, alpha=min(0.95, alpha + 0.2), label=lyr))
+    legend_handles.append(Patch(facecolor="#f8fafc", edgecolor="#0f172a", label="Via Cuts"))
+    if overlay_diagnostics and cell.symmetry_axis_x is not None:
+        legend_handles.append(Patch(facecolor="none", edgecolor="#f1f5f9", linestyle="--", label="Symmetry Axis"))
+
+    leg = ax.legend(
+        handles=legend_handles,
+        loc="upper left",
+        bbox_to_anchor=(1.02, 1.0),
+        frameon=True,
+        facecolor="#0f172a",
+        edgecolor="#334155",
+        fontsize=8,
+        labelcolor="#e2e8f0",
+        title="Layer Stack",
+        title_fontsize=8.5,
+    )
+    leg.get_title().set_color("#94a3b8")
+
+    plt.tight_layout()
+    fig.savefig(out, dpi=dpi, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return out

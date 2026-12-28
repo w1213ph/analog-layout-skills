@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Generated work outputs & local private configs
+work/
+out/
+runs/
+*.local.json
+profiles/*.local.json
+profiles/*smic*
+profiles/*tsmc*
+profiles/*gf_private*
+profiles/*umc*
+
+# Never commit proprietary PDK, credentials, or raw bulky binaries
+*.tf
+*.drf
+*.scs
+*.lib
+*.cdl
+*.log
+*.gds
+*.oas
+*.db
+*.oa
+*.key
+*.pem
+*_ed25519*
+.env
+.env.*
+
+# Keep curated small documentation images only under docs/images/
+!docs/images/*.png
+!docs/images/*.svg

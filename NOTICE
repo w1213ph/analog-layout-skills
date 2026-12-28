@@ -1,0 +1,18 @@
+NOTICE — analog-layout-skills
+
+Copyright (C) 2026 analog-layout-skills contributors.
+Licensed under the GNU General Public License v3.0 (see LICENSE).
+
+Open-Source PDK Attribution:
+- `profiles/sky130A_public.json` contains design-rule summaries derived strictly
+  from the public open-source SkyWater SKY130A PDK documentation (Apache-2.0,
+  https://skywater-pdk.readthedocs.io/). It is provided solely for open-source
+  education, offline prototyping, and CI testing. Always run official Foundry
+  Magic DRC / Netgen LVS (or commercial Calibre / PVS signoff) before actual
+  wafer tapeout.
+
+Proprietary & NDA Policy:
+- This repository contains ZERO proprietary foundry PDK files, SPICE models,
+  Calibre rule decks, commercial netlists, or server credentials. Users adapting
+  this framework to private PDKs must keep local profiles in `*.local.json`
+  (excluded by `.gitignore`).
