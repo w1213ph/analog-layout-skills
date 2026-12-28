@@ -1019,13 +1019,13 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
         "detail": f"power>={min_vias_pwr}, critical>={min_vias_sig}; failures={v_fail}",
     }
 
-    # 2. EM Current Density
+    # 2. EM Current Density & Collector Tap-Span Distribution
     em_fail = 0
     for nb in cell.net_budgets:
-        if nb.i_rms_mA <= 0:
+        if nb.i_rms_mA <= 0 and nb.max_via_tap_span_um is None:
             continue
         net_wires = [r for r in cell.rects if r.net == nb.net and r.layer in ROUTING_METAL_LAYERS and r.role in ("power", "route")]
-        if net_wires:
+        if nb.i_rms_mA > 0 and net_wires:
             long_wires = [r for r in net_wires if r.max_dim >= 1.5] or net_wires
             max_cap_mA = max(r.min_dim * float(pdk.layer(r.layer).get("j_max_mA_um", 1.0)) for r in long_wires)
             min_cap_mA = min(r.min_dim * float(pdk.layer(r.layer).get("j_max_mA_um", 1.0)) for r in long_wires)
@@ -1042,25 +1042,58 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
                         worst.bbox.to_list(),
                     )
                 )
-        vias_by_type: Dict[str, int] = {}
-        for va in cell.vias:
-            if va.net == nb.net and va.role not in ("device", "guard"):
-                vias_by_type[va.via_type] = vias_by_type.get(va.via_type, 0) + va.total_cuts
-        for vt, total_c in vias_by_type.items():
-            cap_v = total_c * float(pdk.via(vt).get("i_max_mA_per_cut", 0.25))
-            if cap_v + 1e-6 < nb.i_rms_mA:
-                em_fail += 1
-                viols.append(
-                    Violation(
-                        "gate4_beyond_drc",
-                        "EM_VIA_VIOLATION",
-                        "CRITICAL",
-                        f"Net '{nb.net}' via {vt} total cuts={total_c} capacity={cap_v:.2f}mA < I_rms={nb.i_rms_mA:.2f}mA",
+        if nb.i_rms_mA > 0:
+            vias_by_type: Dict[str, int] = {}
+            for va in cell.vias:
+                if va.net == nb.net and va.role not in ("device", "guard"):
+                    vias_by_type[va.via_type] = vias_by_type.get(va.via_type, 0) + va.total_cuts
+            for vt, total_c in vias_by_type.items():
+                cap_v = total_c * float(pdk.via(vt).get("i_max_mA_per_cut", 0.25))
+                if cap_v + 1e-6 < nb.i_rms_mA:
+                    em_fail += 1
+                    viols.append(
+                        Violation(
+                            "gate4_beyond_drc",
+                            "EM_VIA_VIOLATION",
+                            "CRITICAL",
+                            f"Net '{nb.net}' via {vt} total cuts={total_c} capacity={cap_v:.2f}mA < I_rms={nb.i_rms_mA:.2f}mA",
+                        )
                     )
-                )
+        # Collector / power-stripe tap distribution check (catches vias bunched on one end of a long stripe!)
+        if nb.max_via_tap_span_um is not None and net_wires:
+            net_vias = [va for va in cell.vias if va.net == nb.net]
+            for bar in net_wires:
+                if bar.max_dim <= nb.max_via_tap_span_um:
+                    continue
+                is_horiz = bar.width >= bar.height
+                lo, hi = (bar.x0, bar.x1) if is_horiz else (bar.y0, bar.y1)
+                taps: List[float] = []
+                for va in net_vias:
+                    vspec = pdk.via(va.via_type)
+                    if bar.layer not in (vspec["bottom_layer"], vspec["top_layer"]):
+                        continue
+                    if bar.x0 - 0.15 <= va.cx <= bar.x1 + 0.15 and bar.y0 - 0.15 <= va.cy <= bar.y1 + 0.15:
+                        taps.append(va.cx if is_horiz else va.cy)
+                taps = sorted(set(round(t, 4) for t in taps))
+                if not taps:
+                    worst_d = bar.max_dim
+                else:
+                    internal_half = [0.5 * (b - a) for a, b in zip(taps, taps[1:])]
+                    worst_d = max([taps[0] - lo, hi - taps[-1]] + internal_half)
+                if worst_d > nb.max_via_tap_span_um + 1e-6:
+                    em_fail += 1
+                    viols.append(
+                        Violation(
+                            "gate4_beyond_drc",
+                            "VIA_TAP_SPAN_EXCESS",
+                            "HIGH",
+                            f"Net '{nb.net}' {bar.layer} stripe (len={bar.max_dim:.2f}um) has worst tap distance {worst_d:.2f}um > limit {nb.max_via_tap_span_um:.2f}um (distribute via clusters along stripe!)",
+                            bar.bbox.to_list(),
+                        )
+                    )
     subchecks["2_em_current_density"] = {
         "status": "PASS" if em_fail == 0 else "FAIL",
-        "detail": f"checked {sum(1 for nb in cell.net_budgets if nb.i_rms_mA > 0)} current-carrying nets; failures={em_fail}",
+        "detail": f"checked {sum(1 for nb in cell.net_budgets if nb.i_rms_mA > 0 or nb.max_via_tap_span_um is not None)} current/collector nets; failures={em_fail}",
     }
 
     # 3. Guard Ring & Mixed-Signal Isolation
@@ -1113,13 +1146,14 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
         "detail": f"guard_rings={len(cell.guard_rings)}, mixed_signal={bool(analog_devs and digital_devs)}; failures={iso_fail}",
     }
 
-    # 4. Matching 2D Centroid, Orientation & Flanking Dummy (LOD/OSE)
+    # 4. Matching 1st & 2nd-Order Spatial Moments, Orientation & Flanking Dummy (LOD/OSE)
     dev_map: Dict[str, DeviceInstance] = {d.name: d for d in cell.devices}
     match_fail = 0
     max_cerr = float(rel["max_centroid_err_um"])
     centroid_summaries: List[str] = []
     for mg in cell.matching_groups:
         member_centroids: Dict[str, Tuple[float, float]] = {}
+        member_moments: Dict[str, Tuple[float, float, float]] = {}  # (rms_x, rms_y, cov_xy)
         active_devs_mg: List[DeviceInstance] = []
         for mname, dnames in mg.members.items():
             insts = [dev_map[dn] for dn in dnames if dn in dev_map]
@@ -1130,15 +1164,34 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
             active_devs_mg.extend(insts)
             cx = sum(i.cx for i in insts) / len(insts)
             cy = sum(i.cy for i in insts) / len(insts)
+            rms_x = math.sqrt(sum((i.cx - cx) ** 2 for i in insts) / len(insts))
+            rms_y = math.sqrt(sum((i.cy - cy) ** 2 for i in insts) / len(insts))
+            cov_xy = sum((i.cx - cx) * (i.cy - cy) for i in insts) / len(insts)
             member_centroids[mname] = (cx, cy)
+            member_moments[mname] = (rms_x, rms_y, cov_xy)
 
         keys = list(member_centroids.keys())
         worst_dx, worst_dy = 0.0, 0.0
+        worst_rms_ratio = 1.0
+        worst_cov_diff = 0.0
         for i in range(len(keys)):
             for j in range(i + 1, len(keys)):
-                worst_dx = max(worst_dx, abs(member_centroids[keys[i]][0] - member_centroids[keys[j]][0]))
-                worst_dy = max(worst_dy, abs(member_centroids[keys[i]][1] - member_centroids[keys[j]][1]))
-        centroid_summaries.append(f"{mg.name}(dX={worst_dx:.3f},dY={worst_dy:.3f})")
+                ki, kj = keys[i], keys[j]
+                worst_dx = max(worst_dx, abs(member_centroids[ki][0] - member_centroids[kj][0]))
+                worst_dy = max(worst_dy, abs(member_centroids[ki][1] - member_centroids[kj][1]))
+                rxi, ryi, cxyi = member_moments[ki]
+                rxj, ryj, cxyj = member_moments[kj]
+                for ra, rb in ((rxi, rxj), (ryi, ryj)):
+                    if ra <= 1e-6 and rb <= 1e-6:
+                        ratio = 1.0
+                    elif min(ra, rb) <= 1e-6:
+                        ratio = float("inf")
+                    else:
+                        ratio = max(ra, rb) / min(ra, rb)
+                    worst_rms_ratio = max(worst_rms_ratio, ratio)
+                worst_cov_diff = max(worst_cov_diff, abs(cxyi - cxyj))
+        rms_txt = "inf" if math.isinf(worst_rms_ratio) else f"{worst_rms_ratio:.2f}"
+        centroid_summaries.append(f"{mg.name}(dX={worst_dx:.3f},dY={worst_dy:.3f},rmsR={rms_txt})")
         if worst_dx > max_cerr + 1e-6 or worst_dy > max_cerr + 1e-6:
             match_fail += 1
             viols.append(
@@ -1147,6 +1200,26 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
                     "CENTROID_MISMATCH",
                     "CRITICAL",
                     f"Matching group '{mg.name}' centroid error dX={worst_dx:.3f}um, dY={worst_dy:.3f}um > max {max_cerr:.3f}um",
+                )
+            )
+        if mg.max_rms_ratio is not None and worst_rms_ratio > mg.max_rms_ratio + 1e-6:
+            match_fail += 1
+            viols.append(
+                Violation(
+                    "gate4_beyond_drc",
+                    "SECOND_ORDER_MOMENT_MISMATCH",
+                    "HIGH",
+                    f"Matching group '{mg.name}' 2nd-order spatial spread ratio={rms_txt} > limit {mg.max_rms_ratio:.2f} (1st-order centroid alone does not cancel quadratic gradients!)",
+                )
+            )
+        if mg.max_cov_xy_delta_um2 is not None and worst_cov_diff > mg.max_cov_xy_delta_um2 + 1e-6:
+            match_fail += 1
+            viols.append(
+                Violation(
+                    "gate4_beyond_drc",
+                    "COV_XY_GRADIENT_ASYMMETRY",
+                    "MEDIUM",
+                    f"Matching group '{mg.name}' xy-covariance delta={worst_cov_diff:.3f}um^2 > limit {mg.max_cov_xy_delta_um2:.3f}um^2",
                 )
             )
         if active_devs_mg:
@@ -1522,6 +1595,45 @@ def check_parasitics_and_performance(cell: LayoutCell, pdk: PDKProfile) -> GateR
                         longest.bbox.to_list(),
                     )
                 )
+
+        # Strict per-net metal layer allocation guard (M1/M2-first discipline; forbids unauthorized upper-metal detours!)
+        if nb.allowed_layers:
+            allowed_set = set(nb.allowed_layers)
+            for wr in net_wires:
+                if wr.layer not in allowed_set:
+                    net_ok = False
+                    viols.append(
+                        Violation(
+                            "gate5_parasitics",
+                            "UNAUTHORIZED_UPPER_LAYER",
+                            "HIGH",
+                            f"Net '{nb.net}' routes on {wr.layer}, outside authorized layer list {sorted(allowed_set)} (fix floorplan/channel before promoting metal layer!)",
+                            wr.bbox.to_list(),
+                        )
+                    )
+
+        # Active-device overflight prohibition (forbids routing across unrelated active device bodies!)
+        if nb.forbid_device_overflight or cell.metadata.get("forbid_device_overflight", False):
+            for wr in net_wires:
+                if wr.role != "route":
+                    continue
+                for dev in cell.devices:
+                    if dev.is_dummy or dev.kind not in ("nmos", "pmos", "rf_nmos", "rf_pmos", "dnw_nmos", "resistor", "mim_cap"):
+                        continue
+                    # Unrelated device = none of its declared terminals carry nb.net
+                    if nb.net in dev.nets.values():
+                        continue
+                    if wr.bbox.overlap_area(dev.bbox) > 1e-4:
+                        net_ok = False
+                        viols.append(
+                            Violation(
+                                "gate5_parasitics",
+                                "DEVICE_OVERFLIGHT",
+                                "HIGH",
+                                f"Net '{nb.net}' ({wr.layer}) flies directly over unrelated active device '{dev.name}' ({dev.kind})",
+                                [max(wr.x0, dev.x0), max(wr.y0, dev.y0), min(wr.x1, dev.x1), min(wr.y1, dev.y1)],
+                            )
+                        )
 
         estimates.append(
             {

@@ -205,6 +205,8 @@ class MatchingGroup:
     require_same_orientation: bool = True
     require_wpe_symmetry: bool = False
     well_bbox: Optional[List[float]] = None  # enclosing N-Well bbox for WPE check
+    max_rms_ratio: Optional[float] = None  # 2nd-order spatial spread ratio limit (e.g. 1.25; catches 1D ABBA quadratic imbalance!)
+    max_cov_xy_delta_um2: Optional[float] = None  # optional diagonal gradient covariance difference limit
 
 
 @dataclass
@@ -235,6 +237,10 @@ class CriticalNetBudget:
     max_c_coup_fF: Optional[float] = None
     forbid_crossover_nets: List[str] = field(default_factory=list)
     require_shielded: bool = False
+    allowed_layers: List[str] = field(default_factory=list)  # e.g. ["M1", "M2"] to forbid unauthorized upper-metal detours
+    layer_exception_reason: str = ""  # required rationale when upper metal is intentionally granted
+    forbid_device_overflight: bool = False  # forbids flying over unrelated active device bodies outside terminal windows
+    max_via_tap_span_um: Optional[float] = None  # max distance along a long collector/power bar to nearest via cluster
 
 
 @dataclass

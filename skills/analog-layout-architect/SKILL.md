@@ -33,12 +33,20 @@ python scripts/new_layout_task.py --name <project_name> --pdk profiles/sky130A_p
 4. `prelayout_baseline.md`：冻结的前仿关键指标、工况与剩余裕量。
 5. `risk_register.md`：潜在流片风险（按 `Critical / High / Medium / Low` 预判及缓解措施）。
 
-### Step 4：真实器件面积核算与双方案 Floorplan 评审
-1. 先按真实 PCell 尺寸（而非纯 `W × L` 估算！）统计各模块**纯器件硅面积**，据此确定目标芯片尺寸与合理密度目标：
+### Step 4：真实器件面积核算、独立 CDL 规划门禁与双方案 Floorplan 评审
+1. 先按真实 PCell 尺寸（而非纯 `W × L` 估算！）统计各模块**纯器件硅面积**，并通过**独立 CDL 规划门禁**固化防篡改预算：
+   ```bash
+   # 从权威 CDL 网表生成受控规划草稿，并绑定只读项目意图 intent.json（防止 Agent 在 plan 内私自放宽预算）
+   python scripts/check_plan.py --cdl <circuit.cdl> --top <TOP_CELL> --intent <intent.json> --init --out layout_plan.json
+   # 进入 Builder 前必须通过 P0–P3 全部机审门禁（器件一致性、M1/M2 优先层纪律、>=2 备选方案、二阶匹配矩与集电母线打孔分布）
+   python scripts/check_plan.py --cdl <circuit.cdl> --top <TOP_CELL> --intent <intent.json> --plan layout_plan.json
+   ```
    - 真实流片模拟模块的裸器件包围盒占比（`Device Footprint Ratio`）一般位于 **55%–85%**，剩余空间必须有意识地留给保护环、中心差分走线脊柱（`2–4 µm`）、数模隔离墙与宽电源轨；
    - 压缩面积的正确手段是 **3D MIM-over-Active 合法叠层** + **在空隙/隔离通道中置入本地 MOSCAP/Decap（兼做供电去耦与噪声隔离墙）**，而不是挤掉保护环硬刷 100%。
 2. 强约束匹配与流片工艺基线：
    - 同一匹配阵列内的核心 MOS 统一为**相同原子单元指宽 `fw` 与沟道长 `l`**，严禁混用 0°/180° 与 90°/270° 栅极朝向；
+   - 精密匹配不仅满足一阶质心对齐，还需核查**二阶空间矩（`rms_x/rms_y` 离散比与 `cov_xy` 交叉梯度的二次对称性）**，避免 1D `ABBA` 的二次梯度残差；
+   - 走线默认**严格 `M1/M2` 优先**，越级上高层金属必须写明书面 `layer_exception_reason`，禁止无关信号线飞越有源匹配器件上方；
    - 垂直流向的差分核心以 **`X = 0`** 为绝对镜像轴（水平流向以 `Y = 0` 为镜像轴）；
    - 高精度电流舵阵列的全部单元与 **25%–60% 外围 Dummy** 统一采用 `R0` 零旋转朝向；
    - 长金属栅极、大电容阵列与射频核心提前规划**天线二极管（Antenna Diode）**与 **`M1B..M6B` CMP 填充阻挡层**，保持核心功能版图干净并将最终平坦化填充外挂至顶层独立 `*_DM` / `*_DODPO` 封装层。

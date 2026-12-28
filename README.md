@@ -6,7 +6,7 @@
 
 项目提供开源 **SKY130A** 示例与 **SMIC 0.18 µm RF/Analog (`smic18mmrf`)** 脱敏工程框架（含原生 PCell 映射、1P6M 正交分层规范、父子接口引脚契约与本地签核接入模板）。**内置检查用于版图设计阶段的快速风险筛查（`INTERNAL_CHECK_PASS`），不能替代目标工艺的独立 Foundry 物理验证（DRC / LVS / ERC / Antenna / Density）与分布式 PEX 全角后仿真。**
 
-> 首次上手推荐先读 **[电路设计负责人实战手册（docs/DESIGN_LEAD_PLAYBOOK.md）](docs/DESIGN_LEAD_PLAYBOOK.md)**：凝练自真实流片芯片的 22 条黄金工程律、负责人 5 项决策清单与按电路类型（OTA / Bandgap / LDO / SAR & Flash ADC / R-2R & PGA / DAC / RF / SoC）的保性能闭环指南。
+> 首次上手推荐先读 **[电路设计负责人实战手册（docs/DESIGN_LEAD_PLAYBOOK.md）](docs/DESIGN_LEAD_PLAYBOOK.md)**：凝练自真实流片芯片的 25 条黄金工程律、负责人 5 项决策清单与按电路类型（OTA / Bandgap / LDO / SAR & Flash ADC / R-2R & PGA / DAC / RF / SoC）的保性能闭环指南。
 
 ---
 
@@ -62,8 +62,14 @@ python examples/04-smic18mmrf-pcell-mirror/build.py
 # 5. SMIC 0.18 µm 负责人全对称翼式示范宏：中央 1:8 共质心 + 双端栅差分 + 齐平 Decap，左右镜像 MIM 翼 + 双 InterfaceContract + 双保护环/DNW + 3 视图渲染
 python examples/05-smic18mmrf-design-lead-analog-macro/build.py
 
-# 6. 运行 28 项故障注入与后端单元测试（验证开路、缺孔、短路、器件数量篡改锁、裸器件空洞防误判、接口错位、跨级对称漂移、逐段差分失配、LDO/R-2R 原语、三视图无假层渲染、PCell 互联保留与篡改报告均被拦截）
+# 6. 运行 35 项故障注入、高级审计与双后端单元测试（覆盖开路/缺孔/短路/器件数锁/二阶矩/布孔跨距/器件禁穿与M1-M2限层/CDL规划防作弊/GDS冻结窗差分/PEX差分耦合/Virtuoso+Calibre签核台账）
 python -m unittest discover -s tests -v
+
+# 7. 高级独立审计命令行（零 Cadence 依赖即可运行）
+python scripts/check_plan.py --init --cdl <source.cdl> --top <TOP> --out layout_plan.json
+python scripts/diff_gds.py --old <base.gds> --new <cand.gds> --top <TOP> --freeze 61/0 --allow-window 63/0@0,0,20,20
+python scripts/audit_pex_caps.py --old <base.csv> --new <cand.csv> --pair VIP VIN --out out/pex_audit
+python scripts/run_virtuoso_signoff.py build-ledger --layout <cell>.layout.json --top <TOP> --drc-sum drc.sum --lvs-rep lvs.rep --ant-sum ant.sum --out external_signoff.json
 ```
 
 ### 端到端示例渲染与实测指标（SKY130A + SMIC18MMRF）
@@ -128,26 +134,34 @@ analog-layout-skills/
 │   ├── router.py                      # 正交主干、星型供电、双侧屏蔽与镜像差分走线
 │   ├── gds_writer.py                  # 纯 Python 标准二进制 GDSII 导出器与结构回读校验
 │   ├── virtuoso_emitter.py            # Cadence Virtuoso SKILL 代码生成器（flat + 原生 PCell 双模式 + 括号平衡校验）
-│   ├── verifier.py                    # 6 门禁校验引擎（几何 DRC、Union-Find 连通+接口契约、6 项密度含裸器件空洞、多级对称+逐段差分+风险预筛、寄生/耦合、3 层状态机）
+│   ├── verifier.py                    # 6 门禁校验引擎（几何 DRC、Union-Find 连通+接口+器件锁、6 项密度含裸器件空洞、一/二阶匹配矩+布孔跨距+逐段差分、禁穿/限层/寄生、3 层状态机）
+│   ├── pex_diff.py                    # PEX 寄生电容矩阵差分审计（单端 ΔC、全邻域差分不平衡 ΔD、跨对直耦/交叉耦合、稀疏缺项诚实示警）
+│   ├── plan_checker.py                # 独立 CDL/SPICE 网表驱动 P0–P3 规划防作弊门禁（绑定外部 intent.json 与双方案淘汰理由）
+│   ├── gds_diff.py                    # 纯 Python 两版 GDS 冻结层/编辑窗差分器与层级阵列/父子总线越界审计器
+│   ├── virtuoso_runner.py             # 隔离 Virtuoso 批处理 PDK 探针、2400px 四层 hiExportImage 截图与 Calibre DRC/LVS/Antenna/xRC 签核台账生成器
 │   ├── sensitivity.py                 # 前仿性能敏感度到寄生预算转换与前后仿指标退化审计
 │   ├── renderer.py                    # CAD 三视图渲染器（clean/engineering/diagnostic、自动避让标签、按 PDK 真实层名显示）
 │   └── templates.py                   # 规划文档与独立审计单脚手架生成器
 ├── backends/virtuoso/
-│   └── analog_lay_lib.il              # PDK 无关 Cadence Virtuoso SKILL 引擎（含原生 PCell 实例化）
+│   └── analog_lay_lib.il              # PDK 无关 Cadence Virtuoso SKILL 引擎（含原生 PCell 实例化与实时端子坐标回读）
 ├── scripts/
 │   ├── new_layout_task.py             # 初始化规范版图任务工作区
+│   ├── check_plan.py                  # 独立 CDL → P0–P3 规划门禁 CLI
 │   ├── verify_layout.py               # 命令行 6 门禁与 3 层签核验证（含报告过期检测）
-│   ├── render_layout.py               # 命令行高清诊断图渲染
+│   ├── render_layout.py               # 命令行高清三视图渲染
+│   ├── diff_gds.py                    # 两版 GDS 冻结层与窗口编辑差分 CLI
+│   ├── audit_pex_caps.py              # 两版 PEX 寄生电容差分与邻域耦合审计 CLI
+│   ├── run_virtuoso_signoff.py        # 隔离 Virtuoso 探针 / 2400px 截图 / Calibre 签核台账 CLI
 │   └── budget_from_sensitivity.py     # 由前仿敏感度 JSON 自动推导分网络寄生预算
 ├── examples/                          # 5 个可运行端到端示例（3 个 SKY130A + 2 个 SMIC18MMRF 原生 PCell 示范）
 ├── docs/
-│   ├── DESIGN_LEAD_PLAYBOOK.md        # 电路设计负责人实战手册（22 条流片黄金工程律 + 8 类电路检查清单）
+│   ├── DESIGN_LEAD_PLAYBOOK.md        # 电路设计负责人实战手册（25 条流片黄金工程律 + 8 类电路检查清单）
 │   ├── SMIC18MMRF_GUIDE.md            # SMIC 0.18 µm RF/Analog 工艺规范、原生 PCell 映射与签核指南
 │   ├── TAPEOUT_QUALITY_STANDARD.md    # 10 维模拟/混合信号/射频版图流片工程标准
 │   ├── BEGINNER.md                    # 模拟版图基础概念与工作流入门
 │   ├── PAPERS_AND_ECOSYSTEM.md        # 2024–2026 AI 模拟版图论文与开源生态综述
 │   └── VIRTUOSO_BRIDGE.md             # 商业 Cadence Virtuoso + Calibre/PEX 签核接入指南
-├── tests/                             # 28 项故障注入（开路/缺孔/短路/器件数量锁/裸器件空洞/接口错位/跨级漂移/逐段差分/LDO&R-2R/三视图渲染/PCell互联/篡改等）与双后端单测
+├── tests/                             # 35 项故障注入、高级审计与双后端单测
 └── .github/workflows/ci.yml           # GitHub Actions CI（防泄密守卫 + 全量单测 + SKY130 Magic 模板）
 ```
 
