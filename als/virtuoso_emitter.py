@@ -46,6 +46,8 @@ def _format_pcell_param(cdf_name: str, val: Any, ptype: str) -> str:
         return f'list("{cdf_name}" "string" "{float(val):.4g}u")'
     if ptype == "m_float":
         return f'list("{cdf_name}" "float" {float(val) * 1e-6:.9e})'
+    if ptype == "float":
+        return f'list("{cdf_name}" "float" {float(val):.9g})'
     if ptype == "int":
         return f'list("{cdf_name}" "int" {int(round(float(val)))})'
     if ptype == "int_str":

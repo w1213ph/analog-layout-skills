@@ -61,9 +61,13 @@
       "imp_enc_um": 0.18,
       "nw_enc_um": 0.0,
       "pcell_param_map": {
-        "fw_um": ["fw", "um_str"],
-        "l_um": ["l", "um_str"],
-        "nf": ["fingers", "int_str"]
+        "fw_um": ["fw", "m_float"],
+        "l_um": ["l", "m_float"],
+        "nf": ["fingers", "float"]
+      },
+      "extra_pcell_params": {
+        "connectGates": { "type": "string", "value": "Top" },
+        "connectSD": { "type": "string", "value": "Both" }
       }
     },
     "pmos": {
@@ -76,9 +80,13 @@
       "imp_enc_um": 0.18,
       "nw_enc_um": 0.43,
       "pcell_param_map": {
-        "fw_um": ["fw", "um_str"],
-        "l_um": ["l", "um_str"],
-        "nf": ["fingers", "int_str"]
+        "fw_um": ["fw", "m_float"],
+        "l_um": ["l", "m_float"],
+        "nf": ["fingers", "float"]
+      },
+      "extra_pcell_params": {
+        "connectGates": { "type": "string", "value": "Top" },
+        "connectSD": { "type": "string", "value": "Both" }
       }
     },
     "dnw_nmos": {
@@ -132,8 +140,8 @@
       "seg_pitch_extra_um": 0.50,
       "head_ext_um": 0.60,
       "pcell_param_map": {
-        "w_um": ["segW", "um_str"],
-        "seg_l_um": ["segL", "um_str"]
+        "w_um": ["segW", "m_float"],
+        "seg_l_um": ["segL", "m_float"]
       },
       "extra_pcell_params": {
         "leftDummy": { "type": "bool", "value": true },
@@ -150,8 +158,8 @@
       "margin_um": 1.20,
       "legal_over_active": true,
       "pcell_param_map": {
-        "w_um": ["w", "um_str"],
-        "l_um": ["l", "um_str"]
+        "w_um": ["w", "m_float"],
+        "l_um": ["l", "m_float"]
       }
     }
   },

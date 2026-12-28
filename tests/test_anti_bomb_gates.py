@@ -395,10 +395,12 @@ class TestAntiBombGates(unittest.TestCase):
             il_p = Path(tmp) / "macro_pcell.il"
             emit_virtuoso_skill(cell, smic_pdk, il_p, lib_name="TEST_LIB", mode="pcell")
             txt = il_p.read_text(encoding="utf-8")
-            # Native PCell parameters passed cleanly
+            # Native PCell parameters passed cleanly (smic18mmrf superMaster requires float in meters!)
             self.assertIn('"smic18mmrf" "n18_ckt"', txt)
             self.assertIn('"smic18mmrf" "mim2_ckt"', txt)
-            self.assertIn('list("w" "string" "4u")', txt)
+            self.assertIn('list("w" "float" 4.000000000e-06)', txt)
+            self.assertIn('list("fw" "float" 2.600000000e-06)', txt)
+            self.assertIn('list("fingers" "float" 2)', txt)
             # Inter-unit MIM bridges and core-confined AVSS M1 straps MUST NOT be stripped in mode="pcell"!
             self.assertIn('als_rect(cv "M5"', txt)
             self.assertIn('als_rect(cv "M6"', txt)
