@@ -11,25 +11,36 @@ description: 网格化参数原语与无冲突层次布线 Skill。在 Floorplan
 
 ```python
 from als.pdk import load_pdk
-from als.ir import LayoutCell, NetSpec, MatchingGroupSpec
-from als.primitives import place_abba_pair, place_guard_ring, place_mim_array, place_resistor_array
-from als.router import route_leaf_m2_m3, route_macro_m4_m5
+from als.ir import LayoutCell, InterfaceContract, ChainSymmetrySpec, DifferentialPairSpec, CriticalNetBudget
+from als.primitives import (
+    add_mos_unit,                  # 支持 double_sided_gate=True（4x 降栅阻 Rg）与 device_role 标注
+    place_abba_pair,               # 1:1 2D ABBA 共质心
+    place_common_centroid_ratio,   # 任意比例 1:N 共质心（1:8 九宫格 / 1:4 / 1:2:4）
+    place_binary_cap_array,        # 二进制可编程 MIM 阵 + 固定工作边单元 + 外围短接 Dummy + FillKeepout
+    place_double_guard_ring,       # 可复用双保护环 + 可选 DNW 隔离
+    place_guard_ring,
+    place_mim_over_active,
+    place_resistor_array_with_dummies,
+)
+from als.router import add_wire_h, add_wire_v, add_power_rail, add_shielded_bus, connect_taps_to_h_trunk
 ```
 
 ## 必须遵守的构建纪律
 
-1. **统一制造网格对齐**：所有坐标必须经 `pdk.snap(val)` 对齐至 `mfg_grid_um`（如 `0.005 µm`），杜绝 off-grid DRC 报错。
-2. **明确层次金属分工**（绝不跨层打架）：
-   - 叶单元内部：`M1`（器件源漏/保护环）+ `M2`（水平主线）+ `M3`（垂直连接）；
-   - 宏模块总装：`M4`（水平跨单元总线，自动避让子模块端口 `Y` 坐标）+ `M5`（垂直总线或极窄边栏）；
-   - 顶层芯片：`TM1` / 顶层厚金属用于大电流 `VDD/GND` 环与受屏蔽的模拟黄金脊柱。
-3. **强制多孔冗余**：
-   - 电源/地与大电流支路必须使用 `add_via_array(..., min_cuts=pdk.reliability["min_vias_power"])`（默认 ≥ 2×2）；
-   - 关键模拟信号转层默认至少 2 孔冗余（`min_vias_signal_critical`），彻底杜绝 BeyondDRC 93.8% 的单孔失效问题。
-4. **双后端同步输出（一套代码，两套交付）**：
-   - **开源轨**：`write_gds(cell, pdk, "out/cell.gds")` 生成标准二进制 GDSII（支持 KLayout 查看与 Magic DRC / Netgen LVS）；
-   - **Virtuoso 轨**：`emit_virtuoso_skill(cell, pdk, "out/cell.il")` 生成依赖通用 `backends/virtuoso/analog_lay_lib.il` 的原生 SKILL 脚本（自动校验括号平衡，防止 Virtuoso 挂起！）。
-5. **增量验收**：每画完一个叶单元立即运行 `verify_layout.py`，全部 `0` 违例后再向上总装。
+1. **统一制造网格对齐与原子单元量化**：所有坐标经 `pdk.snap(val)` 对齐至 `mfg_grid_um`；同一匹配组内统一原子单元指宽 `fw` 与沟道长 `l`，严禁混用 0°/180° 与 90°/270° 栅极朝向。
+2. **先签 `InterfaceContract` 与 `ChainSymmetrySpec`**：父子模块相邻边先声明引脚坐标/层/宽/节距与排列顺序（支持刻意反相排布消灭交叉线）；跨级通道共享统一对称轴（`X=0` 或 `Y=0`）。
+3. **严格奇偶正交分层 + 逐段镜像差分**：
+   - 叶单元内部：`M1`（器件源漏/保护环）+ `M2`/`M3` 正交互联；
+   - 宏模块总装：`M3`/`M4` 正交跨单元总线，差分对必须保证层序列、段数/转角与线宽轮廓完全镜像；
+   - 顶层厚金属（如 `M6`）：专留给 RF 主路、电感与宽电源干线；MIM 上极板必须伸出下极板边界后再降层换孔。
+4. **近乎 100% 多孔冗余（零单孔）**：
+   - 电源/地与大电流支路使用 `add_via_stack(..., role="power", min_cuts=4)` 及以上（大总线 `2×3`/`4×4`+）；
+   - 信号与关键偏置默认 `>= 2` 孔（`1×2` 或 `2×2`），消灭孤立单孔；
+   - 敏感 RF/高阻/匹配阵显式添加 `FillKeepout`（如 `M1B..M6B`），并保留本地 Decap 填缝与天线二极管位置。
+5. **双后端同步输出（一套代码，两套交付）**：
+   - **开源轨**：`write_gds(cell, pdk, "out/cell.gds")` 生成标准二进制 GDSII；
+   - **商业 Virtuoso 轨**：`emit_virtuoso_skill(cell, pdk, "out/cell_pcell.il", mode="pcell")` 生成调用原生 PDK PCell（如 `smic18mmrf/n18_ckt`, `mim2_ckt`）与原生 ViaDef 的 SKILL 脚本（自动校验括号平衡）。
+6. **增量验收**：每完成一个叶单元或子模块立即运行 `verify_layout.py --strict` 并目视查看渲染图，全部 0 违例后再向上总装。
 
 ## 必读避坑手册
 - [无冲突自动布线与 Virtuoso/SKILL 避坑指南](references/routing-and-pdk-traps.md)

@@ -105,6 +105,30 @@ class TestExamplesAndBackends(unittest.TestCase):
             self.assertIn('"smic18mmrf" "n18_ckt"', pcell_code)
             self.assertIn("als_pcell_inst(", pcell_code)
 
+    def test_example_05_smic18mmrf_design_lead_macro_passes_strict(self) -> None:
+        smic_pdk_path = ROOT / "profiles" / "smic18mmrf.json"
+        smic_pdk = load_pdk(smic_pdk_path)
+        mod = _load_module(ROOT / "examples" / "05-smic18mmrf-design-lead-analog-macro" / "build.py", "ex05_mod")
+        cell = mod.build_design_lead_macro(smic_pdk_path)
+        self.assertAlmostEqual(cell.symmetry_axis_x or 0.0, 0.0, places=3)
+        self.assertGreaterEqual(len(cell.interface_contracts), 1)
+        self.assertGreaterEqual(len(cell.chain_symmetries), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            gds_p = td / f"{cell.name}.gds"
+            il_pcell_p = td / f"{cell.name}_pcell.il"
+            svg_p = td / f"{cell.name}.svg"
+            write_gds(cell, smic_pdk, gds_p)
+            render_svg(cell, smic_pdk, svg_p)
+            rep = verify_layout(cell, smic_pdk, visual_preview_path=str(svg_p), gds_path=str(gds_p))
+            self.assertEqual(rep.verification_level, "INTERNAL_CHECK_PASS", rep.to_markdown())
+            self.assertEqual(rep.beyond_drc_score, 100.0, rep.to_markdown())
+            emit_virtuoso_skill(cell, smic_pdk, il_pcell_p, lib_name="ALS_SMIC18MMRF_DEMO", mode="pcell")
+            pcell_code = il_pcell_p.read_text(encoding="utf-8")
+            check_skill_paren_balance(pcell_code)
+            self.assertIn('"smic18mmrf" "n18_ckt"', pcell_code)
+            self.assertIn('"smic18mmrf" "mim2_ckt"', pcell_code)
+
     def test_skill_paren_balance_and_helper_lib(self) -> None:
         check_skill_paren_balance('(procedure foo() (let ((x 1)) x))')
         with self.assertRaises(ValueError):

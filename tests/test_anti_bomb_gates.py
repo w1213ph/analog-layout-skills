@@ -13,8 +13,20 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from als.gds_writer import write_gds
-from als.ir import CriticalNetBudget, DeviceInstance, ThermalSource, ViaArray
+from als.ir import (
+    ChainSymmetrySpec,
+    CriticalNetBudget,
+    DeviceInstance,
+    InterfaceContract,
+    ThermalSource,
+    ViaArray,
+)
 from als.pdk import load_pdk
+from als.primitives import (
+    place_binary_cap_array,
+    place_common_centroid_ratio,
+    place_double_guard_ring,
+)
 from als.renderer import render_svg
 from als.verifier import verify_layout, verify_report_freshness
 
@@ -219,6 +231,83 @@ class TestAntiBombGates(unittest.TestCase):
         codes = {v.code for v in rep.gates["gate4_beyond_drc"].violations}
         self.assertIn("ORIENTATION_AXIS_MISMATCH", codes)
         self.assertIn("INCONSISTENT_UNIT_SIZE", codes)
+
+    def test_09c_interface_contract_chain_symmetry_vertex_diff_and_dummy_sd(self) -> None:
+        cell = self._fresh_cm()
+        # 1. Misaligned parent-child InterfaceContract -> Gate 2 MUST catch!
+        cell.interface_contracts.append(
+            InterfaceContract(
+                name="BAD_ABUT",
+                source_block="BLK_A",
+                target_block="BLK_B",
+                axis="V",
+                edge_coord_um=10.0,
+                layer="M3",
+                pin_width_um=0.50,
+                pin_pitch_um=2.00,
+                ordered_signals=["IP", "IN"],
+                source_pins={"IP": [9.4, 2.0, 10.0, 2.5], "IN": [9.4, 4.0, 10.0, 4.5]},
+                target_pins={"IP": [10.0, 2.25, 10.6, 2.75], "IN": [10.0, 4.0, 10.6, 4.90]},  # IP shifted 0.25um, IN wrong width!
+                max_misalign_um=0.02,
+            )
+        )
+        # 2. Multi-stage ChainSymmetrySpec drift -> Gate 4 MUST catch!
+        cell.chain_symmetries.append(
+            ChainSymmetrySpec(
+                name="RX_CHAIN",
+                axis="X",
+                axis_coord_um=0.0,
+                stage_centers={"MIXER": 0.0, "PGA": 0.45},
+                max_axis_drift_um=0.10,
+            )
+        )
+        # 3. Vertex/segment-level diff mismatch (extra M4 stub on IREF only -> layer & segment mismatch!)
+        cell.add_rect("M4", 20.0, 1.0, 20.5, 4.0, net="IREF", role="route")
+        # 4. Schematic TRUE_DUMMY with open S != D -> Gate 4 MUST catch!
+        for d in cell.devices:
+            if d.is_dummy:
+                d.nets["D"] = "IREF"
+                break
+
+        rep = verify_layout(cell, self.pdk)
+        g2_codes = {v.code for v in rep.gates["gate2_lvs_lite"].violations}
+        g4_codes = {v.code for v in rep.gates["gate4_beyond_drc"].violations}
+        self.assertIn("INTERFACE_PIN_MISALIGNED", g2_codes)
+        self.assertIn("INTERFACE_PIN_WIDTH_MISMATCH", g2_codes)
+        self.assertIn("CHAIN_SYMMETRY_AXIS_DRIFT", g4_codes)
+        self.assertIn("DIFF_LAYER_MISMATCH", g4_codes)
+        self.assertIn("SCHEMATIC_DUMMY_OPEN_SD", g4_codes)
+
+    def test_09d_ratio_1to8_common_centroid_double_sided_gate_and_binary_cap_primitives(self) -> None:
+        from als.ir import LayoutCell
+        smic_pdk = load_pdk(ROOT / "profiles" / "smic18mmrf.json")
+        c = LayoutCell(name="prim_check", pdk_name=smic_pdk.name)
+        r18 = place_common_centroid_ratio(
+            c, smic_pdk, "BG_1TO8", "nmos", center_x=0.0, origin_y=2.0,
+            fw_um=2.0, l_um=0.5, nf_per_unit=2,
+            ratios={"Q1": 1, "Q8": 8},
+            nets_by_member={"Q1": {"S": "VSS", "D": "N1", "G": "VG", "B": "VSS"}, "Q8": {"S": "VSS", "D": "N8", "G": "VG", "B": "VSS"}},
+            dummy_tie_net="VSS", double_sided_gate=True,
+        )
+        # Verify exact 0.000 um 2D common centroid between Q1 (1 unit) and Q8 (8 units) AND double-sided G_BOT!
+        q1 = r18["units_by_member"]["Q1"][0]
+        q8s = r18["units_by_member"]["Q8"]
+        self.assertEqual(len(q8s), 8)
+        self.assertIn("G_BOT", q1.terminals)
+        self.assertAlmostEqual(q1.cx, sum(u.cx for u in q8s) / 8.0, places=3)
+        self.assertAlmostEqual(q1.cy, sum(u.cy for u in q8s) / 8.0, places=3)
+
+        cb = place_binary_cap_array(
+            c, smic_pdk, "CPROG", x0=20.0, y0=2.0, unit_w_um=5.4, unit_h_um=5.4,
+            bit_weights=[1, 2, 4], plus_net="VP", minus_net="VN", fixed_edge_units=2, add_outer_dummies=True,
+        )
+        self.assertEqual(len(cb["active_units"]), 7)
+        self.assertEqual(len(cb["fixed_edge_units"]), 2)
+        self.assertGreaterEqual(len(cb["dummy_units"]), 6)
+        self.assertTrue(any(fk.name == "CPROG_FILL_KEEPOUT" for fk in c.fill_keepouts))
+
+        dgr = place_double_guard_ring(c, smic_pdk, "DGR", r18["bbox"], inner_net="VSS", outer_net="VDD", use_dnw=True)
+        self.assertIsNotNone(dgr["dnw_bbox"])
 
     def test_10_gate5_catches_crossover_missing_shield_and_fill_keepout(self) -> None:
         cell = self._fresh_cm()

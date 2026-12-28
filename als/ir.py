@@ -163,9 +163,14 @@ class DeviceInstance:
     domain: str = "analog"  # analog | digital | bias | io
     group: str = ""
     member: str = ""  # e.g. "A" or "B" inside a matching group
+    device_role: str = ""  # ACTIVE | TRUE_DUMMY | BIAS_LOAD_DUMMY | FIXED_UNIT_EDGE | DECAP | ANTENNA_DIODE
     params: Dict[str, Any] = field(default_factory=dict)
     terminals: Dict[str, List[float]] = field(default_factory=dict)  # term -> [x0, y0, x1, y1]
     nets: Dict[str, str] = field(default_factory=dict)  # term -> net name
+
+    def __post_init__(self) -> None:
+        if not self.device_role:
+            self.device_role = "TRUE_DUMMY" if self.is_dummy else "ACTIVE"
 
     @property
     def bbox(self) -> BBox:
@@ -287,6 +292,33 @@ class FillKeepout:
 
 
 @dataclass
+class InterfaceContract:
+    """Top-down parent-child pin abutment contract eliminating inter-block crossover routing."""
+    name: str
+    source_block: str
+    target_block: str
+    axis: str  # "V" (vertical shared boundary at x=edge_coord_um, pins align along Y) or "H" (y=edge_coord_um, pins align along X)
+    edge_coord_um: float
+    layer: str
+    pin_width_um: float
+    pin_pitch_um: float
+    ordered_signals: List[str]  # e.g. ["IP", "IN", "QN", "QP"]
+    source_pins: Dict[str, List[float]] = field(default_factory=dict)  # sig -> [x0, y0, x1, y1]
+    target_pins: Dict[str, List[float]] = field(default_factory=dict)  # sig -> [x0, y0, x1, y1]
+    max_misalign_um: float = 0.02
+
+
+@dataclass
+class ChainSymmetrySpec:
+    """Declares a shared symmetry axis spanning multiple stages/hierarchy levels (e.g. Inductor->Load->Core or Mixer->Res->PGA)."""
+    name: str
+    axis: str  # "X" or "Y"
+    axis_coord_um: float
+    stage_centers: Dict[str, float] = field(default_factory=dict)  # stage_name -> center coordinate along axis
+    max_axis_drift_um: float = 0.10
+
+
+@dataclass
 class LayoutCell:
     name: str
     pdk_name: str
@@ -307,6 +339,8 @@ class LayoutCell:
     macros: List[MacroBox] = field(default_factory=list)
     thermal_sources: List[ThermalSource] = field(default_factory=list)
     fill_keepouts: List[FillKeepout] = field(default_factory=list)
+    interface_contracts: List[InterfaceContract] = field(default_factory=list)
+    chain_symmetries: List[ChainSymmetrySpec] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def add_rect(
@@ -402,6 +436,8 @@ class LayoutCell:
             macros=[MacroBox(**mb) for mb in data.get("macros", [])],
             thermal_sources=[ThermalSource(**ts) for ts in data.get("thermal_sources", [])],
             fill_keepouts=[FillKeepout(**fk) for fk in data.get("fill_keepouts", [])],
+            interface_contracts=[InterfaceContract(**ic) for ic in data.get("interface_contracts", [])],
+            chain_symmetries=[ChainSymmetrySpec(**cs) for cs in data.get("chain_symmetries", [])],
             metadata=dict(data.get("metadata", {})),
         )
 

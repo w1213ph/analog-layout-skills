@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .ir import BBox, DeviceInstance, GuardRing, LayoutCell, MacroBox, MatchingGroup, ViaArray
+from .ir import BBox, DeviceInstance, FillKeepout, GuardRing, LayoutCell, MacroBox, MatchingGroup, ViaArray
 from .pdk import PDKProfile
 
 
@@ -70,17 +70,26 @@ def add_via_stack(
     return placed
 
 
-def mos_unit_footprint(pdk: PDKProfile, kind: str, fw_um: float, l_um: float, nf: int) -> Tuple[float, float]:
-    """Compute exact (width, height) of a multi-finger MOS unit including poly gate tap bar."""
+def mos_unit_footprint(
+    pdk: PDKProfile,
+    kind: str,
+    fw_um: float,
+    l_um: float,
+    nf: int,
+    double_sided_gate: bool = False,
+) -> Tuple[float, float]:
+    """Compute exact (width, height) of a multi-finger MOS unit including single or double-sided poly gate tap bars."""
     dspec = pdk.devices[kind]
     sd = float(dspec["sd_width_um"])
     poly_ext = float(dspec["poly_ext_um"])
     imp_enc = float(dspec["imp_enc_um"])
     diff_w = nf * l_um + (nf + 1) * sd
-    # Include top gate landing bar for clean M1 access
     gate_bar_h = max(0.38, pdk.min_width("POLY") + 0.24)
     total_w = pdk.snap_up(diff_w + 2.0 * imp_enc)
-    total_h = pdk.snap_up(fw_um + 2.0 * poly_ext + gate_bar_h + 0.16)
+    if double_sided_gate:
+        total_h = pdk.snap_up(fw_um + 2.0 * poly_ext + 2.0 * gate_bar_h + 0.16)
+    else:
+        total_h = pdk.snap_up(fw_um + 2.0 * poly_ext + gate_bar_h + 0.16)
     return total_w, total_h
 
 
@@ -103,6 +112,8 @@ def add_mos_unit(
     orientation: str = "R0",
     gate_side: str = "top",
     max_fw_um: float = 10.0,
+    double_sided_gate: bool = False,
+    device_role: str = "",
 ) -> DeviceInstance:
     """Create a tight, gridded, shared-diffusion multi-finger MOS unit with multi-cut S/D/G contacts.
 
@@ -131,7 +142,17 @@ def add_mos_unit(
     diff_w = pdk.snap(nf * l_um + (nf + 1) * sd)
     diff_x0 = pdk.snap(x0 + imp_enc)
     diff_x1 = pdk.snap(diff_x0 + diff_w)
-    if gate_side == "top":
+    bot_gate_bar_y0 = None
+    bot_gate_bar_y1 = None
+    if double_sided_gate:
+        bot_gate_bar_y0 = pdk.snap(y0 + 0.08)
+        bot_gate_bar_y1 = pdk.snap(bot_gate_bar_y0 + gate_bar_h)
+        diff_y0 = pdk.snap(bot_gate_bar_y1 + poly_ext)
+        diff_y1 = pdk.snap(diff_y0 + fw_um)
+        gate_bar_y0 = pdk.snap(diff_y1 + poly_ext)
+        gate_bar_y1 = pdk.snap(gate_bar_y0 + gate_bar_h)
+        total_y1 = pdk.snap(gate_bar_y1 + 0.08)
+    elif gate_side == "top":
         diff_y0 = pdk.snap(y0 + poly_ext + 0.08)
         diff_y1 = pdk.snap(diff_y0 + fw_um)
         gate_bar_y0 = pdk.snap(diff_y1 + poly_ext)
@@ -174,9 +195,13 @@ def add_mos_unit(
             role="device",
         )
 
-    # 2. Poly gate fingers + horizontal gate strap bar (with multi-cut M1 tap)
-    poly_y0 = pdk.snap(diff_y0 - poly_ext) if gate_side == "top" else gate_bar_y0
-    poly_y1 = gate_bar_y1 if gate_side == "top" else pdk.snap(diff_y1 + poly_ext)
+    # 2. Poly gate fingers + single or double-sided horizontal gate strap bars (4x lower Rg when double_sided_gate=True!)
+    if double_sided_gate:
+        poly_y0 = bot_gate_bar_y0
+        poly_y1 = gate_bar_y1
+    else:
+        poly_y0 = pdk.snap(diff_y0 - poly_ext) if gate_side == "top" else gate_bar_y0
+        poly_y1 = gate_bar_y1 if gate_side == "top" else pdk.snap(diff_y1 + poly_ext)
     first_gx0 = pdk.snap(diff_x0 + sd)
     last_gx1 = pdk.snap(diff_x0 + sd + (nf - 1) * (l_um + sd) + l_um)
     for fi in range(nf):
@@ -184,23 +209,26 @@ def add_mos_unit(
         gx1 = pdk.snap(gx0 + l_um)
         cell.add_rect("POLY", gx0, poly_y0, gx1, poly_y1, net=net_g, role="device")
 
-    # Continuous gate landing bar on POLY + LI1 + M1
+    # Continuous gate landing bar(s) on POLY + LI1 + M1
     gbar_x0 = pdk.snap(min(first_gx0, 0.5 * (diff_x0 + diff_x1) - 0.32))
     gbar_x1 = pdk.snap(max(last_gx1, 0.5 * (diff_x0 + diff_x1) + 0.32))
     gbar_x0 = max(diff_x0, gbar_x0)
     gbar_x1 = min(diff_x1, gbar_x1)
-    cell.add_rect("POLY", gbar_x0, gate_bar_y0, gbar_x1, gate_bar_y1, net=net_g, role="device")
-    g_cy = pdk.snap(0.5 * (gate_bar_y0 + gate_bar_y1))
-    g_cx = pdk.snap(0.5 * (gbar_x0 + gbar_x1))
-    # Multi-cut gate contacts (minimum 2 cuts for BeyondDRC reliability)
     licon_pitch = pdk.via("LICON")["cut_size_um"] + pdk.via("LICON")["cut_spacing_um"]
-    g_cols = max(2, int((gbar_x1 - gbar_x0 - 0.16) / licon_pitch))
-    g_cols = min(g_cols, 6)
-    _, _, g_li_bb = add_via_array(cell, pdk, "LICON", g_cx, g_cy, rows=1, cols=g_cols, net=net_g, role="device", add_metal_pads=False)
-    cell.add_rect("LI1", gbar_x0, gate_bar_y0 + 0.04, gbar_x1, gate_bar_y1 - 0.04, net=net_g, role="device")
-    _, _, g_m1_bb = add_via_array(cell, pdk, "MCON", g_cx, g_cy, rows=1, cols=g_cols, net=net_g, role="device", add_metal_pads=False)
-    cell.add_rect("M1", gbar_x0, gate_bar_y0 + 0.04, gbar_x1, gate_bar_y1 - 0.04, net=net_g, role="device")
-    gate_term_bb = BBox(gbar_x0, gate_bar_y0 + 0.04, gbar_x1, gate_bar_y1 - 0.04)
+    g_cols = min(6, max(2, int((gbar_x1 - gbar_x0 - 0.16) / licon_pitch)))
+    g_cx = pdk.snap(0.5 * (gbar_x0 + gbar_x1))
+
+    def _draw_gate_bar(by0: float, by1: float) -> BBox:
+        cell.add_rect("POLY", gbar_x0, by0, gbar_x1, by1, net=net_g, role="device")
+        cy = pdk.snap(0.5 * (by0 + by1))
+        add_via_array(cell, pdk, "LICON", g_cx, cy, rows=1, cols=g_cols, net=net_g, role="device", add_metal_pads=False)
+        cell.add_rect("LI1", gbar_x0, by0 + 0.04, gbar_x1, by1 - 0.04, net=net_g, role="device")
+        add_via_array(cell, pdk, "MCON", g_cx, cy, rows=1, cols=g_cols, net=net_g, role="device", add_metal_pads=False)
+        cell.add_rect("M1", gbar_x0, by0 + 0.04, gbar_x1, by1 - 0.04, net=net_g, role="device")
+        return BBox(gbar_x0, by0 + 0.04, gbar_x1, by1 - 0.04)
+
+    gate_term_bb = _draw_gate_bar(gate_bar_y0, gate_bar_y1)
+    gate_bot_bb = _draw_gate_bar(bot_gate_bar_y0, bot_gate_bar_y1) if double_sided_gate and bot_gate_bar_y0 is not None else None
 
     # 3. Source/Drain alternating metal straps with DRC-clean vertical multi-cut contact arrays
     licon_cs = float(pdk.via("LICON")["cut_size_um"])
@@ -265,6 +293,16 @@ def add_mos_unit(
         cell.add_rect("M1", d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1, net=net_d, role="device")
         d_term = BBox(d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1)
 
+    terms_dict = {
+        "S": s_term.to_list(),
+        "D": d_term.to_list(),
+        "G": gate_term_bb.to_list(),
+    }
+    nets_dict = {"S": net_s, "D": net_d, "G": net_g, "B": net_b}
+    if gate_bot_bb is not None:
+        terms_dict["G_BOT"] = gate_bot_bb.to_list()
+        nets_dict["G_BOT"] = net_g
+
     inst = DeviceInstance(
         name=name,
         kind=("dummy_" + kind) if is_dummy else kind,
@@ -277,13 +315,10 @@ def add_mos_unit(
         domain=domain,
         group=group,
         member=member,
-        params={"fw_um": fw_um, "l_um": l_um, "nf": nf},
-        terminals={
-            "S": s_term.to_list(),
-            "D": d_term.to_list(),
-            "G": gate_term_bb.to_list(),
-        },
-        nets={"S": net_s, "D": net_d, "G": net_g, "B": net_b},
+        device_role=device_role or ("TRUE_DUMMY" if is_dummy else "ACTIVE"),
+        params={"fw_um": fw_um, "l_um": l_um, "nf": nf, "double_sided_gate": double_sided_gate},
+        terminals=terms_dict,
+        nets=nets_dict,
     )
     cell.devices.append(inst)
     return inst
@@ -780,3 +815,339 @@ def place_triple_moat(
     )
     cell.guard_rings.append(moat)
     return moat
+
+
+def place_double_guard_ring(
+    cell: LayoutCell,
+    pdk: PDKProfile,
+    name: str,
+    inner_bbox: BBox,
+    inner_net: str = "VSS",
+    outer_net: str = "VDD",
+    inner_kind: str = "PSUB",
+    use_dnw: bool = False,
+    ring_width_um: Optional[float] = None,
+    clearance_um: float = 0.60,
+    domain: str = "analog",
+) -> Dict[str, Any]:
+    """Place a reusable double guard ring (inner PSUB + outer NW, or reverse) with optional Deep N-Well isolation."""
+    outer_kind = "NW" if inner_kind == "PSUB" else "PSUB"
+    g_in = place_guard_ring(cell, pdk, f"{name}_INNER_{inner_kind}", inner_bbox, net=inner_net, kind=inner_kind, ring_width_um=ring_width_um, clearance_um=clearance_um, domain=domain)
+    g_out = place_guard_ring(cell, pdk, f"{name}_OUTER_{outer_kind}", BBox(*g_in.outer_bbox), net=outer_net, kind=outer_kind, ring_width_um=ring_width_um, clearance_um=0.65, domain=domain)
+    dnw_bbox: Optional[BBox] = None
+    if use_dnw and "DNW" in pdk.layers:
+        ob = BBox(*g_out.outer_bbox)
+        dnw_bbox = BBox(pdk.snap(ob.x0 + 0.25), pdk.snap(ob.y0 + 0.25), pdk.snap(ob.x1 - 0.25), pdk.snap(ob.y1 - 0.25))
+        cell.add_rect("DNW", dnw_bbox.x0, dnw_bbox.y0, dnw_bbox.x1, dnw_bbox.y1, net=outer_net, role="guard")
+    return {
+        "inner_ring": g_in,
+        "outer_ring": g_out,
+        "dnw_bbox": dnw_bbox,
+        "outer_bbox": BBox(*g_out.outer_bbox),
+    }
+
+
+def _synthesize_ratio_matrix(ratios: Dict[str, int]) -> List[List[str]]:
+    """Synthesize a balanced 2D common-centroid placement matrix for common analog ratios (1:8, 1:4, 1:2:1, 1:2:4, etc.)."""
+    keys = list(ratios.keys())
+    counts = [int(ratios[k]) for k in keys]
+    if len(keys) == 2 and sorted(counts) == [1, 8]:
+        k1 = keys[0] if counts[0] == 1 else keys[1]
+        k8 = keys[1] if counts[0] == 1 else keys[0]
+        return [[k8, k8, k8], [k8, k1, k8], [k8, k8, k8]]
+    if len(keys) == 2 and sorted(counts) == [1, 4]:
+        k1 = keys[0] if counts[0] == 1 else keys[1]
+        k4 = keys[1] if counts[0] == 1 else keys[0]
+        return [[k4, k4, k1, k4, k4]]
+    total = sum(counts)
+    odd_keys = [k for k, c in ratios.items() if c % 2 == 1]
+    if len(odd_keys) == 1 and all((c % 2 == 0 or k == odd_keys[0]) for k, c in ratios.items()):
+        center_k = odd_keys[0]
+        half_seq: List[str] = []
+        for k, c in ratios.items():
+            rem = (c - 1) // 2 if k == center_k else c // 2
+            half_seq.extend([k] * rem)
+        return [half_seq + [center_k] + list(reversed(half_seq))]
+    if not odd_keys and total >= 4 and (total % 2 == 0):
+        half_seq = []
+        for k, c in ratios.items():
+            if c % 4 == 0:
+                half_seq.extend([k] * (c // 4))
+            else:
+                half_seq.extend([k] * (c // 2))
+        if len(half_seq) * 4 == total:
+            r0 = half_seq + list(reversed(half_seq))
+            r1 = list(reversed(half_seq)) + half_seq
+            return [r0, r1]
+        half_1d: List[str] = []
+        for k, c in ratios.items():
+            half_1d.extend([k] * (c // 2))
+        return [half_1d + list(reversed(half_1d))]
+    raise ValueError(f"Unsupported automatic ratio synthesis for {ratios}; pass an explicit pattern_matrix.")
+
+
+def place_common_centroid_ratio(
+    cell: LayoutCell,
+    pdk: PDKProfile,
+    group_name: str,
+    kind: str,
+    center_x: float,
+    origin_y: float,
+    fw_um: float,
+    l_um: float,
+    nf_per_unit: int,
+    ratios: Dict[str, int],
+    nets_by_member: Dict[str, Dict[str, str]],
+    dummy_tie_net: str,
+    pattern_matrix: Optional[List[List[str]]] = None,
+    col_gap_um: float = 0.50,
+    row_gap_um: float = 1.00,
+    add_flanking_dummies: bool = True,
+    double_sided_gate: bool = False,
+    domain: str = "analog",
+) -> Dict[str, Any]:
+    """Place an arbitrary 1:N / N1:N2:... 2D common-centroid MOS array (e.g. 1:8 3x3 Bandgap/Reference or 1:2:4 mirror)."""
+    mat = pattern_matrix if pattern_matrix is not None else _synthesize_ratio_matrix(ratios)
+    nrows = len(mat)
+    ncols_act = len(mat[0])
+    full_rows = [(["D"] + list(row) + ["D"]) if add_flanking_dummies else list(row) for row in mat]
+    ncols = len(full_rows[0])
+
+    unit_w, unit_h = mos_unit_footprint(pdk, kind, fw_um, l_um, nf_per_unit, double_sided_gate=double_sided_gate)
+    col_pitch = pdk.snap_up(unit_w + col_gap_um)
+    row_pitch = pdk.snap_up(unit_h + row_gap_um)
+    total_w = pdk.snap((ncols - 1) * col_pitch + unit_w)
+    origin_x = pdk.snap(center_x - 0.5 * total_w)
+
+    members_map: Dict[str, List[str]] = {k: [] for k in ratios.keys()}
+    units_by_member: Dict[str, List[DeviceInstance]] = {k: [] for k in ratios.keys()}
+    dummies: List[DeviceInstance] = []
+    all_units: List[DeviceInstance] = []
+    nets_dummy = {"S": dummy_tie_net, "D": dummy_tie_net, "G": dummy_tie_net, "B": dummy_tie_net}
+
+    for r_idx, row in enumerate(full_rows):
+        y = pdk.snap(origin_y + r_idx * row_pitch)
+        gside = "top" if (r_idx % 2 == 0) else "bottom"
+        for c_idx, tag in enumerate(row):
+            x = pdk.snap(origin_x + c_idx * col_pitch)
+            is_dum = (tag == "D")
+            uname = f"{group_name}_{tag}_r{r_idx}c{c_idx}"
+            inst = add_mos_unit(
+                cell=cell,
+                pdk=pdk,
+                name=uname,
+                kind=kind,
+                x0=x,
+                y0=y,
+                fw_um=fw_um,
+                l_um=l_um,
+                nf=nf_per_unit,
+                nets=nets_dummy if is_dum else nets_by_member[tag],
+                is_dummy=is_dum,
+                add_nwell=False,
+                domain=domain,
+                group=group_name,
+                member="" if is_dum else tag,
+                orientation="R0",
+                gate_side=gside,
+                double_sided_gate=double_sided_gate,
+                device_role="TRUE_DUMMY" if is_dum else "ACTIVE",
+            )
+            all_units.append(inst)
+            if is_dum:
+                dummies.append(inst)
+            else:
+                members_map.setdefault(tag, []).append(uname)
+                units_by_member.setdefault(tag, []).append(inst)
+
+    bb = BBox(
+        min(u.x0 for u in all_units),
+        min(u.y0 for u in all_units),
+        max(u.x1 for u in all_units),
+        max(u.y1 for u in all_units),
+    )
+
+    well_bbox: Optional[List[float]] = None
+    if kind == "pmos":
+        nw_enc = float(pdk.devices["pmos"].get("nw_enc_um", 0.43)) + 0.15
+        wb = bb.expand(nw_enc)
+        wb = BBox(pdk.snap(wb.x0), pdk.snap(wb.y0), pdk.snap(wb.x1), pdk.snap(wb.y1))
+        well_net = next(iter(nets_by_member.values())).get("B", "VDD")
+        cell.add_rect("NW", wb.x0, wb.y0, wb.x1, wb.y1, net=well_net, role="device")
+        well_bbox = wb.to_list()
+
+    mg = MatchingGroup(
+        name=group_name,
+        pattern=f"RATIO_2D_{nrows}x{ncols_act}",
+        members=members_map,
+        dummies=[d.name for d in dummies],
+        require_same_orientation=True,
+        require_wpe_symmetry=(kind == "pmos"),
+        well_bbox=well_bbox,
+    )
+    cell.matching_groups.append(mg)
+    return {
+        "bbox": bb,
+        "well_bbox": well_bbox,
+        "units_by_member": units_by_member,
+        "dummies": dummies,
+        "all_units": all_units,
+        "matching_group": mg,
+    }
+
+
+def place_binary_cap_array(
+    cell: LayoutCell,
+    pdk: PDKProfile,
+    name: str,
+    x0: float,
+    y0: float,
+    unit_w_um: float,
+    unit_h_um: float,
+    bit_weights: List[int],
+    plus_net: str,
+    minus_net: str,
+    fixed_edge_units: int = 0,
+    add_outer_dummies: bool = True,
+    pitch_gap_um: float = 0.60,
+    add_fill_keepout: bool = True,
+) -> Dict[str, Any]:
+    """Place a binary-weighted programmable MIM cap array with optional active fixed-edge units and outer shorted dummies."""
+    mspec = pdk.devices["mim_cap"]
+    bot_lyr = mspec["bottom_metal"]
+    top_lyr = mspec["top_metal"]
+    cap_dens = float(mspec["cap_density_fF_um2"])
+    margin = float(mspec.get("margin_um", 0.60))
+
+    uw = pdk.snap_up(max(unit_w_um, pdk.min_width("MIM") + 2.0 * margin))
+    uh = pdk.snap_up(max(unit_h_um, pdk.min_width("MIM") + 2.0 * margin))
+    gap = pdk.snap_up(max(pitch_gap_um, pdk.layer_spacing(bot_lyr), pdk.layer_spacing(top_lyr), 0.60))
+
+    entries: List[Tuple[str, str, bool, str, str]] = []
+    for b_idx, wt in enumerate(bit_weights):
+        for k in range(wt):
+            entries.append((f"B{b_idx}_{k}", "ACTIVE", False, plus_net, minus_net))
+    for fk in range(fixed_edge_units):
+        entries.append((f"FIX_{fk}", "FIXED_UNIT_EDGE", False, plus_net, minus_net))
+
+    n_core = len(entries)
+    ncols = max(2, int(math.ceil(math.sqrt(n_core))))
+    nrows = int(math.ceil(n_core / ncols))
+    pad_idx = 0
+    while len(entries) < nrows * ncols:
+        entries.append((f"FIX_PAD_{pad_idx}", "FIXED_UNIT_EDGE", False, plus_net, minus_net))
+        pad_idx += 1
+
+    grid_rows: List[List[Tuple[str, str, bool, str, str]]] = []
+    if add_outer_dummies:
+        grid_rows.append([(f"DUM_BOT_{c}", "TRUE_DUMMY", True, minus_net, minus_net) for c in range(ncols)])
+    for r in range(nrows):
+        grid_rows.append(entries[r * ncols : (r + 1) * ncols])
+    if add_outer_dummies:
+        grid_rows.append([(f"DUM_TOP_{c}", "TRUE_DUMMY", True, minus_net, minus_net) for c in range(ncols)])
+
+    total_rows = len(grid_rows)
+    pitch_x = pdk.snap_up(uw + gap)
+    pitch_y = pdk.snap_up(uh + gap)
+
+    units: List[DeviceInstance] = []
+    active_units: List[DeviceInstance] = []
+    fixed_units: List[DeviceInstance] = []
+    dummy_units: List[DeviceInstance] = []
+    total_active_fF = 0.0
+    total_fixed_fF = 0.0
+
+    for ry, row in enumerate(grid_rows):
+        py0 = pdk.snap(y0 + ry * pitch_y)
+        py1 = pdk.snap(py0 + uh)
+        for cx_i, (tag, role, is_dum, t_net, b_net) in enumerate(row):
+            px0 = pdk.snap(x0 + cx_i * pitch_x)
+            px1 = pdk.snap(px0 + uw)
+            mx0, my0 = pdk.snap(px0 + margin), pdk.snap(py0 + margin)
+            mx1, my1 = pdk.snap(px1 - margin), pdk.snap(py1 - margin)
+            cell.add_rect(bot_lyr, px0, py0, px1, py1, net=b_net, role="mim")
+            cell.add_rect("MIM", mx0, my0, mx1, my1, net=t_net, role="mim")
+            cell.add_rect(top_lyr, mx0, my0, mx1, my1, net=t_net, role="mim")
+            cap_fF = (mx1 - mx0) * (my1 - my0) * cap_dens
+            inst = DeviceInstance(
+                name=f"{name}_{tag}",
+                kind="mim_cap",
+                x0=px0,
+                y0=py0,
+                x1=px1,
+                y1=py1,
+                is_dummy=is_dum,
+                domain="analog",
+                group=name,
+                member=tag.split("_")[0],
+                device_role=role,
+                params={"w_um": round(mx1 - mx0, 4), "l_um": round(my1 - my0, 4), "cap_fF": round(cap_fF, 2)},
+                terminals={"BOT": [px0, py0, px1, py1], "TOP": [mx0, my0, mx1, my1]},
+                nets={"BOT": b_net, "TOP": t_net},
+            )
+            cell.devices.append(inst)
+            units.append(inst)
+            if is_dum:
+                dummy_units.append(inst)
+            elif role == "FIXED_UNIT_EDGE":
+                fixed_units.append(inst)
+                total_fixed_fF += cap_fF
+            else:
+                active_units.append(inst)
+                total_active_fF += cap_fF
+
+    arr_x0 = min(u.x0 for u in units)
+    arr_y0 = min(u.y0 for u in units)
+    arr_x1 = max(u.x1 for u in units)
+    arr_y1 = max(u.y1 for u in units)
+
+    w_bot_tie = pdk.snap_up(max(pdk.min_width(bot_lyr) * 1.5, 0.50))
+    w_top_tie = pdk.snap_up(max(pdk.min_width(top_lyr), 0.60))
+    for ry in range(total_rows):
+        row_u = units[ry * ncols : (ry + 1) * ncols]
+        cell.add_rect(bot_lyr, row_u[0].x0, row_u[0].y0, row_u[-1].x1, pdk.snap(row_u[0].y0 + w_bot_tie), net=minus_net, role="mim")
+    cell.add_rect(bot_lyr, arr_x0, arr_y0, pdk.snap(arr_x0 + w_bot_tie), arr_y1, net=minus_net, role="mim")
+
+    core_start = 1 if add_outer_dummies else 0
+    core_end = total_rows - 1 if add_outer_dummies else total_rows
+    for ry in range(core_start, core_end):
+        row_u = units[ry * ncols : (ry + 1) * ncols]
+        cy = pdk.snap(0.5 * (row_u[0].y0 + row_u[0].y1))
+        cell.add_rect(top_lyr, pdk.snap(row_u[0].x0 + margin), pdk.snap(cy - 0.5 * w_top_tie), pdk.snap(row_u[-1].x1 - margin), pdk.snap(cy + 0.5 * w_top_tie), net=plus_net, role="mim")
+    if core_end - core_start > 1:
+        r_first = units[core_start * ncols]
+        r_last = units[(core_end - 1) * ncols]
+        cx_spine = pdk.snap(0.5 * (r_first.x0 + r_first.x1))
+        cell.add_rect(top_lyr, pdk.snap(cx_spine - 0.5 * w_top_tie), pdk.snap(r_first.y0 + margin), pdk.snap(cx_spine + 0.5 * w_top_tie), pdk.snap(r_last.y1 - margin), net=plus_net, role="mim")
+
+    via_bt = "V5" if (bot_lyr == "M5" and top_lyr == "M6") else ("V4" if bot_lyr == "M4" else "V3")
+    for du in dummy_units:
+        add_via_array(cell, pdk, via_bt, pdk.snap(du.cx), pdk.snap(du.cy), rows=2, cols=2, net=minus_net, role="device")
+
+    bb = BBox(arr_x0, arr_y0, arr_x1, arr_y1)
+    if add_fill_keepout:
+        blk_layers = [l for l in ("M1B", "M2B", "M3B", "M4B", "M5B", "M6B") if l in pdk.layers] or ["M1", "M2", "M3", "M4", "M5"]
+        cell.fill_keepouts.append(
+            FillKeepout(
+                name=f"{name}_FILL_KEEPOUT",
+                x0=pdk.snap(bb.x0 - 0.30),
+                y0=pdk.snap(bb.y0 - 0.30),
+                x1=pdk.snap(bb.x1 + 0.30),
+                y1=pdk.snap(bb.y1 + 0.30),
+                layers=blk_layers,
+            )
+        )
+
+    return {
+        "bbox": bb,
+        "units": units,
+        "active_units": active_units,
+        "fixed_edge_units": fixed_units,
+        "dummy_units": dummy_units,
+        "total_active_fF": round(total_active_fF, 2),
+        "total_fixed_fF": round(total_fixed_fF, 2),
+        "bottom_metal": bot_lyr,
+        "top_metal": top_lyr,
+        "plus_tap": (pdk.snap(units[core_start * ncols].cx), pdk.snap(units[core_start * ncols].cy)),
+        "minus_tap": (pdk.snap(arr_x0 + 0.5 * w_bot_tie), pdk.snap(arr_y0 + 0.5 * w_bot_tie)),
+    }

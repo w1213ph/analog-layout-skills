@@ -2,9 +2,11 @@
 
 **AI-assisted analog and mixed-signal IC layout generation, verification, and design review.**
 
-面向模拟与混合信号集成电路的 AI 辅助版图设计工具，支持约束提取、参数化器件排列、层次化布线、GDSII 与 Cadence Virtuoso SKILL（含原生 PDK PCell 实例化）双后端生成，以及几何连通性、匹配、可靠性与寄生风险预检。
+面向模拟与混合信号集成电路的 AI 辅助版图设计框架，专为**懂模拟电路、画过基础版图的研究生**打造：让你像一名**电路设计负责人（Circuit Design Lead）**一样拍板性能预算、层次接口与物理隔离，将参数化版图生成、原生 Virtuoso PCell 实例化与六重确定性体检交给 Agent 执行。
 
-项目提供开源 **SKY130A** 示例与 **SMIC 0.18 µm RF/Analog (`smic18mmrf`)** 脱敏工程框架（含原生 Virtuoso PCell 映射、1P6M 正交分层规范与本地签核接入模板）。**内置检查用于版图设计阶段的快速风险筛查（`INTERNAL_CHECK_PASS`），不能替代目标工艺的独立 Foundry 物理验证（DRC / LVS / ERC / Antenna / Density）与分布式 PEX 全角后仿真。**
+项目提供开源 **SKY130A** 示例与 **SMIC 0.18 µm RF/Analog (`smic18mmrf`)** 脱敏工程框架（含原生 PCell 映射、1P6M 正交分层规范、父子接口引脚契约与本地签核接入模板）。**内置检查用于版图设计阶段的快速风险筛查（`INTERNAL_CHECK_PASS`），不能替代目标工艺的独立 Foundry 物理验证（DRC / LVS / ERC / Antenna / Density）与分布式 PEX 全角后仿真。**
+
+> 首次上手推荐先读 **[电路设计负责人实战手册（docs/DESIGN_LEAD_PLAYBOOK.md）](docs/DESIGN_LEAD_PLAYBOOK.md)**：凝练自真实流片芯片的 18 条黄金工程律、负责人 5 项决策清单与按电路类型（OTA / Bandgap / DAC / LNA / Mixer / 滤波器 / ADC）的保性能闭环指南。
 
 ---
 
@@ -57,7 +59,10 @@ python examples/03-dense-dac-architecture/build.py
 # 4. SMIC 0.18 µm RF/Analog 示例：原生 PCell 2D ABBA 电流镜（精确 X=0 对称轴 + 2×2 多孔 + M1B..M6B 阻挡）
 python examples/04-smic18mmrf-pcell-mirror/build.py
 
-# 5. 运行 20 项故障注入与后端单元测试（验证物理开路、缺孔、短路、端子错连、混轴朝向、单元尺寸不一致、篡改报告均被拦截）
+# 5. SMIC 0.18 µm 负责人层次化示范宏：1:8 共质心 + 双端栅差分 + InterfaceContract 贴边对接 + 二进制 MIM 阵 + 双保护环/DNW + 本地 Decap
+python examples/05-smic18mmrf-design-lead-analog-macro/build.py
+
+# 6. 运行 23 项故障注入与后端单元测试（验证开路、缺孔、短路、接口错位、跨级对称漂移、逐段差分失配、混轴朝向、单元尺寸不一、Dummy 未短接、篡改报告均被拦截）
 python -m unittest discover -s tests -v
 ```
 
@@ -71,6 +76,7 @@ python -m unittest discover -s tests -v
 | 02 · Folded-Cascode OTA | `sky130A` | `22.03 × 32.17` | 60.6% | 68.4% | 98.6% | 0.4% | `INTERNAL_CHECK_PASS` |
 | 03 · 混合信号分段 DAC 架构 | `sky130A` | `44.51 × 23.56` | 56.5% | 60.6% | 89.6% | 5.0% | `INTERNAL_CHECK_PASS` |
 | 04 · 原生 PCell 2D ABBA 电流镜 | `smic18mmrf` | `22.99 × 14.45` | 65.9% | 76.6% | 100.0% | 0.0% | `INTERNAL_CHECK_PASS` |
+| 05 · 负责人层次化示范宏（1:8 + DSG + MIM + DNW） | `smic18mmrf` | `55.72 × 49.86` | 41.5% | 60.5% | 89.2% | 2.4% | `INTERNAL_CHECK_PASS` |
 
 | 01 · SKY130 2D ABBA 电流镜 | 02 · SKY130 Folded-Cascode OTA |
 |---|---|
@@ -79,6 +85,10 @@ python -m unittest discover -s tests -v
 | 03 · SKY130 混合信号分段 DAC 架构 | 04 · SMIC18MMRF 原生 PCell 电流镜 (`X=0` + `M1B..M6B`) |
 |---|---|
 | ![SKY130 Dense Mixed-Signal DAC Architecture](docs/images/03_dense_dac_arch.png) | ![SMIC18MMRF Native PCell Mirror](docs/images/04_smic18mmrf_mirror.png) |
+
+**05 · SMIC18MMRF 电路设计负责人层次化示范宏（左下 1:8 3×3 共质心 / 中左双端栅差分对 / 左上本地 Decap 填缝 / 右侧 `InterfaceContract` 贴边可编程二进制 MIM 阵 + `M1B..M6B` / 外周双保护环 + DNW）**
+
+![SMIC18MMRF Design-Lead Hierarchical Macro](docs/images/05_smic18mmrf_design_lead_macro.png)
 
 ---
 
@@ -111,12 +121,12 @@ analog-layout-skills/
 │   └── tapeout-auditor/               # 独立对抗式流片风险审查（Critical/High 一票否决）
 ├── als/                               # 纯 Python 核心库（零重型外部依赖）
 │   ├── pdk.py                         # PDK 校验、制造网格对齐、宽金属间距与器件边界预检
-│   ├── ir.py                          # 统一版图 IR（Cell / Device / Rect / Via / GuardRing / Matching / DiffPair / FillKeepout）
-│   ├── primitives.py                  # 2D ABBA、Dummy 填孔电阻阵、3D MIM、保护环与隔离环、多孔阵
+│   ├── ir.py                          # 统一版图 IR（Cell / Device[role] / InterfaceContract / ChainSymmetry / Matching / DiffPair / FillKeepout）
+│   ├── primitives.py                  # 2D ABBA、1:N 共质心、双端栅 MOS、二进制可编程 MIM 阵、Dummy 电阻阵、双保护环/DNW、多孔阵
 │   ├── router.py                      # 正交主干、星型供电、双侧屏蔽与镜像差分走线
 │   ├── gds_writer.py                  # 纯 Python 标准二进制 GDSII 导出器与结构回读校验
 │   ├── virtuoso_emitter.py            # Cadence Virtuoso SKILL 代码生成器（flat + 原生 PCell 双模式 + 括号平衡校验）
-│   ├── verifier.py                    # 6 门禁校验引擎（几何 DRC、Union-Find 物理连通、5 项密度、7 项风险预筛、寄生/耦合、3 层状态机）
+│   ├── verifier.py                    # 6 门禁校验引擎（几何 DRC、Union-Find 连通+接口契约、5 项密度、多级对称+逐段差分+风险预筛、寄生/耦合、3 层状态机）
 │   ├── sensitivity.py                 # 前仿性能敏感度到寄生预算转换与前后仿指标退化审计
 │   ├── renderer.py                    # CAD 风格 PNG/SVG 诊断渲染器
 │   └── templates.py                   # 规划文档与独立审计单脚手架生成器
@@ -127,14 +137,15 @@ analog-layout-skills/
 │   ├── verify_layout.py               # 命令行 6 门禁与 3 层签核验证（含报告过期检测）
 │   ├── render_layout.py               # 命令行高清诊断图渲染
 │   └── budget_from_sensitivity.py     # 由前仿敏感度 JSON 自动推导分网络寄生预算
-├── examples/                          # 4 个可运行端到端示例（3 个 SKY130A + 1 个 SMIC18MMRF 原生 PCell）
+├── examples/                          # 5 个可运行端到端示例（3 个 SKY130A + 2 个 SMIC18MMRF 原生 PCell 示范）
 ├── docs/
+│   ├── DESIGN_LEAD_PLAYBOOK.md        # 电路设计负责人实战手册（18 条流片黄金工程律 + 6 类电路检查清单）
 │   ├── SMIC18MMRF_GUIDE.md            # SMIC 0.18 µm RF/Analog 工艺规范、原生 PCell 映射与签核指南
 │   ├── TAPEOUT_QUALITY_STANDARD.md    # 10 维模拟/混合信号/射频版图流片工程标准
 │   ├── BEGINNER.md                    # 模拟版图基础概念与工作流入门
 │   ├── PAPERS_AND_ECOSYSTEM.md        # 2024–2026 AI 模拟版图论文与开源生态综述
 │   └── VIRTUOSO_BRIDGE.md             # 商业 Cadence Virtuoso + Calibre/PEX 签核接入指南
-├── tests/                             # 20 项故障注入（开路/缺孔/短路/错连/混轴朝向/尺寸失配/篡改等）与双后端单测
+├── tests/                             # 23 项故障注入（开路/缺孔/短路/接口错位/跨级漂移/逐段差分/混轴朝向/Dummy/篡改等）与双后端单测
 └── .github/workflows/ci.yml           # GitHub Actions CI（防泄密守卫 + 全量单测 + SKY130 Magic 模板）
 ```
 

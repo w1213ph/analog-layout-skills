@@ -615,6 +615,72 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                     )
                 )
 
+    # 7. Verify Top-Down Parent-Child Interface Pin-Abutment Contracts (zero-crossover inter-block alignment!)
+    iface_errs = 0
+    for ic in cell.interface_contracts:
+        prev_coord: Optional[float] = None
+        for sig in ic.ordered_signals:
+            sp = ic.source_pins.get(sig)
+            tp = ic.target_pins.get(sig)
+            if not sp or not tp:
+                iface_errs += 1
+                viols.append(
+                    Violation(
+                        "gate2_lvs_lite",
+                        "INTERFACE_PIN_MISSING",
+                        "CRITICAL",
+                        f"Interface contract '{ic.name}' ({ic.source_block}->{ic.target_block}) missing pin '{sig}'",
+                    )
+                )
+                continue
+            sb, tb = BBox(*sp), BBox(*tp)
+            if ic.axis.upper() == "V":
+                # Shared vertical edge x=edge_coord_um; pins align along Y!
+                align_err = abs(sb.cy - tb.cy)
+                edge_err = max(abs(sb.x1 - ic.edge_coord_um), abs(tb.x0 - ic.edge_coord_um))
+                w_src, w_tgt = sb.height, tb.height
+                order_coord = sb.cy
+            else:
+                # Shared horizontal edge y=edge_coord_um; pins align along X!
+                align_err = abs(sb.cx - tb.cx)
+                edge_err = max(abs(sb.y1 - ic.edge_coord_um), abs(tb.y0 - ic.edge_coord_um))
+                w_src, w_tgt = sb.width, tb.width
+                order_coord = sb.cx
+            if align_err > ic.max_misalign_um + 1e-6 or edge_err > ic.max_misalign_um + 1e-6:
+                iface_errs += 1
+                viols.append(
+                    Violation(
+                        "gate2_lvs_lite",
+                        "INTERFACE_PIN_MISALIGNED",
+                        "CRITICAL",
+                        f"Interface '{ic.name}' signal '{sig}' misaligned (center_err={align_err:.4f}um, edge_err={edge_err:.4f}um > {ic.max_misalign_um:.3f}um)",
+                        sp,
+                    )
+                )
+            if abs(w_src - ic.pin_width_um) > 0.05 or abs(w_tgt - ic.pin_width_um) > 0.05:
+                iface_errs += 1
+                viols.append(
+                    Violation(
+                        "gate2_lvs_lite",
+                        "INTERFACE_PIN_WIDTH_MISMATCH",
+                        "HIGH",
+                        f"Interface '{ic.name}' signal '{sig}' pin widths ({w_src:.3f}/{w_tgt:.3f}um) != contract {ic.pin_width_um:.3f}um",
+                        sp,
+                    )
+                )
+            if prev_coord is not None and abs(abs(order_coord - prev_coord) - ic.pin_pitch_um) > 0.15:
+                iface_errs += 1
+                viols.append(
+                    Violation(
+                        "gate2_lvs_lite",
+                        "INTERFACE_PIN_ORDER_OR_PITCH_MISMATCH",
+                        "HIGH",
+                        f"Interface '{ic.name}' signal '{sig}' pitch {abs(order_coord - prev_coord):.3f}um != contract {ic.pin_pitch_um:.3f}um",
+                        sp,
+                    )
+                )
+            prev_coord = order_coord
+
     status = "PASS" if len(viols) == 0 else "FAIL"
     return GateResult(
         name="Gate 2 · Geometric LVS-Lite",
@@ -629,6 +695,7 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
             "physical_shorts": physical_shorts,
             "physical_opens": physical_opens,
             "terminal_errs": terminal_errs,
+            "interface_errs": iface_errs,
             "extracted_conductors": len(comp_nets),
         },
         violations=viols,
@@ -1113,6 +1180,18 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
                 if not any(v for v in dm.nets.values()):
                     match_fail += 1
                     viols.append(Violation("gate4_beyond_drc", "FLOATING_DUMMY", "HIGH", f"Dummy '{dm.name}' is floating"))
+                # Schematic-aware TRUE_DUMMY check: a pure dummy MOS must short S == D (prevents parasitic DC current!)
+                if dm.device_role == "TRUE_DUMMY" and "S" in dm.nets and "D" in dm.nets and dm.nets["S"] != dm.nets["D"]:
+                    match_fail += 1
+                    viols.append(
+                        Violation(
+                            "gate4_beyond_drc",
+                            "SCHEMATIC_DUMMY_OPEN_SD",
+                            "HIGH",
+                            f"TRUE_DUMMY MOS '{dm.name}' has S='{dm.nets['S']}' != D='{dm.nets['D']}' (tie S=D cleanly or reclassify role)",
+                            dm.bbox.to_list(),
+                        )
+                    )
     subchecks["4_matching_centroid_dummy_lod"] = {
         "status": "PASS" if match_fail == 0 else "FAIL",
         "detail": (", ".join(centroid_summaries) if centroid_summaries else "no matching groups") + f"; failures={match_fail}",
@@ -1196,9 +1275,60 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
             if mid_err > 0.35:
                 sym_fail += 1
                 viols.append(Violation("gate4_beyond_drc", "DIFF_AXIS_ASYMMETRY", "HIGH", f"Diff pair '{dp.name}' midpoint error {mid_err:.2f}um from axis {axis:.2f}um"))
+            # Segment/vertex-level mirror symmetry: metal layers, segment/bend counts, and width profile must match!
+            if ep["layers"] != en["layers"]:
+                sym_fail += 1
+                viols.append(
+                    Violation(
+                        "gate4_beyond_drc",
+                        "DIFF_LAYER_MISMATCH",
+                        "HIGH",
+                        f"Diff pair '{dp.name}' uses asymmetric metal stacks ({ep['layers']} vs {en['layers']})",
+                    )
+                )
+            p_segs = [r for r in ep["rects"] if r.max_dim >= 0.40]
+            n_segs = [r for r in en["rects"] if r.max_dim >= 0.40]
+            if abs(len(p_segs) - len(n_segs)) > 1:
+                sym_fail += 1
+                viols.append(
+                    Violation(
+                        "gate4_beyond_drc",
+                        "DIFF_SEGMENT_COUNT_MISMATCH",
+                        "HIGH",
+                        f"Diff pair '{dp.name}' routing segment/bend count differs ({len(p_segs)} vs {len(n_segs)})",
+                    )
+                )
+            elif len(p_segs) == len(n_segs) and p_segs:
+                wp_prof = sorted(round(r.min_dim, 3) for r in p_segs)
+                wn_prof = sorted(round(r.min_dim, 3) for r in n_segs)
+                if any(abs(a - b) > 0.05 for a, b in zip(wp_prof, wn_prof)):
+                    sym_fail += 1
+                    viols.append(
+                        Violation(
+                            "gate4_beyond_drc",
+                            "DIFF_WIDTH_PROFILE_MISMATCH",
+                            "HIGH",
+                            f"Diff pair '{dp.name}' wire width profile differs ({wp_prof} vs {wn_prof})",
+                        )
+                    )
+
+    # Multi-stage / cross-hierarchy shared symmetry chain check (e.g. Inductor->Load->Core or Mixer->Res->PGA!)
+    for cs in cell.chain_symmetries:
+        for stg, sc in cs.stage_centers.items():
+            drift = abs(float(sc) - float(cs.axis_coord_um))
+            if drift > cs.max_axis_drift_um + 1e-6:
+                sym_fail += 1
+                viols.append(
+                    Violation(
+                        "gate4_beyond_drc",
+                        "CHAIN_SYMMETRY_AXIS_DRIFT",
+                        "HIGH",
+                        f"Chain symmetry '{cs.name}' ({cs.axis}={cs.axis_coord_um:.3f}um): stage '{stg}' center {sc:.3f}um drifts {drift:.3f}um > {cs.max_axis_drift_um:.3f}um",
+                    )
+                )
     subchecks["6_differential_route_symmetry"] = {
         "status": "PASS" if sym_fail == 0 else "FAIL",
-        "detail": (", ".join(sym_notes) if sym_notes else "no diff pairs declared") + f"; failures={sym_fail}",
+        "detail": (", ".join(sym_notes) if sym_notes else "no diff pairs declared") + f", chains={len(cell.chain_symmetries)}; failures={sym_fail}",
     }
 
     # 7. Thermal Axis Symmetry & Antenna DFM

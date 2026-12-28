@@ -56,7 +56,7 @@ jobs:
       - name: Run full fault-injection & backend unit test suite
         run: python -m unittest discover -s tests -v
 
-      - name: Build and strictly verify all 4 progressive examples (SKY130 + smic18mmrf)
+      - name: Build and strictly verify all 5 progressive examples (SKY130 + smic18mmrf)
         run: |
           python examples/01-sky130-current-mirror/build.py
           python scripts/verify_layout.py --layout examples/01-sky130-current-mirror/out/sky130_abba_current_mirror.layout.json --pdk profiles/sky130A_public.json --strict
@@ -66,6 +66,8 @@ jobs:
           python scripts/verify_layout.py --layout examples/03-dense-dac-architecture/out/sky130_dense_mixed_signal_dac.layout.json --pdk profiles/sky130A_public.json --strict
           python examples/04-smic18mmrf-pcell-mirror/build.py
           python scripts/verify_layout.py --layout examples/04-smic18mmrf-pcell-mirror/out/smic18mmrf_abba_current_mirror.layout.json --pdk profiles/smic18mmrf.json --strict
+          python examples/05-smic18mmrf-design-lead-analog-macro/build.py
+          python scripts/verify_layout.py --layout examples/05-smic18mmrf-design-lead-analog-macro/out/smic18mmrf_design_lead_macro.layout.json --pdk profiles/smic18mmrf.json --strict
 
       - name: Upload generated GDSII, SKILL, PNG previews, and signoff reports
         uses: actions/upload-artifact@v4
