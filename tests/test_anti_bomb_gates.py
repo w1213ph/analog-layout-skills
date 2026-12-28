@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from als.gds_writer import write_gds
+from als.virtuoso_emitter import emit_virtuoso_skill
 from als.ir import (
     ChainSymmetrySpec,
     CriticalNetBudget,
@@ -372,6 +373,37 @@ class TestAntiBombGates(unittest.TestCase):
                 out_p = Path(tmp) / f"view_{mode}.png"
                 res_p = render_layout(cell, smic_pdk, out_p, report=rep, view_mode=mode)
                 self.assertTrue(res_p.exists() and res_p.stat().st_size > 1000)
+
+    def test_07b_gate2_catches_device_count_mismatch(self) -> None:
+        """Agent MUST NOT silently alter active device count (e.g. 15->16 caps) for visual symmetry!"""
+        cell = self._fresh_cm()
+        cell.expected_devices = {"nmos": 99}  # intentionally mismatches actual active count!
+        rep = verify_layout(cell, self.pdk)
+        self.assertIn("DEVICE_COUNT_MISMATCH", {v.code for v in rep.gates["gate2_lvs_lite"].violations})
+
+    def test_13_pcell_emitter_preserves_interconnect_and_mim_params(self) -> None:
+        smic_pdk = load_pdk(ROOT / "profiles" / "smic18mmrf.json")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "ex05_build_pcell", ROOT / "examples" / "05-smic18mmrf-design-lead-analog-macro" / "build.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        cell = mod.build_design_lead_macro(ROOT / "profiles" / "smic18mmrf.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            il_p = Path(tmp) / "macro_pcell.il"
+            emit_virtuoso_skill(cell, smic_pdk, il_p, lib_name="TEST_LIB", mode="pcell")
+            txt = il_p.read_text(encoding="utf-8")
+            # Native PCell parameters passed cleanly
+            self.assertIn('"smic18mmrf" "n18_ckt"', txt)
+            self.assertIn('"smic18mmrf" "mim2_ckt"', txt)
+            self.assertIn('list("w" "string" "4u")', txt)
+            # Inter-unit MIM bridges and core-confined AVSS M1 straps MUST NOT be stripped in mode="pcell"!
+            self.assertIn('als_rect(cv "M5"', txt)
+            self.assertIn('als_rect(cv "M6"', txt)
+            self.assertIn('als_rect(cv "M1"', txt)
+            self.assertIn('"VCM"', txt)
 
     def test_10_gate5_catches_crossover_missing_shield_and_fill_keepout(self) -> None:
         cell = self._fresh_cm()

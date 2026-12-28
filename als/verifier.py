@@ -539,7 +539,7 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
     for nid, r in cond_rects:
         if not r.net:
             continue
-        if r.role in ("route", "power", "shield", "pin", "mim") or r.role.endswith("_pad"):
+        if r.role in ("route", "power", "shield", "pin", "mim", "mim_route") or r.role.endswith("_pad"):
             root = uf.find(nid)
             routed_net_roots.setdefault(r.net, set()).add(root)
             routed_net_boxes.setdefault(r.net, []).append(r.bbox)
@@ -682,6 +682,30 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                 )
             prev_coord = order_coord
 
+    # 8. Circuit-Equivalence Active Device-Count Lock (prevents silently adding/removing active devices for symmetry!)
+    device_count_errs = 0
+    if cell.expected_devices:
+        actual_active: Dict[str, int] = {}
+        for dev in cell.devices:
+            if dev.is_dummy:
+                continue
+            k = dev.kind.replace("dummy_", "")
+            actual_active[k] = actual_active.get(k, 0) + 1
+        all_kinds = sorted(set(cell.expected_devices.keys()) | set(actual_active.keys()))
+        for k in all_kinds:
+            exp_n = int(cell.expected_devices.get(k, 0))
+            act_n = int(actual_active.get(k, 0))
+            if act_n != exp_n:
+                device_count_errs += 1
+                viols.append(
+                    Violation(
+                        "gate2_lvs_lite",
+                        "DEVICE_COUNT_MISMATCH",
+                        "CRITICAL",
+                        f"Active '{k}' count mismatch: layout has {act_n}, schematic contract expects {exp_n} (never alter circuit devices for visual symmetry!)",
+                    )
+                )
+
     status = "PASS" if len(viols) == 0 else "FAIL"
     return GateResult(
         name="Gate 2 · Geometric LVS-Lite",
@@ -697,6 +721,7 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
             "physical_opens": physical_opens,
             "terminal_errs": terminal_errs,
             "interface_errs": iface_errs,
+            "device_count_errs": device_count_errs,
             "extracted_conductors": len(comp_nets),
         },
         violations=viols,
@@ -900,7 +925,7 @@ def _estimate_net_rc(cell: LayoutCell, pdk: PDKProfile, net_name: str, is_power:
     for r in cell.rects:
         if r.net != net_name or r.layer not in ROUTING_METAL_LAYERS:
             continue
-        if r.role in ("device", "guard", "mim", "shield") or r.role.endswith("_pad"):
+        if r.role in ("device", "guard", "mim", "mim_route", "shield") or r.role.endswith("_pad"):
             continue
         wire_rects.append(r)
         layers_used.add(r.layer)

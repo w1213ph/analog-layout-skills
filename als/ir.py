@@ -324,6 +324,7 @@ class LayoutCell:
     pdk_name: str
     description: str = ""
     expected_ports: List[str] = field(default_factory=list)
+    expected_devices: Dict[str, int] = field(default_factory=dict)  # active (non-dummy) device count lock by kind, e.g. {"nmos": 15, "mim_cap": 8}
     power_nets: List[str] = field(default_factory=lambda: ["VDD", "VSS", "AVDD", "AVSS", "AGND", "DVDD", "DVSS"])
     critical_signal_nets: List[str] = field(default_factory=list)
     symmetry_axis_x: Optional[float] = None
@@ -421,6 +422,7 @@ class LayoutCell:
             pdk_name=data["pdk_name"],
             description=data.get("description", ""),
             expected_ports=list(data.get("expected_ports", [])),
+            expected_devices={str(k): int(v) for k, v in data.get("expected_devices", {}).items()},
             power_nets=list(data.get("power_nets", [])),
             critical_signal_nets=list(data.get("critical_signal_nets", [])),
             symmetry_axis_x=data.get("symmetry_axis_x"),

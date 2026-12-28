@@ -720,7 +720,7 @@ def place_mim_array(
                 pdk.snap(row_plates[-1].x1 - margin),
                 pdk.snap(cy + 0.5 * w_tie),
                 net=top_net,
-                role="mim",
+                role="mim_route",
             )
             # Bottom-plate bridge on bottom_lyr along southern margin
             cell.add_rect(
@@ -730,13 +730,13 @@ def place_mim_array(
                 row_plates[-1].x1,
                 pdk.snap(row_plates[0].y0 + max(margin * 0.75, pdk.min_width(bot_lyr))),
                 net=bot_net,
-                role="mim",
+                role="mim_route",
             )
         if ny > 1:
             cx_top = pdk.snap(0.5 * (x0 + x1))
             w_tie = pdk.snap_up(max(pdk.min_width(top_lyr) * 2.0, 0.60))
-            cell.add_rect(top_lyr, pdk.snap(cx_top - 0.5 * w_tie), pdk.snap(y0 + margin), pdk.snap(cx_top + 0.5 * w_tie), pdk.snap(y1 - margin), net=top_net, role="mim")
-            cell.add_rect(bot_lyr, x0, y0, pdk.snap(x0 + max(margin * 0.75, pdk.min_width(bot_lyr))), y1, net=bot_net, role="mim")
+            cell.add_rect(top_lyr, pdk.snap(cx_top - 0.5 * w_tie), pdk.snap(y0 + margin), pdk.snap(cx_top + 0.5 * w_tie), pdk.snap(y1 - margin), net=top_net, role="mim_route")
+            cell.add_rect(bot_lyr, x0, y0, pdk.snap(x0 + max(margin * 0.75, pdk.min_width(bot_lyr))), y1, net=bot_net, role="mim_route")
 
     bb = BBox(x0, y0, x1, y1)
     return {
@@ -1135,28 +1135,28 @@ def place_binary_cap_array(
     w_top_tie = pdk.snap_up(max(pdk.min_width(top_lyr), 0.60))
     for ry in range(total_rows):
         row_u = units[ry * ncols : (ry + 1) * ncols]
-        cell.add_rect(bot_lyr, row_u[0].x0, row_u[0].y0, row_u[-1].x1, pdk.snap(row_u[0].y0 + w_bot_tie), net=minus_net, role="mim")
+        cell.add_rect(bot_lyr, row_u[0].x0, row_u[0].y0, row_u[-1].x1, pdk.snap(row_u[0].y0 + w_bot_tie), net=minus_net, role="mim_route")
     if spine_side == "right":
-        cell.add_rect(bot_lyr, pdk.snap(arr_x1 - w_bot_tie), arr_y0, arr_x1, arr_y1, net=minus_net, role="mim")
+        cell.add_rect(bot_lyr, pdk.snap(arr_x1 - w_bot_tie), arr_y0, arr_x1, arr_y1, net=minus_net, role="mim_route")
     else:
-        cell.add_rect(bot_lyr, arr_x0, arr_y0, pdk.snap(arr_x0 + w_bot_tie), arr_y1, net=minus_net, role="mim")
+        cell.add_rect(bot_lyr, arr_x0, arr_y0, pdk.snap(arr_x0 + w_bot_tie), arr_y1, net=minus_net, role="mim_route")
 
     core_start = 1 if add_outer_dummies else 0
     core_end = total_rows - 1 if add_outer_dummies else total_rows
     for ry in range(core_start, core_end):
         row_u = units[ry * ncols : (ry + 1) * ncols]
         cy = pdk.snap(0.5 * (row_u[0].y0 + row_u[0].y1))
-        cell.add_rect(top_lyr, pdk.snap(row_u[0].x0 + margin), pdk.snap(cy - 0.5 * w_top_tie), pdk.snap(row_u[-1].x1 - margin), pdk.snap(cy + 0.5 * w_top_tie), net=plus_net, role="mim")
+        cell.add_rect(top_lyr, pdk.snap(row_u[0].x0 + margin), pdk.snap(cy - 0.5 * w_top_tie), pdk.snap(row_u[-1].x1 - margin), pdk.snap(cy + 0.5 * w_top_tie), net=plus_net, role="mim_route")
     if core_end - core_start > 1:
         col_spine = (ncols - 1) if spine_side == "right" else 0
         r_first = units[core_start * ncols + col_spine]
         r_last = units[(core_end - 1) * ncols + col_spine]
         cx_spine = pdk.snap(0.5 * (r_first.x0 + r_first.x1))
-        cell.add_rect(top_lyr, pdk.snap(cx_spine - 0.5 * w_top_tie), pdk.snap(r_first.y0 + margin), pdk.snap(cx_spine + 0.5 * w_top_tie), pdk.snap(r_last.y1 - margin), net=plus_net, role="mim")
+        cell.add_rect(top_lyr, pdk.snap(cx_spine - 0.5 * w_top_tie), pdk.snap(r_first.y0 + margin), pdk.snap(cx_spine + 0.5 * w_top_tie), pdk.snap(r_last.y1 - margin), net=plus_net, role="mim_route")
 
     via_bt = "V5" if (bot_lyr == "M5" and top_lyr == "M6") else ("V4" if bot_lyr == "M4" else "V3")
     for du in dummy_units:
-        add_via_array(cell, pdk, via_bt, pdk.snap(du.cx), pdk.snap(du.cy), rows=2, cols=2, net=minus_net, role="device")
+        add_via_array(cell, pdk, via_bt, pdk.snap(du.cx), pdk.snap(du.cy), rows=2, cols=2, net=minus_net, role="mim_route")
 
     bb = BBox(arr_x0, arr_y0, arr_x1, arr_y1)
     if add_fill_keepout:

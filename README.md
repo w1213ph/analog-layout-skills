@@ -62,7 +62,7 @@ python examples/04-smic18mmrf-pcell-mirror/build.py
 # 5. SMIC 0.18 µm 负责人全对称翼式示范宏：中央 1:8 共质心 + 双端栅差分 + 齐平 Decap，左右镜像 MIM 翼 + 双 InterfaceContract + 双保护环/DNW + 3 视图渲染
 python examples/05-smic18mmrf-design-lead-analog-macro/build.py
 
-# 6. 运行 26 项故障注入与后端单元测试（验证开路、缺孔、短路、裸器件空洞防误判、接口错位、跨级对称漂移、逐段差分失配、LDO/R-2R 原语、三视图无假层渲染、篡改报告均被拦截）
+# 6. 运行 28 项故障注入与后端单元测试（验证开路、缺孔、短路、器件数量篡改锁、裸器件空洞防误判、接口错位、跨级对称漂移、逐段差分失配、LDO/R-2R 原语、三视图无假层渲染、PCell 互联保留与篡改报告均被拦截）
 python -m unittest discover -s tests -v
 ```
 
@@ -86,7 +86,7 @@ python -m unittest discover -s tests -v
 |---|---|
 | ![SKY130 Dense Mixed-Signal DAC Architecture](docs/images/03_dense_dac_arch.png) | ![SMIC18MMRF Native PCell Mirror](docs/images/04_smic18mmrf_mirror.png) |
 
-**05 · SMIC18MMRF 全对称翼式示范宏（左翼 `PROG_MIM_P` ↔ 中央 `X=0` 核：1:8 共质心 + 双端栅差分 + 齐平本地 Decap ↔ 右翼镜像 `PROG_MIM_N` / 双 `InterfaceContract` / 11.2 µm 偏置-输出隔离 / 外周双保护环 + DNW / `M6` 可见互联）**
+**05 · SMIC18MMRF 全对称翼式示范宏（左翼 `PROG_MIM_P` ↔ 中央 `X=0` 核：1:8 共质心 + 双端栅差分 + 齐平本地 Decap ↔ 右翼镜像 `PROG_MIM_N` / 双 `InterfaceContract` / MIM 下方零 `M1` 穿越 / `X=0` 中心对称 `VCM` T 型馈入 / 11.3 µm 偏置-输出隔离 / 外周双保护环 + DNW）**
 
 | 诊断工程视图（Diagnostic View） | 纯净无遮挡视图（Clean View） |
 |---|---|
@@ -147,7 +147,7 @@ analog-layout-skills/
 │   ├── BEGINNER.md                    # 模拟版图基础概念与工作流入门
 │   ├── PAPERS_AND_ECOSYSTEM.md        # 2024–2026 AI 模拟版图论文与开源生态综述
 │   └── VIRTUOSO_BRIDGE.md             # 商业 Cadence Virtuoso + Calibre/PEX 签核接入指南
-├── tests/                             # 26 项故障注入（开路/缺孔/短路/裸器件空洞/接口错位/跨级漂移/逐段差分/LDO&R-2R/三视图渲染/篡改等）与双后端单测
+├── tests/                             # 28 项故障注入（开路/缺孔/短路/器件数量锁/裸器件空洞/接口错位/跨级漂移/逐段差分/LDO&R-2R/三视图渲染/PCell互联/篡改等）与双后端单测
 └── .github/workflows/ci.yml           # GitHub Actions CI（防泄密守卫 + 全量单测 + SKY130 Magic 模板）
 ```
 

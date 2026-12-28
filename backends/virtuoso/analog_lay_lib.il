@@ -132,4 +132,28 @@ procedure(als_pin(cv logicalLayer pinName x0 y0 x1 y1 @optional (direction "inpu
   )
 )
 
+procedure(als_inst_term_bbox(inst termName)
+  ;; Read back the live evaluated terminal bounding box of a native Foundry PCell in parent coordinates.
+  let((mcv term figs x0 y0 x1 y1 bb)
+    mcv = inst~>master
+    when(mcv
+      term = dbFindTermByName(mcv termName)
+      when(term
+        foreach(pin term~>pins
+          foreach(fig pin~>figs
+            bb = dbTransformBBox(fig~>bBox inst~>transform)
+            if(x0 == nil then
+              x0 = caar(bb) y0 = cadar(bb) x1 = caadr(bb) y1 = cadadr(bb)
+            else
+              x0 = min(x0 caar(bb)) y0 = min(y0 cadar(bb))
+              x1 = max(x1 caadr(bb)) y1 = max(y1 cadadr(bb))
+            )
+          )
+        )
+      )
+    )
+    if(x0 != nil then list(list(x0 y0) list(x1 y1)) else nil)
+  )
+)
+
 printf("[ALS] Loaded analog_lay_lib.il (native PCell + routing engine) successfully.\n")
