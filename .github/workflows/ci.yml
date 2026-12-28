@@ -27,15 +27,19 @@ jobs:
         run: |
           python - <<'EOF'
           import pathlib, sys
-          forbidden = ["smic18", "tsmc28", "bridge_ed25519", "192.168.", ".local.json"]
+          forbidden_text = ["smic18", "tsmc28", "bridge_ed25519", "192.168."]
+          forbidden_suffixes = (".tf", ".drf", ".scs", ".key", ".pem", ".gds", ".oa")
           hits = []
           for p in pathlib.Path(".").rglob("*"):
               if not p.is_file() or ".git" in p.parts or p.name in ("ci.yml", ".gitignore"):
                   continue
-              if p.suffix in (".png", ".gds", ".pyc"):
+              if p.name.endswith(".local.json") or p.suffix.lower() in forbidden_suffixes:
+                  hits.append((str(p), "FORBIDDEN_FILE"))
+                  continue
+              if p.suffix in (".png", ".pyc"):
                   continue
               txt = p.read_text(encoding="utf-8", errors="ignore").lower()
-              for pat in forbidden:
+              for pat in forbidden_text:
                   if pat in txt:
                       hits.append((str(p), pat))
           if hits:
