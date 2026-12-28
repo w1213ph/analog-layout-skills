@@ -278,6 +278,8 @@ def build_external_signoff_ledger(
     drc_summary_path: Optional[str | Path] = None,
     lvs_report_path: Optional[str | Path] = None,
     antenna_summary_path: Optional[str | Path] = None,
+    erc_summary_path: Optional[str | Path] = None,
+    density_summary_path: Optional[str | Path] = None,
     pex_postsim_status: str = "NOT RUN",
     pex_postsim_report_path: Optional[str | Path] = None,
     gds_path: Optional[str | Path] = None,
@@ -285,13 +287,16 @@ def build_external_signoff_ledger(
     allow_module_drc_ignoring_chip_border: bool = True,
     out_path: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
-    """Build a SHA-256-bound `external_signoff.json` directly from real Mentor Calibre & post-sim files on disk."""
+    """Build a SHA-256-bound `external_signoff.json` with independent DRC/LVS/ERC/Antenna/Density/PEX stages."""
     cell = LayoutCell.load_json(layout_json_path)
     evidence: Dict[str, Any] = {}
+    gds_sha = sha256_file(gds_path) if gds_path else None
 
     drc_state = "NOT RUN"
     if drc_summary_path:
         dres = parse_calibre_drc_summary(drc_summary_path, expected_top_cell=top_cell)
+        if gds_sha:
+            dres["gds_sha256"] = gds_sha
         evidence["calibre_drc"] = dres
         is_clean = dres["module_clean"] if allow_module_drc_ignoring_chip_border else dres["full_chip_clean"]
         drc_state = "PASS" if is_clean else "FAIL"
@@ -299,25 +304,48 @@ def build_external_signoff_ledger(
     lvs_state = "NOT RUN"
     if lvs_report_path:
         lres = parse_calibre_lvs_report(lvs_report_path, top_cell=top_cell)
+        if gds_sha:
+            lres["gds_sha256"] = gds_sha
         evidence["calibre_lvs"] = lres
         lvs_state = lres["status"]
 
-    erc_ant_state = "NOT RUN"
+    ant_state = "NOT RUN"
     if antenna_summary_path:
         ares = parse_calibre_drc_summary(antenna_summary_path, chip_border_rules=(), expected_top_cell=top_cell)
+        if gds_sha:
+            ares["gds_sha256"] = gds_sha
         evidence["calibre_antenna"] = ares
-        erc_ant_state = "PASS" if ares["full_chip_clean"] else "FAIL"
+        ant_state = "PASS" if ares["full_chip_clean"] else "FAIL"
+
+    erc_state = "NOT RUN"
+    if erc_summary_path:
+        eres = parse_calibre_drc_summary(erc_summary_path, chip_border_rules=(), expected_top_cell=top_cell)
+        if gds_sha:
+            eres["gds_sha256"] = gds_sha
+        evidence["calibre_erc"] = eres
+        erc_state = "PASS" if eres["full_chip_clean"] else "FAIL"
+
+    dens_state = "NOT RUN"
+    if density_summary_path:
+        dnres = parse_calibre_drc_summary(density_summary_path, chip_border_rules=(), expected_top_cell=top_cell)
+        if gds_sha:
+            dnres["gds_sha256"] = gds_sha
+        evidence["calibre_density"] = dnres
+        dens_state = "PASS" if dnres["full_chip_clean"] else "FAIL"
 
     if pex_postsim_report_path:
         pp = Path(pex_postsim_report_path)
         pjson = json.loads(pp.read_text(encoding="utf-8"))
-        p_ok = pjson.get("overall") == "PASS" or pjson.get("status") == "PASS"
+        metrics = pjson.get("metrics")
+        p_ok = (pjson.get("overall") == "PASS" or pjson.get("status") == "PASS") and isinstance(metrics, list) and len(metrics) > 0
         evidence["pex_postsim"] = {
             "file": pp.name,
             "path": str(pp.resolve()),
             "sha256": sha256_file(pp),
             "status": "PASS" if p_ok else "FAIL",
         }
+        if gds_sha:
+            evidence["pex_postsim"]["gds_sha256"] = gds_sha
         pex_postsim_status = "PASS" if p_ok else "FAIL"
 
     ledger: Dict[str, Any] = {
@@ -326,14 +354,15 @@ def build_external_signoff_ledger(
         "stages": {
             "Foundry DRC (Magic / Calibre)": drc_state,
             "Foundry LVS (Netgen / Calibre)": lvs_state,
-            "Foundry ERC / Antenna / CMP Density": erc_ant_state,
+            "Foundry ERC": erc_state,
+            "Foundry Antenna": ant_state,
+            "Foundry CMP Density": dens_state,
             "Distributed PEX + Full-PVT/MC Post-Sim": pex_postsim_status,
         },
         "evidence": evidence,
     }
-    if gds_path:
-        gp = Path(gds_path)
-        ledger["bound_gds_sha256"] = sha256_file(gp)
+    if gds_sha:
+        ledger["bound_gds_sha256"] = gds_sha
     if cdl_path:
         cp = Path(cdl_path)
         ledger["bound_cdl_sha256"] = sha256_file(cp)

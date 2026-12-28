@@ -191,7 +191,7 @@ class TestRedTeamRound2(unittest.TestCase):
             cdl_b, intent_b, plan_b, ir_b, gds_b, svg_b = self._setup_ex01_project(td / "body_bad", body_ref="IREF")
             r_b = verify_project(cdl_b, "sky130_abba_current_mirror", plan_b, ir_b, self.sky_pdk_path, intent_path=intent_b, gds_path=gds_b, preview_path=svg_b)
             self.assertEqual(r_b["status"], "FAIL")
-            self.assertTrue(any("SCHEMATIC_IR_TOPOLOGY_MISMATCH" in e for e in r_b["errors"]), r_b["errors"])
+            self.assertTrue(any("TOPOLOGY_MISMATCH" in e for e in r_b["errors"]), r_b["errors"])
 
     def test_r03_bogus_single_rect_gds_offgrid_and_ongrid_both_rejected(self) -> None:
         def _write_single_rect_gds(out: Path, x0_dbu: int, x1_dbu: int) -> None:

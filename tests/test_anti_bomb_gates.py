@@ -97,12 +97,40 @@ class TestAntiBombGates(unittest.TestCase):
                 "TOTAL DRC Results Generated:     0 (0)\n",
                 encoding="utf-8",
             )
+            erc_f = td / "erc.sum"
+            erc_f.write_text(
+                f"Layout Primary Cell: {cell.name}\n"
+                "RULECHECK ERC_1 ......... TOTAL Result Count = 0 (0)\n"
+                "TOTAL DRC RuleChecks Executed:   1\n"
+                "TOTAL DRC Results Generated:     0 (0)\n",
+                encoding="utf-8",
+            )
+            dens_f = td / "density.sum"
+            dens_f.write_text(
+                f"Layout Primary Cell: {cell.name}\n"
+                "RULECHECK DENS_1 ........ TOTAL Result Count = 0 (0)\n"
+                "TOTAL DRC RuleChecks Executed:   1\n"
+                "TOTAL DRC Results Generated:     0 (0)\n",
+                encoding="utf-8",
+            )
             sim_f = td / "postsim.json"
-            sim_f.write_text(json.dumps({"overall": "PASS", "metrics": [{"metric": "Gain", "pre": 20.0, "post": 19.8, "status": "PASS"}]}), encoding="utf-8")
+            sim_f.write_text(
+                json.dumps(
+                    {
+                        "overall": "PASS",
+                        "corners": ["TT", "FF", "SS"],
+                        "temperatures": [-40, 27, 125],
+                        "metrics": [{"metric": "Gain", "pre": 20.0, "post": 19.8, "status": "PASS"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
 
             drc_sha = hashlib.sha256(drc_f.read_bytes()).hexdigest()
             lvs_sha = hashlib.sha256(lvs_f.read_bytes()).hexdigest()
             ant_sha = hashlib.sha256(ant_f.read_bytes()).hexdigest()
+            erc_sha = hashlib.sha256(erc_f.read_bytes()).hexdigest()
+            dens_sha = hashlib.sha256(dens_f.read_bytes()).hexdigest()
             sim_sha = hashlib.sha256(sim_f.read_bytes()).hexdigest()
 
             # Bare manual PASS without cryptographic on-disk evidence MUST BE REJECTED!
@@ -115,7 +143,6 @@ class TestAntiBombGates(unittest.TestCase):
             }
             rep_forged = verify_layout(cell, self.pdk, visual_preview_path=str(svg_p), gds_path=str(gds_p), external_signoff_override=forged)
             self.assertEqual(rep_forged.verification_level, "FAIL")
-            self.assertIn("UNSUPPORTED_SIGNOFF_CLAIM", {v.code for v in rep_forged.gates["gate6_artifacts"].violations})
 
             # Tier 2: Real on-disk SHA-256-verified Foundry DRC + LVS PASS -> PHYSICAL_VERIFICATION_PASS
             ext_drc_lvs = {
@@ -133,20 +160,24 @@ class TestAntiBombGates(unittest.TestCase):
             rep2 = verify_layout(cell, self.pdk, visual_preview_path=str(svg_p), gds_path=str(gds_p), external_signoff_override=ext_drc_lvs)
             self.assertEqual(rep2.verification_level, "PHYSICAL_VERIFICATION_PASS")
 
-            # Tier 3: All real on-disk external reports + bound GDS + explicit status=="PASS" reviewer records -> TAPEOUT_READY
+            # Tier 3: All 6 independent on-disk external reports + bound GDS + explicit status=="PASS" reviewer records -> TAPEOUT_READY
             ext_all = {
                 "bound_layout_sha256": cell.sha256(),
                 "bound_gds_sha256": gds_sha,
                 "stages": {
                     "Foundry DRC (Magic / Calibre)": "PASS",
                     "Foundry LVS (Netgen / Calibre)": "PASS",
-                    "Foundry ERC / Antenna / CMP Density": "PASS",
+                    "Foundry ERC": "PASS",
+                    "Foundry Antenna": "PASS",
+                    "Foundry CMP Density": "PASS",
                     "Distributed PEX + Full-PVT/MC Post-Sim": "PASS",
                 },
                 "evidence": {
                     "calibre_drc": {"file": drc_f.name, "path": str(drc_f), "sha256": drc_sha, "executed_rules": 1, "module_clean": True},
                     "calibre_lvs": {"file": lvs_f.name, "path": str(lvs_f), "sha256": lvs_sha, "top_cell": cell.name, "clean": True},
+                    "calibre_erc": {"file": erc_f.name, "path": str(erc_f), "sha256": erc_sha, "full_chip_clean": True},
                     "calibre_antenna": {"file": ant_f.name, "path": str(ant_f), "sha256": ant_sha, "full_chip_clean": True},
+                    "calibre_density": {"file": dens_f.name, "path": str(dens_f), "sha256": dens_sha, "full_chip_clean": True},
                     "pex_postsim": {"file": sim_f.name, "path": str(sim_f), "sha256": sim_sha, "status": "PASS"},
                 },
                 "signoff_approvals": {

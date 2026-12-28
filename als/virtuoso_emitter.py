@@ -170,7 +170,7 @@ def emit_virtuoso_skill(
             tlist_expr = ("list(" + " ".join(f'"{t}"' for t in term_names) + ")") if term_names else "nil"
             lines.append(f"    inst = {pcall}")
             lines.append(
-                f'    als_verify_pcell_readback(inst "{dev.name}" {exp_w:.4f} {exp_h:.4f} {tlist_expr} 1.50 t)'
+                f'    als_verify_pcell_readback(inst "{dev.name}" {exp_w:.4f} {exp_h:.4f} {tlist_expr} 0.25 0.10 t)'
             )
         lines.append("")
         lines.append("    ;; 2. Interconnect, power rails, shields, guard-ring straps & prBoundary")

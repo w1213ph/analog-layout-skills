@@ -2142,11 +2142,19 @@ def _validate_stage_evidence(
     evidence: Dict[str, Any],
     base_dir: Optional[Path] = None,
     expected_top_cell: Optional[str] = None,
+    expected_gds_sha256: Optional[str] = None,
+    postsim_requirements: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """Require REAL on-disk report file + live SHA-256 verification + independent re-parsing before accepting any external PASS!"""
     if not isinstance(evidence, dict) or not evidence:
         return False, f"Stage '{stage_key}' marked PASS without cryptographic tool evidence"
     from .virtuoso_runner import parse_calibre_drc_summary, parse_calibre_lvs_report
+
+    def _check_stage_gds_sha(rec: Dict[str, Any], label: str) -> Optional[str]:
+        s_gds = rec.get("gds_sha256")
+        if expected_gds_sha256 and s_gds and s_gds != expected_gds_sha256:
+            return f"{label} evidence gds_sha256 {str(s_gds)[:12]} != current GDS SHA {expected_gds_sha256[:12]}"
+        return None
 
     if stage_key == "Foundry DRC (Magic / Calibre)":
         rec = evidence.get("calibre_drc") or evidence.get("magic_drc") or evidence.get("drc")
@@ -2154,6 +2162,9 @@ def _validate_stage_evidence(
             return False, "Missing calibre_drc / magic_drc evidence record"
         if not rec.get("file") or not _is_sha256_hex(rec.get("sha256")):
             return False, "DRC evidence missing file name or 64-hex sha256"
+        g_err = _check_stage_gds_sha(rec, "DRC")
+        if g_err:
+            return False, g_err
         fp = _resolve_evidence_file(rec, base_dir)
         if fp is None:
             return False, f"DRC report file does not exist on disk: {rec.get('path') or rec.get('file')}"
@@ -2177,6 +2188,9 @@ def _validate_stage_evidence(
             return False, "Missing calibre_lvs / netgen_lvs evidence record"
         if not rec.get("file") or not _is_sha256_hex(rec.get("sha256")):
             return False, "LVS evidence missing file name or 64-hex sha256"
+        g_err = _check_stage_gds_sha(rec, "LVS")
+        if g_err:
+            return False, g_err
         fp = _resolve_evidence_file(rec, base_dir)
         if fp is None:
             return False, f"LVS report file does not exist on disk: {rec.get('path') or rec.get('file')}"
@@ -2194,17 +2208,20 @@ def _validate_stage_evidence(
                 return False, "LVS evidence does not certify clean/PASS match"
         return True, "ok"
 
-    if stage_key == "Foundry ERC / Antenna / CMP Density":
-        rec = evidence.get("calibre_antenna") or evidence.get("erc_antenna") or evidence.get("antenna")
+    if stage_key == "Foundry Antenna":
+        rec = evidence.get("calibre_antenna") or evidence.get("antenna")
         if not isinstance(rec, dict):
-            return False, "Missing calibre_antenna / erc_antenna evidence record"
+            return False, "Missing calibre_antenna / antenna evidence record"
         if not rec.get("file") or not _is_sha256_hex(rec.get("sha256")):
-            return False, "ERC/Antenna evidence missing file name or 64-hex sha256"
+            return False, "Antenna evidence missing file name or 64-hex sha256"
+        g_err = _check_stage_gds_sha(rec, "Antenna")
+        if g_err:
+            return False, g_err
         fp = _resolve_evidence_file(rec, base_dir)
         if fp is None:
-            return False, f"ERC/Antenna report file does not exist on disk: {rec.get('path') or rec.get('file')}"
+            return False, f"Antenna report file does not exist on disk: {rec.get('path') or rec.get('file')}"
         if sha256_file(fp) != rec["sha256"]:
-            return False, f"ERC/Antenna report live SHA-256 != ledger sha256 for {fp.name}"
+            return False, f"Antenna report live SHA-256 != ledger sha256 for {fp.name}"
         if "calibre_antenna" in evidence:
             try:
                 parsed_a = parse_calibre_drc_summary(fp, chip_border_rules=(), expected_top_cell=expected_top_cell)
@@ -2213,7 +2230,57 @@ def _validate_stage_evidence(
             if not parsed_a["full_chip_clean"]:
                 return False, f"Re-parsed Antenna report has violations: {parsed_a['module_violations']}"
         elif not (rec.get("full_chip_clean") is True or rec.get("status") == "PASS"):
-            return False, "ERC/Antenna evidence does not certify clean/PASS"
+            return False, "Antenna evidence does not certify clean/PASS"
+        return True, "ok"
+
+    if stage_key == "Foundry ERC":
+        rec = evidence.get("calibre_erc") or evidence.get("erc")
+        if not isinstance(rec, dict):
+            return False, "Missing calibre_erc / erc evidence record (Antenna PASS does NOT substitute for ERC!)"
+        if not rec.get("file") or not _is_sha256_hex(rec.get("sha256")):
+            return False, "ERC evidence missing file name or 64-hex sha256"
+        g_err = _check_stage_gds_sha(rec, "ERC")
+        if g_err:
+            return False, g_err
+        fp = _resolve_evidence_file(rec, base_dir)
+        if fp is None:
+            return False, f"ERC report file does not exist on disk: {rec.get('path') or rec.get('file')}"
+        if sha256_file(fp) != rec["sha256"]:
+            return False, f"ERC report live SHA-256 != ledger sha256 for {fp.name}"
+        if "calibre_erc" in evidence:
+            try:
+                parsed_e = parse_calibre_drc_summary(fp, chip_border_rules=(), expected_top_cell=expected_top_cell)
+            except Exception as exc:
+                return False, f"ERC report independent re-parse failed: {exc}"
+            if not parsed_e["full_chip_clean"]:
+                return False, f"Re-parsed ERC report has violations: {parsed_e['module_violations']}"
+        elif not (rec.get("full_chip_clean") is True or rec.get("status") == "PASS"):
+            return False, "ERC evidence does not certify clean/PASS"
+        return True, "ok"
+
+    if stage_key == "Foundry CMP Density":
+        rec = evidence.get("calibre_density") or evidence.get("cmp_density") or evidence.get("density")
+        if not isinstance(rec, dict):
+            return False, "Missing calibre_density / density evidence record (Antenna PASS does NOT substitute for CMP Density!)"
+        if not rec.get("file") or not _is_sha256_hex(rec.get("sha256")):
+            return False, "CMP Density evidence missing file name or 64-hex sha256"
+        g_err = _check_stage_gds_sha(rec, "CMP Density")
+        if g_err:
+            return False, g_err
+        fp = _resolve_evidence_file(rec, base_dir)
+        if fp is None:
+            return False, f"CMP Density report file does not exist on disk: {rec.get('path') or rec.get('file')}"
+        if sha256_file(fp) != rec["sha256"]:
+            return False, f"CMP Density report live SHA-256 != ledger sha256 for {fp.name}"
+        if "calibre_density" in evidence:
+            try:
+                parsed_d = parse_calibre_drc_summary(fp, chip_border_rules=(), expected_top_cell=expected_top_cell)
+            except Exception as exc:
+                return False, f"CMP Density report independent re-parse failed: {exc}"
+            if not parsed_d["full_chip_clean"]:
+                return False, f"Re-parsed CMP Density report has violations: {parsed_d['module_violations']}"
+        elif not (rec.get("full_chip_clean") is True or rec.get("status") == "PASS"):
+            return False, "CMP Density evidence does not certify clean/PASS"
         return True, "ok"
 
     if stage_key == "Distributed PEX + Full-PVT/MC Post-Sim":
@@ -2223,28 +2290,54 @@ def _validate_stage_evidence(
         claim_sha = rec.get("sha256") or rec.get("report_sha256") or rec.get("netlist_sha256")
         if not _is_sha256_hex(claim_sha) or rec.get("status") != "PASS":
             return False, "PEX/Post-Sim evidence missing valid 64-hex sha256 or status=='PASS'"
+        g_err = _check_stage_gds_sha(rec, "PEX/Post-Sim")
+        if g_err:
+            return False, g_err
         fp = _resolve_evidence_file(rec, base_dir)
         if fp is None:
             return False, f"PEX/Post-Sim report file does not exist on disk: {rec.get('path') or rec.get('file')}"
         if sha256_file(fp) != claim_sha:
             return False, f"PEX/Post-Sim report live SHA-256 != ledger sha256 for {fp.name}"
-        if fp.suffix.lower() == ".json":
-            try:
-                pdata = json.loads(fp.read_text(encoding="utf-8"))
-            except Exception as exc:
-                return False, f"PEX/Post-Sim JSON unreadable: {exc}"
-            if pdata.get("overall") != "PASS" and pdata.get("status") != "PASS":
-                return False, f"Re-parsed PEX/Post-Sim JSON status is not PASS (got {pdata.get('overall') or pdata.get('status')!r})"
-            metrics = pdata.get("metrics")
-            if isinstance(metrics, list):
-                if not metrics:
-                    return False, "PEX/Post-Sim JSON contains empty metrics list"
-                for mr in metrics:
-                    if mr.get("status") != "PASS":
-                        return False, f"PEX/Post-Sim metric '{mr.get('metric')}' status={mr.get('status')!r} != PASS"
-                    pv = mr.get("post")
-                    if pv is None or isinstance(pv, bool) or not isinstance(pv, (int, float)) or not math.isfinite(float(pv)):
-                        return False, f"PEX/Post-Sim metric '{mr.get('metric')}' has non-finite post value {pv!r}"
+        if fp.suffix.lower() != ".json":
+            return False, f"PEX/Post-Sim evidence must be a structured JSON report with measured metrics (got {fp.name})"
+        try:
+            pdata = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return False, f"PEX/Post-Sim JSON unreadable: {exc}"
+        if pdata.get("overall") != "PASS" and pdata.get("status") != "PASS":
+            return False, f"Re-parsed PEX/Post-Sim JSON status is not PASS (got {pdata.get('overall') or pdata.get('status')!r})"
+        metrics = pdata.get("metrics")
+        # STRICT: 'metrics' field MUST exist and be a non-empty list (reject bare {"overall": "PASS"}!)
+        if not isinstance(metrics, list) or len(metrics) == 0:
+            return False, "PEX/Post-Sim JSON missing required non-empty 'metrics' measurements list"
+        measured_names: Set[str] = set()
+        for mr in metrics:
+            if not isinstance(mr, dict) or not str(mr.get("metric", "")).strip():
+                return False, "PEX/Post-Sim JSON contains malformed metric entry"
+            if mr.get("status") != "PASS":
+                return False, f"PEX/Post-Sim metric '{mr.get('metric')}' status={mr.get('status')!r} != PASS"
+            pv = mr.get("post")
+            if pv is None or isinstance(pv, bool) or not isinstance(pv, (int, float)) or not math.isfinite(float(pv)):
+                return False, f"PEX/Post-Sim metric '{mr.get('metric')}' has non-finite post value {pv!r}"
+            measured_names.add(str(mr["metric"]))
+        # Enforce frozen required metrics / corners / temperatures / MC sample count when declared!
+        reqs = postsim_requirements or {}
+        req_m = set(reqs.get("required_metrics", []))
+        if req_m and not req_m.issubset(measured_names):
+            return False, f"PEX/Post-Sim missing required metrics {sorted(req_m - measured_names)}"
+        req_c = set(reqs.get("required_corners", []))
+        if req_c:
+            meas_c = set(pdata.get("corners", []))
+            if not req_c.issubset(meas_c):
+                return False, f"PEX/Post-Sim missing required PVT corners {sorted(req_c - meas_c)}"
+        req_t = set(reqs.get("required_temperatures", []))
+        if req_t:
+            meas_t = set(pdata.get("temperatures", []))
+            if not req_t.issubset(meas_t):
+                return False, f"PEX/Post-Sim missing required temperatures {sorted(req_t - meas_t)}"
+        min_mc = reqs.get("min_mc_samples")
+        if min_mc is not None and int(pdata.get("mc_samples", 0)) < int(min_mc):
+            return False, f"PEX/Post-Sim mc_samples={pdata.get('mc_samples', 0)} < required {min_mc}"
         return True, "ok"
     return False, f"Unknown stage '{stage_key}'"
 
@@ -2280,6 +2373,7 @@ def verify_layout(
     review_signoff_evidence: Optional[Dict[str, Any]] = None,
     require_constraints: bool = False,
     evidence_base_dir: Optional[str | Path] = None,
+    postsim_requirements: Optional[Dict[str, Any]] = None,
 ) -> SignoffReport:
     layout_sha = cell.sha256()
     g1 = check_drc(cell, pdk)
@@ -2317,17 +2411,28 @@ def verify_layout(
     ext: Dict[str, str] = {
         "Foundry DRC (Magic / Calibre)": "NOT RUN",
         "Foundry LVS (Netgen / Calibre)": "NOT RUN",
-        "Foundry ERC / Antenna / CMP Density": "NOT RUN",
+        "Foundry ERC": "NOT RUN",
+        "Foundry Antenna": "NOT RUN",
+        "Foundry CMP Density": "NOT RUN",
         "Distributed PEX + Full-PVT/MC Post-Sim": "NOT RUN",
     }
     ext_invalid = False
     ext_failed = False
     ev_base = Path(evidence_base_dir) if evidence_base_dir else None
     if external_signoff_override:
-        stages = external_signoff_override.get("stages", external_signoff_override)
+        stages = dict(external_signoff_override.get("stages", external_signoff_override))
+        # Backward-compat notice: legacy combined key only maps Antenna if antenna evidence is present, NEVER fakes ERC/Density!
+        if "Foundry ERC / Antenna / CMP Density" in stages:
+            legacy_val = stages["Foundry ERC / Antenna / CMP Density"]
+            if legacy_val == "FAIL":
+                for gk in ("Foundry ERC", "Foundry Antenna", "Foundry CMP Density"):
+                    stages.setdefault(gk, "FAIL")
+            elif legacy_val == "PASS" and "Foundry Antenna" not in stages:
+                stages["Foundry Antenna"] = "PASS"
         evidence = external_signoff_override.get("evidence", {})
         claims_pass = any(stages.get(k) == "PASS" for k in ext)
         bound_sha = external_signoff_override.get("bound_layout_sha256")
+        bound_gds_sha = external_signoff_override.get("bound_gds_sha256")
         if claims_pass and not bound_sha:
             ext_invalid = True
             g6.status = "FAIL"
@@ -2350,25 +2455,44 @@ def verify_layout(
                     f"External signoff ledger bound to SHA {bound_sha[:12]} != current layout SHA {layout_sha[:12]}",
                 )
             )
-        else:
-            bound_gds_sha = external_signoff_override.get("bound_gds_sha256")
-            if bound_gds_sha and hashes.get("gds_sha256") and bound_gds_sha != hashes["gds_sha256"]:
-                ext_invalid = True
-                g6.status = "FAIL"
-                g6.violations.append(
-                    Violation(
-                        "gate6_artifacts",
-                        "STALE_EXTERNAL_SIGNOFF",
-                        "CRITICAL",
-                        f"External signoff ledger bound_gds_sha256 {bound_gds_sha[:12]} != current GDS SHA {hashes['gds_sha256'][:12]}",
-                    )
+        elif claims_pass and hashes.get("gds_sha256") and not bound_gds_sha:
+            # Strict GDS cryptographic binding: when a GDS is presented alongside external PASS claims, bound_gds_sha256 is MANDATORY!
+            ext_invalid = True
+            g6.status = "FAIL"
+            g6.violations.append(
+                Violation(
+                    "gate6_artifacts",
+                    "MISSING_GDS_SIGNOFF_BINDING",
+                    "CRITICAL",
+                    "External signoff claims PASS for a delivered GDS without mandatory bound_gds_sha256 binding!",
                 )
+            )
+        elif bound_gds_sha and hashes.get("gds_sha256") and bound_gds_sha != hashes["gds_sha256"]:
+            ext_invalid = True
+            g6.status = "FAIL"
+            g6.violations.append(
+                Violation(
+                    "gate6_artifacts",
+                    "STALE_EXTERNAL_SIGNOFF",
+                    "CRITICAL",
+                    f"External signoff ledger bound_gds_sha256 {bound_gds_sha[:12]} != current GDS SHA {hashes['gds_sha256'][:12]}",
+                )
+            )
+        else:
             exp_top = external_signoff_override.get("top_cell") or cell.name
+            ps_reqs = postsim_requirements or external_signoff_override.get("postsim_requirements")
             for k in ext:
                 v = stages.get(k)
                 if v in VALID_EXTERNAL_STATES:
                     if v == "PASS":
-                        ok_ev, reason_ev = _validate_stage_evidence(k, evidence, base_dir=ev_base, expected_top_cell=exp_top)
+                        ok_ev, reason_ev = _validate_stage_evidence(
+                            k,
+                            evidence,
+                            base_dir=ev_base,
+                            expected_top_cell=exp_top,
+                            expected_gds_sha256=hashes.get("gds_sha256"),
+                            postsim_requirements=ps_reqs,
+                        )
                         if not ok_ev:
                             ext_invalid = True
                             g6.status = "FAIL"
@@ -2443,10 +2567,9 @@ def verify_layout(
         and ext["Foundry LVS (Netgen / Calibre)"] == "PASS"
     )
     all_ext_ok = all(v == "PASS" for v in ext.values())
-    gds_bound_for_tapeout = bool(hashes.get("gds_sha256")) and (
-        not external_signoff_override
-        or not external_signoff_override.get("bound_gds_sha256")
-        or external_signoff_override.get("bound_gds_sha256") == hashes.get("gds_sha256")
+    gds_bound_for_tapeout = bool(hashes.get("gds_sha256")) and bool(
+        external_signoff_override
+        and external_signoff_override.get("bound_gds_sha256") == hashes.get("gds_sha256")
     )
     all_reviews_ok = (
         g6.status == "PASS"

@@ -224,9 +224,9 @@ procedure(als_verify_inst_term_landing(inst termName x y @optional (tol 0.02))
   )
 )
 
-procedure(als_verify_pcell_readback(inst expectedName @optional (expectedW 0.0) (expectedH 0.0) (expectedTerms nil) (sizeTol 1.50) (strict t))
-  ;; Deep live OA readback: verifies master, evaluated bbox dimensions, and non-empty physical metal shapes for EVERY expected terminal!
-  let((mcv bb bw bh tcnt missingTerms emptyTerms)
+procedure(als_verify_pcell_readback(inst expectedName @optional (expectedW 0.0) (expectedH 0.0) (expectedTerms nil) (absTol 0.25) (relTol 0.10) (strict t))
+  ;; Deep live OA readback: verifies master, tight hybrid bbox envelope max(absTol, relTol*dim), and non-empty physical metal shapes for EVERY expected terminal!
+  let((mcv bb bw bh wTol hTol tcnt missingTerms emptyTerms)
     mcv = inst~>master
     bb = inst~>bBox
     tcnt = if(mcv then length(mcv~>terminals) else 0)
@@ -239,16 +239,18 @@ procedure(als_verify_pcell_readback(inst expectedName @optional (expectedW 0.0) 
     )
     bw = caadr(bb) - caar(bb)
     bh = cadadr(bb) - cadar(bb)
-    when(and(expectedW > 0.0 abs(bw - expectedW) > sizeTol)
+    wTol = max(absTol relTol * expectedW)
+    hTol = max(absTol relTol * expectedH)
+    when(and(expectedW > 0.0 abs(bw - expectedW) > wTol)
       if(strict then
-        error("[ALS][FATAL] Native PCell '%s' live width %.3f differs from IR expected %.3f (> tol %.2f)!" expectedName bw expectedW sizeTol)
+        error("[ALS][FATAL] Native PCell '%s' live width %.3f differs from IR expected %.3f (> hybrid tol %.3f)!" expectedName bw expectedW wTol)
       else
         printf("[ALS][WARN] Native PCell '%s' live width %.3f != %.3f.\n" expectedName bw expectedW)
       )
     )
-    when(and(expectedH > 0.0 abs(bh - expectedH) > sizeTol)
+    when(and(expectedH > 0.0 abs(bh - expectedH) > hTol)
       if(strict then
-        error("[ALS][FATAL] Native PCell '%s' live height %.3f differs from IR expected %.3f (> tol %.2f)!" expectedName bh expectedH sizeTol)
+        error("[ALS][FATAL] Native PCell '%s' live height %.3f differs from IR expected %.3f (> hybrid tol %.3f)!" expectedName bh expectedH hTol)
       else
         printf("[ALS][WARN] Native PCell '%s' live height %.3f != %.3f.\n" expectedName bh expectedH)
       )

@@ -61,36 +61,79 @@ def _classify_cdl_kind(prefix: str, model: str) -> str:
     return prefix.lower()
 
 
-def _topo_key_cdl(kind: str, terms: Dict[str, str]) -> Tuple[Any, ...]:
+_FLAVOR_TOKENS = (
+    "ulvt", "hvt", "lvt", "zvt", "native", "nat",
+    "3v3", "33", "5v", "50", "2v5", "25", "hv", "ldmos", "dd", "ed", "io",
+    "dnw", "rf", "iso",
+)
+_ASYM_SD_TOKENS = {"hv", "ldmos", "dd", "ed"}
+
+
+def _extract_model_flavor(model_name: str, kind_hint: str = "") -> str:
+    """Extract threshold, voltage-class, RF, and isolation flavor tags so nfet != nfet_hvt and 1.8V != 3.3V!"""
+    s = f"{model_name}_{kind_hint}".lower()
+    parts = [p for p in __import__("re").split(r"[^a-z0-9]+", s) if p]
+    tags = set()
+    for tok in _FLAVOR_TOKENS:
+        if tok in parts:
+            tags.add("nat" if tok == "native" else ("33" if tok == "3v3" else ("50" if tok == "5v" else ("25" if tok == "2v5" else tok))))
+    # Also catch glued suffix like n33_ckt / p33_ckt / n50 / n18hv
+    if __import__("re").search(r"[np]33(?:_|$)", s):
+        tags.add("33")
+    if __import__("re").search(r"[np]50(?:_|$)", s):
+        tags.add("50")
+    if __import__("re").search(r"(?:^|_)hv(?:_|$)|ldmos", s):
+        tags.add("hv")
+    return "+".join(sorted(tags))
+
+
+def _topo_key_cdl(
+    kind: str,
+    terms: Dict[str, str],
+    flavor: str,
+    l_key: float,
+    asym_sd: bool = False,
+    strict_cap_pol: bool = False,
+) -> Tuple[Any, ...]:
     if kind in ("nmos", "pmos"):
         d = terms.get("D", "")
         s = terms.get("S", "")
         g = terms.get("G", "")
         b = terms.get("B", "")
-        return (kind, g, b, tuple(sorted((d, s))))
+        ds = (d, s) if asym_sd else tuple(sorted((d, s)))
+        return (kind, flavor, l_key, g, b, ds)
     if kind == "mim_cap":
         t = terms.get("TOP") or terms.get("P1") or ""
         bt = terms.get("BOT") or terms.get("P2") or ""
-        return (kind, tuple(sorted((t, bt))))
+        return (kind, flavor, (t, bt) if strict_cap_pol else tuple(sorted((t, bt))))
     if kind == "resistor":
         p1 = terms.get("PLUS") or terms.get("P1") or ""
         p2 = terms.get("MINUS") or terms.get("P2") or ""
-        return (kind, tuple(sorted((p1, p2))))
-    return (kind, tuple(sorted(terms.values())))
+        return (kind, flavor, tuple(sorted((p1, p2))))
+    return (kind, flavor, tuple(sorted(terms.values())))
 
 
-def _topo_key_ir(kind: str, nets: Dict[str, str]) -> Tuple[Any, ...]:
+def _topo_key_ir(
+    kind: str,
+    nets: Dict[str, str],
+    flavor: str,
+    l_key: float,
+    asym_sd: bool = False,
+    strict_cap_pol: bool = False,
+) -> Tuple[Any, ...]:
     if kind in ("nmos", "pmos"):
         d = nets.get("D", "")
         s = nets.get("S", "")
         g = nets.get("G", "")
         b = nets.get("B", "")
-        return (kind, g, b, tuple(sorted((d, s))))
+        ds = (d, s) if asym_sd else tuple(sorted((d, s)))
+        return (kind, flavor, l_key, g, b, ds)
     if kind == "mim_cap":
-        return (kind, tuple(sorted((nets.get("TOP", ""), nets.get("BOT", "")))))
+        t, bt = nets.get("TOP", ""), nets.get("BOT", "")
+        return (kind, flavor, (t, bt) if strict_cap_pol else tuple(sorted((t, bt))))
     if kind == "resistor":
-        return (kind, tuple(sorted((nets.get("PLUS", ""), nets.get("MINUS", "")))))
-    return (kind, tuple(sorted(nets.values())))
+        return (kind, flavor, tuple(sorted((nets.get("PLUS", ""), nets.get("MINUS", "")))))
+    return (kind, flavor, tuple(sorted(nets.values())))
 
 
 def verify_project(
@@ -139,50 +182,61 @@ def verify_project(
     if ir_ports != cdl_ports:
         errors.append(f"SCHEMATIC_IR_PORT_MISMATCH: IR ports {ir_ports} != CDL ports {cdl_ports}")
 
-    # Group active devices by canonical electrical terminal topology & compare effective dimensions!
+    # Group active devices by (kind, model_flavor, exact L, electrical terminals) -> prevents model-flavor swap AND mixed-L W/L cheating!
+    model_map = {str(k).lower(): str(v).lower() for k, v in intent.get("model_map", {}).items()}
+    asym_models = {str(m).lower() for m in intent.get("asymmetric_sd_models", [])}
+    strict_cap_pol = bool(intent.get("strict_cap_polarity", False))
+
     cdl_groups: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
-        lambda: {"count": 0, "weff_um": 0.0, "l_vals": set(), "area_um2": 0.0, "squares": 0.0}
+        lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "squares": 0.0, "models": set()}
     )
     for d in circuit.devices:
         if len(set(d.terminals.values())) <= 1:
             continue
         k = _classify_cdl_kind(d.prefix, d.model)
-        tkey = _topo_key_cdl(k, d.terminals)
-        g = cdl_groups[tkey]
+        m_low = d.model.lower()
+        mapped_m = model_map.get(m_low, m_low)
+        flavor = _extract_model_flavor(mapped_m)
+        asym_sd = (m_low in asym_models) or bool(set(flavor.split("+")) & _ASYM_SD_TOKENS)
         m_val = float(d.params.get("m", 1.0))
         nf_val = float(d.params.get("nf", 1.0))
         w_um = float(d.params.get("w", d.params.get("wr", 0.0))) * 1e6
         l_um = float(d.params.get("l", d.params.get("lr", 0.0))) * 1e6
+        l_key = round(l_um, 4) if (k in ("nmos", "pmos") and l_um > 0) else 0.0
+        tkey = _topo_key_cdl(k, d.terminals, flavor, l_key, asym_sd=asym_sd, strict_cap_pol=strict_cap_pol)
+        g = cdl_groups[tkey]
         g["count"] += 1
+        g["models"].add(mapped_m)
         if k in ("nmos", "pmos"):
             g["weff_um"] += w_um * nf_val * m_val
-            if l_um > 0:
-                g["l_vals"].add(round(l_um, 4))
         elif k == "mim_cap":
             g["area_um2"] += w_um * l_um * m_val
         elif k == "resistor" and w_um > 0 and l_um > 0:
             g["squares"] += (l_um / w_um) * m_val
 
     ir_groups: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
-        lambda: {"count": 0, "weff_um": 0.0, "l_vals": set(), "area_um2": 0.0, "squares": 0.0}
+        lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "squares": 0.0, "models": set()}
     )
     for dev in cell.devices:
         if dev.is_dummy:
             continue
-        k = dev.kind.replace("dummy_", "")
-        if k == "res":
-            k = "resistor"
-        tkey = _topo_key_ir(k, dev.nets)
-        g = ir_groups[tkey]
+        raw_k = dev.kind.replace("dummy_", "")
+        k = "resistor" if raw_k == "res" else ("nmos" if raw_k.endswith("nmos") else ("pmos" if raw_k.endswith("pmos") else raw_k))
+        dspec_ir = pdk.devices.get(raw_k, pdk.devices.get(k, {}))
+        ir_model = str(dev.params.get("model") or dspec_ir.get("virtuoso_cell", raw_k)).lower()
+        flavor = _extract_model_flavor(ir_model, kind_hint=raw_k)
+        asym_sd = (ir_model in asym_models) or bool(set(flavor.split("+")) & _ASYM_SD_TOKENS)
         m_val = float(dev.params.get("m", 1.0))
+        lv = float(dev.params.get("l_um", 0.0))
+        l_key = round(lv, 4) if (k in ("nmos", "pmos") and lv > 0) else 0.0
+        tkey = _topo_key_ir(k, dev.nets, flavor, l_key, asym_sd=asym_sd, strict_cap_pol=strict_cap_pol)
+        g = ir_groups[tkey]
         g["count"] += 1
+        g["models"].add(ir_model)
         if k in ("nmos", "pmos"):
             fw = float(dev.params.get("fw_um", 0.0))
             nf = float(dev.params.get("nf", 1.0))
-            lv = float(dev.params.get("l_um", 0.0))
             g["weff_um"] += fw * nf * m_val
-            if lv > 0:
-                g["l_vals"].add(round(lv, 4))
         elif k == "mim_cap":
             wu = float(dev.params.get("w_um", 0.0))
             lu = float(dev.params.get("l_um", 0.0))
@@ -198,17 +252,17 @@ def verify_project(
         cg = cdl_groups.get(tkey)
         ig = ir_groups.get(tkey)
         if cg is None or ig is None:
-            errors.append(f"SCHEMATIC_IR_TOPOLOGY_MISMATCH: electrical branch {tkey} missing in {'CDL' if cg is None else 'Layout IR'}")
+            errors.append(
+                f"SCHEMATIC_IR_MODEL_OR_TOPOLOGY_MISMATCH: branch (kind,flavor,L,nets)={tkey} missing in {'CDL' if cg is None else 'Layout IR'}"
+            )
             continue
         kind = tkey[0]
+        if model_map and not (cg["models"] & ig["models"]):
+            errors.append(f"SCHEMATIC_IR_MODEL_MISMATCH({tkey}): CDL mapped models {sorted(cg['models'])} != IR models {sorted(ig['models'])}")
         if kind in ("nmos", "pmos"):
             if cg["weff_um"] > 0 and abs(ig["weff_um"] - cg["weff_um"]) / cg["weff_um"] > 0.01:
                 errors.append(
                     f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR W_eff={ig['weff_um']:.3f}um != CDL W_eff={cg['weff_um']:.3f}um"
-                )
-            if cg["l_vals"] and ig["l_vals"] != cg["l_vals"]:
-                errors.append(
-                    f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR L={sorted(ig['l_vals'])}um != CDL L={sorted(cg['l_vals'])}um"
                 )
         elif kind == "mim_cap":
             if cg["area_um2"] > 0 and abs(ig["area_um2"] - cg["area_um2"]) / cg["area_um2"] > 0.01:
@@ -284,10 +338,11 @@ def verify_project(
         review_signoff_evidence=rev_data,
         require_constraints=(mode == "engineering"),
         evidence_base_dir=ext_path.parent if ext_path else None,
+        postsim_requirements=intent.get("postsim_requirements"),
     )
     g6_codes = {v.code for v in rep.gates["gate6_artifacts"].violations}
-    if "STALE_EXTERNAL_SIGNOFF" in g6_codes:
-        stale_flags.append("STALE_EXTERNAL_SIGNOFF")
+    if "STALE_EXTERNAL_SIGNOFF" in g6_codes or "MISSING_GDS_SIGNOFF_BINDING" in g6_codes:
+        stale_flags.append("STALE_OR_UNBOUND_EXTERNAL_SIGNOFF")
     if "EXTERNAL_SIGNOFF_FAILED" in g6_codes:
         ext_tool_failures.append("EXTERNAL_SIGNOFF_FAILED")
     if rep.verification_level == "FAIL":

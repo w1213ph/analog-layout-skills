@@ -42,6 +42,11 @@ def main() -> int:
     p_led.add_argument("--drc-sum", default=None, help="Calibre DRC summary (.sum)")
     p_led.add_argument("--lvs-rep", default=None, help="Calibre LVS report (.rep)")
     p_led.add_argument("--ant-sum", default=None, help="Calibre Antenna summary (.sum)")
+    p_led.add_argument("--erc-sum", default=None, help="Calibre ERC summary (.sum)")
+    p_led.add_argument("--density-sum", default=None, help="Calibre CMP Density summary (.sum)")
+    p_led.add_argument("--gds", default=None, help="Delivered GDSII path to cryptographically bind (bound_gds_sha256)")
+    p_led.add_argument("--cdl", default=None, help="Authoritative CDL path to bind (bound_cdl_sha256)")
+    p_led.add_argument("--postsim-json", default=None, help="Structured post-sim JSON report with metrics")
     p_led.add_argument("--pex-status", default="NOT RUN", help="PEX + Post-Sim status (PASS|FAIL|NOT RUN|BLOCKED)")
     p_led.add_argument("--strict-chip-border", action="store_true", help="Require chip-level BORDER sealring rules = 0 too")
     p_led.add_argument("--out", required=True, help="Output external_signoff.json path")
@@ -62,7 +67,12 @@ def main() -> int:
             drc_summary_path=args.drc_sum,
             lvs_report_path=args.lvs_rep,
             antenna_summary_path=args.ant_sum,
+            erc_summary_path=args.erc_sum,
+            density_summary_path=args.density_sum,
             pex_postsim_status=args.pex_status,
+            pex_postsim_report_path=args.postsim_json,
+            gds_path=args.gds,
+            cdl_path=args.cdl,
             allow_module_drc_ignoring_chip_border=not args.strict_chip_border,
             out_path=args.out,
         )

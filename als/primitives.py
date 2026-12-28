@@ -237,13 +237,29 @@ def add_mos_unit(
         gx1 = pdk.snap(gx0 + l_um)
         cell.add_rect("POLY", gx0, poly_y0, gx1, poly_y1, net=net_g, role="device")
 
-    # Continuous gate landing bar(s) on POLY + LI1 + M1
-    gbar_x0 = pdk.snap(min(first_gx0, 0.5 * (diff_x0 + diff_x1) - 0.32))
-    gbar_x1 = pdk.snap(max(last_gx1, 0.5 * (diff_x0 + diff_x1) + 0.32))
+    # Continuous gate landing bar(s) on POLY + LI1 + M1 with exact DRC enclosure for 2-cut (or max fitting) LICON array
+    licon_fp2 = pdk.via_footprint("LICON", 1, 2)
+    req_gbar_w = pdk.snap_up(max(licon_fp2[0], licon_fp2[2], 0.64) + 0.04)
+    if _pdk_has_distinct_li1(pdk):
+        mcon_fp2 = pdk.via_footprint("MCON", 1, 2)
+        req_gbar_w = pdk.snap_up(max(req_gbar_w, mcon_fp2[0], mcon_fp2[2]) + 0.04)
+    diff_cx = 0.5 * (diff_x0 + diff_x1)
+    gbar_x0 = pdk.snap(min(first_gx0, diff_cx - 0.5 * req_gbar_w))
+    gbar_x1 = pdk.snap(max(last_gx1, diff_cx + 0.5 * req_gbar_w))
     gbar_x0 = max(diff_x0, gbar_x0)
     gbar_x1 = min(diff_x1, gbar_x1)
-    licon_pitch = pdk.via("LICON")["cut_size_um"] + pdk.via("LICON")["cut_spacing_um"]
-    g_cols = min(6, max(2, int((gbar_x1 - gbar_x0 - 0.16) / licon_pitch)))
+    gbar_w = gbar_x1 - gbar_x0
+    g_cols = 1
+    for cand_c in range(2, 7):
+        fp_l = pdk.via_footprint("LICON", 1, cand_c)
+        need_w = max(fp_l[0], fp_l[2])
+        if _pdk_has_distinct_li1(pdk):
+            fp_m = pdk.via_footprint("MCON", 1, cand_c)
+            need_w = max(need_w, fp_m[0], fp_m[2])
+        if need_w <= gbar_w + 1e-6:
+            g_cols = cand_c
+        else:
+            break
     g_cx = pdk.snap(0.5 * (gbar_x0 + gbar_x1))
 
     gate_term_bb = _draw_gate_contacts_helper(cell, pdk, gbar_x0, gbar_x1, gate_bar_y0, gate_bar_y1, g_cx, g_cols, net_g)
@@ -1265,15 +1281,15 @@ def place_binary_cap_array(
                 if end_idx > c_idx:
                     cell.add_rect(bot_lyr, row_u[c_idx].x0, row_u[c_idx].y0, row_u[end_idx].x1, pdk.snap(row_u[c_idx].y0 + w_bot_tie), net=bnet, role="mim_route")
                 c_idx = end_idx + 1
-        _connect_row_boundary_wraps(bot_lyr, "BOT", w_bot_tie, 0.0, skip_dummies=True)
-        # Tie outer DUM_BOT, DUM_TOP, and any right-end DUM_PAD cells together via a dedicated clean right-side return bus!
-        dum_rows = sorted({ry for ry in range(total_rows) if units[ry * ncols + ncols - 1].is_dummy})
-        if len(dum_rows) >= 2:
+        _connect_row_boundary_wraps(bot_lyr, "BOT", w_bot_tie, 0.0, skip_dummies=False)
+        # Tie EVERY row whose rightmost unit carries minus_net on BOT (covers DUM_BOT, DUM_TOP, DUM_PAD, AND active FIX_* edge units!)
+        minus_rows = sorted({ry for ry in range(total_rows) if units[ry * ncols + ncols - 1].nets["BOT"] == minus_net})
+        if len(minus_rows) >= 2:
             x_ret = pdk.snap_up(arr_x1 + sp_bot + 0.15)
-            y_ret0 = units[dum_rows[0] * ncols + ncols - 1].y0
-            y_ret1 = pdk.snap(units[dum_rows[-1] * ncols + ncols - 1].y0 + w_bot_tie)
+            y_ret0 = units[minus_rows[0] * ncols + ncols - 1].y0
+            y_ret1 = pdk.snap(units[minus_rows[-1] * ncols + ncols - 1].y0 + w_bot_tie)
             cell.add_rect(bot_lyr, x_ret, y_ret0, pdk.snap(x_ret + w_bot_tie), y_ret1, net=minus_net, role="mim_route")
-            for ry in dum_rows:
+            for ry in minus_rows:
                 ru = units[ry * ncols + ncols - 1]
                 cell.add_rect(bot_lyr, pdk.snap(ru.x1 - 0.10), ru.y0, pdk.snap(x_ret + w_bot_tie), pdk.snap(ru.y0 + w_bot_tie), net=minus_net, role="mim_route")
             arr_x1 = max(arr_x1, pdk.snap(x_ret + w_bot_tie))
