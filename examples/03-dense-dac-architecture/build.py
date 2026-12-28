@@ -43,7 +43,7 @@ def build_dense_dac_arch(pdk_path: Path | None = None) -> LayoutCell:
         name="sky130_dense_mixed_signal_dac",
         pdk_name=pdk.name,
         description="High-density mixed-signal segmented DAC reference architecture: seamless dummy-filled resistor array (left), shielded golden analog spine (center), compact 2D ABBA analog core with 3D MIM decoupling (bottom-right), and triple-moat isolated digital decoder wing (top-right).",
-        expected_ports=["VOUT_P", "VOUT_N", "VREF", "CLK_DIG", "AVDD", "AGND", "DVDD", "DVSS"],
+        expected_ports=["VOUT_P", "VOUT_N", "VREF", "CLK_DIG", "DIG_Q0", "DIG_Q1", "DIG_Q2", "DIG_Q3", "AVDD", "AGND", "DVDD", "DVSS"],
         power_nets=["AVDD", "AGND", "DVDD", "DVSS"],
         critical_signal_nets=["VOUT_P", "VOUT_N", "VREF"],
         metadata={
@@ -268,11 +268,18 @@ def build_dense_dac_arch(pdk_path: Path | None = None) -> LayoutCell:
         gx = pdk.snap(0.5 * (d.terminals["G"][0] + d.terminals["G"][2]))
         add_via_stack(cell, pdk, "M1", "M2", gx, clk_y, net="CLK_DIG", role="signal", min_cuts=2)
 
-    # Physically strap ALL digital switch sources (DVSS) cleanly down into the inner PSUB guard ring (DVSS)!
-    for d in dig_devs:
+    # Physically strap ALL digital switch sources (DVSS) cleanly down into the inner PSUB guard ring (DVSS),
+    # and bring every digital switch drain (DIG_Q0..DIG_Q3) cleanly up to M2 output pins!
+    for idx, d in enumerate(dig_devs):
         sx0, sy0, sx1, sy1 = d.terminals["S"]
         add_wire_v(cell, pdk, "M1", pdk.snap(sx0 + 0.15), pdk.snap(moat_ib.y0 - 0.35), pdk.snap(sy0 + 0.12), 0.30, net="DVSS", role="device")
         add_wire_v(cell, pdk, "M1", pdk.snap(sx1 - 0.15), pdk.snap(moat_ib.y0 - 0.35), pdk.snap(sy0 + 0.12), 0.30, net="DVSS", role="device")
+        dx0, dy0, dx1, dy1 = d.terminals["D"]
+        dcx = pdk.snap(0.5 * (dx0 + dx1))
+        dcy = pdk.snap(0.5 * (dy0 + dy1))
+        qnet = f"DIG_Q{idx}"
+        add_via_stack(cell, pdk, "M1", "M2", dcx, dcy, net=qnet, role="signal", min_cuts=2)
+        cell.add_pin(qnet, "M2", pdk.snap(dcx - 0.25), pdk.snap(dcy - 0.25), pdk.snap(dcx + 0.25), pdk.snap(dcy + 0.25), direction="output")
 
     # Separated Digital Power Rails:
     # - DVDD lands on OUTER NW guard ring top bar (`moat_ob.y1 - 0.38`)

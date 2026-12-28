@@ -67,18 +67,38 @@ class TestAntiBombGates(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             svg_p = Path(tmp) / "preview.svg"
             render_svg(cell, self.pdk, svg_p)
-            # Tier 2: Foundry DRC + LVS PASS -> PHYSICAL_VERIFICATION_PASS
-            ext_drc_lvs = {
+            import hashlib
+            prev_sha = hashlib.sha256(svg_p.read_bytes()).hexdigest()
+            fake_sha = "a" * 64
+
+            # Bare manual PASS without cryptographic evidence MUST BE REJECTED!
+            forged = {
                 "bound_layout_sha256": cell.sha256(),
                 "stages": {
                     "Foundry DRC (Magic / Calibre)": "PASS",
                     "Foundry LVS (Netgen / Calibre)": "PASS",
                 },
             }
+            rep_forged = verify_layout(cell, self.pdk, visual_preview_path=str(svg_p), external_signoff_override=forged)
+            self.assertEqual(rep_forged.verification_level, "FAIL")
+            self.assertIn("UNSUPPORTED_SIGNOFF_CLAIM", {v.code for v in rep_forged.gates["gate6_artifacts"].violations})
+
+            # Tier 2: Cryptographically evidenced Foundry DRC + LVS PASS -> PHYSICAL_VERIFICATION_PASS
+            ext_drc_lvs = {
+                "bound_layout_sha256": cell.sha256(),
+                "stages": {
+                    "Foundry DRC (Magic / Calibre)": "PASS",
+                    "Foundry LVS (Netgen / Calibre)": "PASS",
+                },
+                "evidence": {
+                    "calibre_drc": {"file": "drc.sum", "sha256": fake_sha, "executed_rules": 100, "module_clean": True},
+                    "calibre_lvs": {"file": "lvs.rep", "sha256": fake_sha, "clean": True},
+                },
+            }
             rep2 = verify_layout(cell, self.pdk, visual_preview_path=str(svg_p), external_signoff_override=ext_drc_lvs)
             self.assertEqual(rep2.verification_level, "PHYSICAL_VERIFICATION_PASS")
 
-            # Tier 3: All external stages + visual review + human approval PASS -> TAPEOUT_READY
+            # Tier 3: All external stages + bound cryptographic evidence + bound reviewer records -> TAPEOUT_READY
             ext_all = {
                 "bound_layout_sha256": cell.sha256(),
                 "stages": {
@@ -86,6 +106,16 @@ class TestAntiBombGates(unittest.TestCase):
                     "Foundry LVS (Netgen / Calibre)": "PASS",
                     "Foundry ERC / Antenna / CMP Density": "PASS",
                     "Distributed PEX + Full-PVT/MC Post-Sim": "PASS",
+                },
+                "evidence": {
+                    "calibre_drc": {"file": "drc.sum", "sha256": fake_sha, "executed_rules": 100, "module_clean": True},
+                    "calibre_lvs": {"file": "lvs.rep", "sha256": fake_sha, "clean": True},
+                    "calibre_antenna": {"file": "ant.sum", "sha256": fake_sha, "full_chip_clean": True},
+                    "pex_postsim": {"file": "postsim.json", "sha256": fake_sha, "status": "PASS"},
+                },
+                "signoff_approvals": {
+                    "visual_review": {"reviewer": "lead_eng", "timestamp": "2026-12-28T10:00Z", "bound_layout_sha256": cell.sha256(), "preview_sha256": prev_sha, "status": "PASS"},
+                    "human_approval": {"reviewer": "pi_signoff", "timestamp": "2026-12-28T10:05Z", "bound_layout_sha256": cell.sha256(), "preview_sha256": prev_sha, "status": "PASS"},
                 },
             }
             rep3 = verify_layout(
@@ -99,7 +129,7 @@ class TestAntiBombGates(unittest.TestCase):
             self.assertEqual(rep3.verification_level, "TAPEOUT_READY")
 
             # Stale external signoff bound to wrong SHA must FAIL!
-            ext_stale = {"bound_layout_sha256": "deadbeef" * 8, "stages": ext_all["stages"]}
+            ext_stale = {"bound_layout_sha256": "deadbeef" * 8, "stages": ext_all["stages"], "evidence": ext_all["evidence"]}
             rep_stale = verify_layout(cell, self.pdk, visual_preview_path=str(svg_p), external_signoff_override=ext_stale)
             self.assertEqual(rep_stale.verification_level, "FAIL")
             codes = {v.code for v in rep_stale.gates["gate6_artifacts"].violations}

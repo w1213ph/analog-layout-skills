@@ -32,14 +32,19 @@ _AREF = 0x0B00
 _TEXT = 0x0C00
 _LAYER = 0x0D02
 _DATATYPE = 0x0E02
+_WIDTH = 0x0F03
 _XY = 0x1003
 _ENDEL = 0x1100
 _SNAME = 0x1206
 _COLROW = 0x1302
 _STRANS = 0x1A01
+_MAG = 0x1B05
 _ANGLE = 0x1C05
+_PATHTYPE = 0x2102
 _BOX = 0x2D00
 _BOXTYPE = 0x2E02
+_BGNEXTN = 0x3003
+_ENDEXTN = 0x3103
 
 
 def _gds_real8(b: bytes) -> float:
@@ -50,7 +55,7 @@ def _gds_real8(b: bytes) -> float:
 
 
 def _read_gds_structures(path: str | Path) -> Dict[str, Any]:
-    """Pure-Python binary GDSII parser extracting DBU, per-cell polygons (in DBU), and SREF/AREF instances."""
+    """Pure-Python binary GDSII parser extracting DBU, per-cell BOUNDARY/BOX/PATH shapes (incl. WIDTH/PATHTYPE), and SREF/AREF."""
     p = Path(path)
     raw = p.read_bytes()
     sha = hashlib.sha256(raw).hexdigest()
@@ -63,11 +68,17 @@ def _read_gds_structures(path: str | Path) -> Dict[str, Any]:
     elem_kind: Optional[str] = None
     elem_layer = 0
     elem_dtype = 0
+    elem_width = 0
+    elem_pathtype = 0
+    elem_bgnextn = 0
+    elem_endextn = 0
     elem_xy: List[Tuple[int, int]] = []
     elem_sname = ""
     elem_strans = 0
+    elem_mag = 1.0
     elem_angle = 0.0
     elem_colrow = (1, 1)
+    unsupported: List[str] = []
 
     while pos + 4 <= n:
         rlen, rtype = struct.unpack(">HH", raw[pos : pos + 4])
@@ -77,7 +88,7 @@ def _read_gds_structures(path: str | Path) -> Dict[str, Any]:
         pos += rlen
 
         if rtype == _UNITS and len(payload) == 16:
-            user_unit = _gds_real8(payload[0:8])
+            _user_unit = _gds_real8(payload[0:8])
             dbu_m = _gds_real8(payload[8:16])
             dbu_um = round(dbu_m * 1e6, 12)
         elif rtype == _BGNSTR:
@@ -96,15 +107,26 @@ def _read_gds_structures(path: str | Path) -> Dict[str, Any]:
                 _AREF: "AREF",
                 _TEXT: "TEXT",
             }[rtype]
-            elem_layer, elem_dtype, elem_xy, elem_sname, elem_strans, elem_angle, elem_colrow = 0, 0, [], "", 0, 0.0, (1, 1)
+            elem_layer, elem_dtype, elem_width, elem_pathtype, elem_bgnextn, elem_endextn = 0, 0, 0, 0, 0, 0
+            elem_xy, elem_sname, elem_strans, elem_mag, elem_angle, elem_colrow = [], "", 0, 1.0, 0.0, (1, 1)
         elif rtype == _LAYER and len(payload) == 2:
             elem_layer = struct.unpack(">h", payload)[0]
         elif rtype in (_DATATYPE, _BOXTYPE) and len(payload) == 2:
             elem_dtype = struct.unpack(">h", payload)[0]
+        elif rtype == _WIDTH and len(payload) == 4:
+            elem_width = struct.unpack(">i", payload)[0]
+        elif rtype == _PATHTYPE and len(payload) == 2:
+            elem_pathtype = struct.unpack(">h", payload)[0]
+        elif rtype == _BGNEXTN and len(payload) == 4:
+            elem_bgnextn = struct.unpack(">i", payload)[0]
+        elif rtype == _ENDEXTN and len(payload) == 4:
+            elem_endextn = struct.unpack(">i", payload)[0]
         elif rtype == _SNAME:
             elem_sname = payload.rstrip(b"\x00").decode("ascii", errors="replace")
         elif rtype == _STRANS and len(payload) == 2:
             elem_strans = struct.unpack(">H", payload)[0]
+        elif rtype == _MAG and len(payload) == 8:
+            elem_mag = _gds_real8(payload)
         elif rtype == _ANGLE and len(payload) == 8:
             elem_angle = _gds_real8(payload)
         elif rtype == _COLROW and len(payload) == 4:
@@ -115,8 +137,21 @@ def _read_gds_structures(path: str | Path) -> Dict[str, Any]:
             elem_xy = [(ints[2 * i], ints[2 * i + 1]) for i in range(cnt)]
         elif rtype == _ENDEL and cur_cell is not None and elem_kind is not None:
             if elem_kind in ("BOUNDARY", "BOX", "PATH") and elem_xy:
-                cur_cell["polys"][f"{elem_layer}/{elem_dtype}"].append(tuple(elem_xy))
+                cur_cell["polys"][f"{elem_layer}/{elem_dtype}"].append(
+                    {
+                        "kind": elem_kind,
+                        "pts": tuple(elem_xy),
+                        "width": elem_width,
+                        "pathtype": elem_pathtype,
+                        "bgnextn": elem_bgnextn,
+                        "endextn": elem_endextn,
+                    }
+                )
             elif elem_kind in ("SREF", "AREF") and elem_sname and elem_xy:
+                if abs(elem_mag - 1.0) > 1e-6:
+                    unsupported.append(f"NON_UNIT_MAG({elem_sname}: mag={elem_mag})")
+                if abs(elem_angle - round(elem_angle / 90.0) * 90.0) > 1e-4:
+                    unsupported.append(f"NON_ORTHOGONAL_ANGLE({elem_sname}: angle={elem_angle})")
                 mirror_x = bool(elem_strans & 0x8000)
                 ang = int(round(elem_angle)) % 360
                 orient_map = {
@@ -136,62 +171,92 @@ def _read_gds_structures(path: str | Path) -> Dict[str, Any]:
                             cur_cell["refs"].append({"sname": elem_sname, "x": x0 + c * dx, "y": y0 + r * dy, "orient": orient})
             elem_kind = None
 
-    return {"file": p.name, "sha256": sha, "dbu_um": dbu_um, "cells": cells}
+    return {"file": p.name, "sha256": sha, "dbu_um": dbu_um, "cells": cells, "unsupported": unsupported}
+
+
+_ORIENT_MAT: Dict[str, Tuple[int, int, int, int]] = {
+    "R0": (1, 0, 0, 1),
+    "R90": (0, -1, 1, 0),
+    "R180": (-1, 0, 0, -1),
+    "R270": (0, 1, -1, 0),
+    "MX": (1, 0, 0, -1),
+    "MY": (-1, 0, 0, 1),
+    "MXR90": (0, 1, 1, 0),
+    "MYR90": (0, -1, -1, 0),
+}
+_MAT_ORIENT: Dict[Tuple[int, int, int, int], str] = {v: k for k, v in _ORIENT_MAT.items()}
+
+
+def _compose_orient(outer: str, inner: str) -> str:
+    a, b, c, d = _ORIENT_MAT.get(outer, (1, 0, 0, 1))
+    e, f, g, h = _ORIENT_MAT.get(inner, (1, 0, 0, 1))
+    prod = (a * e + b * g, a * f + b * h, c * e + d * g, c * f + d * h)
+    return _MAT_ORIENT.get(prod, outer)
 
 
 def _transform_pts(pts: Sequence[Tuple[int, int]], dx: int, dy: int, orient: str) -> Tuple[Tuple[int, int], ...]:
-    out = []
-    for x, y in pts:
-        if orient == "R0":
-            tx, ty = x, y
-        elif orient == "MY":
-            tx, ty = -x, y
-        elif orient == "MX":
-            tx, ty = x, -y
-        elif orient == "R180":
-            tx, ty = -x, -y
-        elif orient == "R90":
-            tx, ty = -y, x
-        elif orient == "R270":
-            tx, ty = y, -x
-        elif orient == "MXR90":
-            tx, ty = y, x
-        elif orient == "MYR90":
-            tx, ty = -y, -x
-        else:
-            tx, ty = x, y
-        out.append((tx + dx, ty + dy))
-    return tuple(out)
+    a, b, c, d = _ORIENT_MAT.get(orient, (1, 0, 0, 1))
+    return tuple((a * x + b * y + dx, c * x + d * y + dy) for x, y in pts)
 
 
-def _flatten_cell_polys(cells: Dict[str, Any], top_name: str) -> Dict[str, List[Tuple[Tuple[int, int], ...]]]:
+def _flatten_cell_polys(cells: Dict[str, Any], top_name: str) -> Dict[str, List[Dict[str, Any]]]:
     if top_name not in cells:
         raise ValueError(f"Top cell '{top_name}' not found in GDS (available: {sorted(cells.keys())})")
-    flat: Dict[str, List[Tuple[Tuple[int, int], ...]]] = defaultdict(list)
+    flat: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
 
     def _rec(cname: str, dx: int, dy: int, orient: str, depth: int) -> None:
         if depth > 64 or cname not in cells:
             return
         c = cells[cname]
-        for lkey, plist in c["polys"].items():
-            for pts in plist:
-                flat[lkey].append(_transform_pts(pts, dx, dy, orient))
+        for lkey, slist in c["polys"].items():
+            for sh in slist:
+                flat[lkey].append(
+                    {
+                        "kind": sh["kind"],
+                        "pts": _transform_pts(sh["pts"], dx, dy, orient),
+                        "width": sh["width"],
+                        "pathtype": sh["pathtype"],
+                        "bgnextn": sh["bgnextn"],
+                        "endextn": sh["endextn"],
+                    }
+                )
         for ref in c["refs"]:
-            # Simple translation compose for standard orthogonal refs
             rx, ry = _transform_pts([(ref["x"], ref["y"])], dx, dy, orient)[0]
-            _rec(ref["sname"], rx, ry, ref["orient"] if orient == "R0" else orient, depth + 1)
+            _rec(ref["sname"], rx, ry, _compose_orient(orient, ref["orient"]), depth + 1)
 
     _rec(top_name, 0, 0, "R0", 0)
     return flat
 
 
-def _poly_bbox(pts: Sequence[Tuple[int, int]]) -> Tuple[int, int, int, int]:
+def _shape_bbox(sh: Dict[str, Any]) -> Tuple[int, int, int, int]:
+    pts = sh["pts"]
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
-    return (min(xs), min(ys), max(xs), max(ys))
+    x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+    if sh["kind"] == "PATH":
+        hw = abs(int(sh["width"])) // 2
+        ext = max(
+            hw if sh["pathtype"] in (1, 2) else 0,
+            abs(int(sh["bgnextn"])),
+            abs(int(sh["endextn"])),
+        )
+        pad = max(hw, ext)
+        return (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+    return (x0, y0, x1, y1)
 
 
-def _poly_area_dbu2(pts: Sequence[Tuple[int, int]]) -> float:
+def _shape_area_dbu2(sh: Dict[str, Any]) -> float:
+    pts = sh["pts"]
+    if sh["kind"] == "PATH":
+        w = abs(int(sh["width"]))
+        if w <= 0 or len(pts) < 2:
+            return 0.0
+        length = sum(math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1))
+        if sh["pathtype"] in (1, 2):
+            length += w
+        elif sh["pathtype"] == 4:
+            length += max(0, int(sh["bgnextn"])) + max(0, int(sh["endextn"]))
+        return length * w
     area2 = 0
     for i in range(len(pts)):
         x1, y1 = pts[i]
@@ -200,17 +265,76 @@ def _poly_area_dbu2(pts: Sequence[Tuple[int, int]]) -> float:
     return abs(area2) * 0.5
 
 
-def _canon_poly(pts: Sequence[Tuple[int, int]]) -> Tuple[Tuple[int, int], ...]:
-    # Strip duplicate closing vertex and normalize rotation/order for exact polygon diff
+def _canon_shape_sig(sh: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Canonical signature for BOUNDARY/BOX (vertex ring) and PATH (centerline + WIDTH + PATHTYPE + EXTN)."""
+    pts = sh["pts"]
+    if sh["kind"] == "PATH":
+        p_fwd = tuple(pts)
+        p_rev = tuple(reversed(pts))
+        if p_rev < p_fwd:
+            canon_pts = p_rev
+            bext, eext = int(sh["endextn"]), int(sh["bgnextn"])
+        else:
+            canon_pts = p_fwd
+            bext, eext = int(sh["bgnextn"]), int(sh["endextn"])
+        return ("PATH", int(sh["width"]), int(sh["pathtype"]), bext, eext, canon_pts)
     ring = list(pts[:-1]) if (len(pts) >= 2 and pts[0] == pts[-1]) else list(pts)
     if not ring:
-        return ()
+        return ("POLY", ())
     min_i = min(range(len(ring)), key=lambda i: ring[i])
     rot = tuple(ring[min_i:] + ring[:min_i])
     rev_ring = list(reversed(ring))
     min_r = min(range(len(rev_ring)), key=lambda i: rev_ring[i])
     rot_rev = tuple(rev_ring[min_r:] + rev_ring[:min_r])
-    return min(rot, rot_rev)
+    return ("POLY", min(rot, rot_rev))
+
+
+def _try_klayout_layer_xor(
+    old_gds: str | Path,
+    new_gds: str | Path,
+    old_top: str,
+    new_top: str,
+    all_layers: Sequence[str],
+    wins: Optional[Dict[str, Optional[List[Tuple[int, int, int, int]]]]],
+) -> Optional[Dict[str, Any]]:
+    """Use exact KLayout boolean Region XOR when klayout.db is installed."""
+    try:
+        import klayout.db as kdb  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    l_old, l_new = kdb.Layout(), kdb.Layout()
+    l_old.read(str(old_gds))
+    l_new.read(str(new_gds))
+    c_old = l_old.cell(old_top)
+    c_new = l_new.cell(new_top)
+    if c_old is None or c_new is None:
+        return None
+    out: Dict[str, Any] = {}
+    for lyr in all_layers:
+        gl, gd = (int(x) for x in lyr.split("/"))
+        li_o = l_old.find_layer(gl, gd)
+        li_n = l_new.find_layer(gl, gd)
+        reg_o = kdb.Region(c_old.begin_shapes_rec(li_o)) if li_o is not None else kdb.Region()
+        reg_n = kdb.Region(c_new.begin_shapes_rec(li_n)) if li_n is not None else kdb.Region()
+        xor_reg = reg_o ^ reg_n
+        outside_cnt = 0
+        first_out_bb = None
+        if not xor_reg.is_empty() and wins is not None and lyr in wins and wins[lyr] is not None:
+            allow_reg = kdb.Region()
+            for x0, y0, x1, y1 in wins[lyr]:  # type: ignore[union-attr]
+                allow_reg.insert(kdb.Box(x0, y0, x1, y1))
+            out_reg = xor_reg - allow_reg
+            outside_cnt = out_reg.count()
+            if outside_cnt > 0:
+                bb = out_reg.bbox()
+                first_out_bb = (bb.left, bb.bottom, bb.right, bb.top)
+        out[lyr] = {
+            "xor_count": xor_reg.count(),
+            "xor_area_dbu2": float(xor_reg.area()),
+            "outside_count": outside_cnt,
+            "first_out_bb": first_out_bb,
+        }
+    return out
 
 
 def _parse_windows(specs: Sequence[str], dbu_um: float) -> Optional[Dict[str, Optional[List[Tuple[int, int, int, int]]]]]:
@@ -263,6 +387,13 @@ def diff_gds_files(
     all_layers = sorted(set(old_flat.keys()) | set(new_flat.keys()))
     wins = _parse_windows(allow_windows, dbu_um)
 
+    klayout_xor = _try_klayout_layer_xor(old_gds, new_gds, old_top_cell or top_cell, top_cell, all_layers, wins)
+    unsupported_features = list(old_data.get("unsupported", [])) + list(new_data.get("unsupported", []))
+    if klayout_xor is None and unsupported_features:
+        raise NotImplementedError(
+            f"UNSUPPORTED_GDS_TRANSFORM without klayout.db: {unsupported_features[:5]} (install klayout for exact boolean Region XOR!)"
+        )
+
     freeze_set = set(freeze_layers)
     changed_layers: List[str] = []
     frozen_violations: List[str] = []
@@ -271,49 +402,81 @@ def diff_gds_files(
     extra_offgrid_total = 0
 
     for lyr in all_layers:
-        old_c = Counter(_canon_poly(pts) for pts in old_flat.get(lyr, []))
-        new_c = Counter(_canon_poly(pts) for pts in new_flat.get(lyr, []))
-        added = list((new_c - old_c).elements())
-        removed = list((old_c - new_c).elements())
+        old_shapes = old_flat.get(lyr, [])
+        new_shapes = new_flat.get(lyr, [])
+        old_map: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = defaultdict(list)
+        new_map: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = defaultdict(list)
+        for sh in old_shapes:
+            old_map[_canon_shape_sig(sh)].append(sh)
+        for sh in new_shapes:
+            new_map[_canon_shape_sig(sh)].append(sh)
 
-        old_off = sum(1 for pts in old_flat.get(lyr, []) for x, y in pts if (x % step_dbu or y % step_dbu))
-        new_off = sum(1 for pts in new_flat.get(lyr, []) for x, y in pts if (x % step_dbu or y % step_dbu))
+        old_c = Counter({k: len(v) for k, v in old_map.items()})
+        new_c = Counter({k: len(v) for k, v in new_map.items()})
+        added_sigs = list((new_c - old_c).elements())
+        removed_sigs = list((old_c - new_c).elements())
+        added_shapes = [new_map[s][0] for s in added_sigs]
+        removed_shapes = [old_map[s][0] for s in removed_sigs]
+
+        old_off = sum(1 for sh in old_shapes for x, y in sh["pts"] if (x % step_dbu or y % step_dbu))
+        new_off = sum(1 for sh in new_shapes for x, y in sh["pts"] if (x % step_dbu or y % step_dbu))
         extra_off = max(0, new_off - old_off)
         extra_offgrid_total += extra_off
 
-        if added or removed:
-            changed_layers.append(lyr)
-            if lyr in freeze_set:
-                frozen_violations.append(lyr)
-            if wins is not None:
-                if lyr not in wins:
-                    window_violations[lyr] = {"reason": "UNLISTED_LAYER_MODIFIED", "added": len(added), "removed": len(removed)}
-                elif wins[lyr] is not None:
-                    out_boxes = []
-                    for poly in added + removed:
-                        bb = _poly_bbox(poly)
-                        if not _bbox_inside_any(bb, wins[lyr]):  # type: ignore[arg-type]
-                            out_boxes.append([round(c * dbu_um, 4) for c in bb])
-                    if out_boxes:
-                        window_violations[lyr] = {"reason": "EDIT_OUTSIDE_ALLOWED_WINDOW", "count": len(out_boxes), "first_bbox_um": out_boxes[0]}
+        if klayout_xor is not None:
+            kx = klayout_xor[lyr]
+            has_change = kx["xor_count"] > 0
+            if has_change:
+                changed_layers.append(lyr)
+                if lyr in freeze_set:
+                    frozen_violations.append(lyr)
+                if wins is not None:
+                    if lyr not in wins:
+                        window_violations[lyr] = {"reason": "UNLISTED_LAYER_MODIFIED", "xor_count": kx["xor_count"]}
+                    elif wins[lyr] is not None and kx["outside_count"] > 0:
+                        bb = kx["first_out_bb"]
+                        window_violations[lyr] = {
+                            "reason": "EDIT_OUTSIDE_ALLOWED_WINDOW",
+                            "count": kx["outside_count"],
+                            "first_bbox_um": [round(c * dbu_um, 4) for c in bb] if bb else None,
+                        }
+        else:
+            if added_shapes or removed_shapes:
+                changed_layers.append(lyr)
+                if lyr in freeze_set:
+                    frozen_violations.append(lyr)
+                if wins is not None:
+                    if lyr not in wins:
+                        window_violations[lyr] = {"reason": "UNLISTED_LAYER_MODIFIED", "added": len(added_shapes), "removed": len(removed_shapes)}
+                    elif wins[lyr] is not None:
+                        out_boxes = []
+                        for sh in added_shapes + removed_shapes:
+                            bb = _shape_bbox(sh)
+                            if not _bbox_inside_any(bb, wins[lyr]):  # type: ignore[arg-type]
+                                out_boxes.append([round(c * dbu_um, 4) for c in bb])
+                        if out_boxes:
+                            window_violations[lyr] = {"reason": "EDIT_OUTSIDE_ALLOWED_WINDOW", "count": len(out_boxes), "first_bbox_um": out_boxes[0]}
 
         scale_a = dbu_um * dbu_um
         layer_stats[lyr] = {
-            "old_polygons": len(old_flat.get(lyr, [])),
-            "new_polygons": len(new_flat.get(lyr, [])),
-            "added_polygons": len(added),
-            "removed_polygons": len(removed),
-            "added_area_um2": round(sum(_poly_area_dbu2(p) for p in added) * scale_a, 4),
-            "removed_area_um2": round(sum(_poly_area_dbu2(p) for p in removed) * scale_a, 4),
+            "old_polygons": len(old_shapes),
+            "new_polygons": len(new_shapes),
+            "added_polygons": len(added_shapes),
+            "removed_polygons": len(removed_shapes),
+            "added_area_um2": round(sum(_shape_area_dbu2(sh) for sh in added_shapes) * scale_a, 4),
+            "removed_area_um2": round(sum(_shape_area_dbu2(sh) for sh in removed_shapes) * scale_a, 4),
             "old_offgrid": old_off,
             "new_offgrid": new_off,
             "extra_offgrid": extra_off,
         }
+        if klayout_xor is not None:
+            layer_stats[lyr]["klayout_xor_area_um2"] = round(klayout_xor[lyr]["xor_area_dbu2"] * scale_a, 4)
 
     ok = not (frozen_violations or window_violations or extra_offgrid_total)
     report: Dict[str, Any] = {
         "status": "PASS" if ok else "FAIL",
         "scope": "GDS_MASK_DIFF_ONLY",
+        "engine": "klayout_boolean_xor" if klayout_xor is not None else "pure_python_exact_elements",
         "old_file": old_data["file"],
         "old_sha256": old_data["sha256"],
         "new_file": new_data["file"],

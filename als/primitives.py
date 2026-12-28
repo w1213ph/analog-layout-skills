@@ -699,7 +699,13 @@ def place_mim_array(
                 y1=py1,
                 domain="analog",
                 group=name,
-                params={"cap_fF": round(cap_fF, 2), "bottom_metal": bot_lyr, "top_metal": top_lyr},
+                params={
+                    "w_um": round(mx1 - mx0, 4),
+                    "l_um": round(my1 - my0, 4),
+                    "cap_fF": round(cap_fF, 2),
+                    "bottom_metal": bot_lyr,
+                    "top_metal": top_lyr,
+                },
                 terminals={"BOT": [px0, py0, px1, py1], "TOP": [mx0, my0, mx1, my1]},
                 nets={"BOT": bot_net, "TOP": top_net},
             )
@@ -1041,8 +1047,21 @@ def place_binary_cap_array(
     pitch_gap_um: float = 0.60,
     add_fill_keepout: bool = True,
     spine_side: str = "left",
+    bit_top_nets: Optional[Sequence[str]] = None,
+    bit_bot_nets: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Place a binary-weighted programmable MIM cap array with optional active fixed-edge units and outer shorted dummies."""
+    """Place a binary-weighted programmable MIM cap array with strict active-capacitance conservation.
+
+    - Active working units ALWAYS equal `sum(bit_weights)` (never silently inflated to fill a rectangle!).
+    - Explicit `fixed_edge_units` are added ONLY when requested by the caller.
+    - Any remaining rectangular grid slots are padded STRICTLY with shorted `TRUE_DUMMY` cells (`is_dummy=True`).
+    - Optional `bit_top_nets` / `bit_bot_nets` map each binary bit to independent control/switch nets.
+    """
+    if bit_top_nets is not None and len(bit_top_nets) != len(bit_weights):
+        raise ValueError(f"{name}: bit_top_nets length {len(bit_top_nets)} != bit_weights length {len(bit_weights)}")
+    if bit_bot_nets is not None and len(bit_bot_nets) != len(bit_weights):
+        raise ValueError(f"{name}: bit_bot_nets length {len(bit_bot_nets)} != bit_weights length {len(bit_weights)}")
+
     mspec = pdk.devices["mim_cap"]
     bot_lyr = mspec["bottom_metal"]
     top_lyr = mspec["top_metal"]
@@ -1055,8 +1074,10 @@ def place_binary_cap_array(
 
     entries: List[Tuple[str, str, bool, str, str]] = []
     for b_idx, wt in enumerate(bit_weights):
+        b_top = bit_top_nets[b_idx] if bit_top_nets is not None else plus_net
+        b_bot = bit_bot_nets[b_idx] if bit_bot_nets is not None else minus_net
         for k in range(wt):
-            entries.append((f"B{b_idx}_{k}", "ACTIVE", False, plus_net, minus_net))
+            entries.append((f"B{b_idx}_{k}", "ACTIVE", False, b_top, b_bot))
     for fk in range(fixed_edge_units):
         entries.append((f"FIX_{fk}", "FIXED_UNIT_EDGE", False, plus_net, minus_net))
 
@@ -1064,8 +1085,9 @@ def place_binary_cap_array(
     ncols = max(2, int(math.ceil(math.sqrt(n_core))))
     nrows = int(math.ceil(n_core / ncols))
     pad_idx = 0
+    # Strict circuit conservation: rectangular padding MUST use shorted TRUE_DUMMY cells (NEVER active caps!)
     while len(entries) < nrows * ncols:
-        entries.append((f"FIX_PAD_{pad_idx}", "FIXED_UNIT_EDGE", False, plus_net, minus_net))
+        entries.append((f"DUM_PAD_{pad_idx}", "TRUE_DUMMY", True, minus_net, minus_net))
         pad_idx += 1
 
     grid_rows: List[List[Tuple[str, str, bool, str, str]]] = []
@@ -1084,6 +1106,7 @@ def place_binary_cap_array(
     active_units: List[DeviceInstance] = []
     fixed_units: List[DeviceInstance] = []
     dummy_units: List[DeviceInstance] = []
+    units_by_bit: Dict[str, List[DeviceInstance]] = {}
     total_active_fF = 0.0
     total_fixed_fF = 0.0
 
@@ -1124,7 +1147,15 @@ def place_binary_cap_array(
                 total_fixed_fF += cap_fF
             else:
                 active_units.append(inst)
+                units_by_bit.setdefault(tag.split("_")[0], []).append(inst)
                 total_active_fF += cap_fF
+
+    assert len(active_units) == sum(bit_weights), (
+        f"{name}: active unit conservation violated ({len(active_units)} != {sum(bit_weights)})"
+    )
+    assert len(fixed_units) == fixed_edge_units, (
+        f"{name}: fixed_edge_units conservation violated ({len(fixed_units)} != {fixed_edge_units})"
+    )
 
     arr_x0 = min(u.x0 for u in units)
     arr_y0 = min(u.y0 for u in units)
@@ -1133,26 +1164,82 @@ def place_binary_cap_array(
 
     w_bot_tie = pdk.snap_up(max(pdk.min_width(bot_lyr) * 1.5, 0.50))
     w_top_tie = pdk.snap_up(max(pdk.min_width(top_lyr), 0.60))
-    for ry in range(total_rows):
-        row_u = units[ry * ncols : (ry + 1) * ncols]
-        cell.add_rect(bot_lyr, row_u[0].x0, row_u[0].y0, row_u[-1].x1, pdk.snap(row_u[0].y0 + w_bot_tie), net=minus_net, role="mim_route")
-    if spine_side == "right":
-        cell.add_rect(bot_lyr, pdk.snap(arr_x1 - w_bot_tie), arr_y0, arr_x1, arr_y1, net=minus_net, role="mim_route")
-    else:
-        cell.add_rect(bot_lyr, arr_x0, arr_y0, pdk.snap(arr_x0 + w_bot_tie), arr_y1, net=minus_net, role="mim_route")
 
+    # Connect bottom plates ONLY across units sharing the same bottom net (supports independent bit_bot_nets!)
+    if bit_bot_nets is None:
+        for ry in range(total_rows):
+            row_u = units[ry * ncols : (ry + 1) * ncols]
+            cell.add_rect(bot_lyr, row_u[0].x0, row_u[0].y0, row_u[-1].x1, pdk.snap(row_u[0].y0 + w_bot_tie), net=minus_net, role="mim_route")
+        if spine_side == "right":
+            cell.add_rect(bot_lyr, pdk.snap(arr_x1 - w_bot_tie), arr_y0, arr_x1, arr_y1, net=minus_net, role="mim_route")
+        else:
+            cell.add_rect(bot_lyr, arr_x0, arr_y0, pdk.snap(arr_x0 + w_bot_tie), arr_y1, net=minus_net, role="mim_route")
+    else:
+        for ry in range(total_rows):
+            row_u = units[ry * ncols : (ry + 1) * ncols]
+            # Tie contiguous same-bottom-net runs safely without shorting distinct bit nets
+            c_idx = 0
+            while c_idx < ncols:
+                bnet = row_u[c_idx].nets["BOT"]
+                end_idx = c_idx
+                while end_idx + 1 < ncols and row_u[end_idx + 1].nets["BOT"] == bnet:
+                    end_idx += 1
+                if end_idx > c_idx:
+                    cell.add_rect(bot_lyr, row_u[c_idx].x0, row_u[c_idx].y0, row_u[end_idx].x1, pdk.snap(row_u[c_idx].y0 + w_bot_tie), net=bnet, role="mim_route")
+                c_idx = end_idx + 1
+
+    # Connect top plates ONLY across contiguous non-dummy units sharing the SAME top net (NEVER bridge across DUM_PAD!)
     core_start = 1 if add_outer_dummies else 0
     core_end = total_rows - 1 if add_outer_dummies else total_rows
     for ry in range(core_start, core_end):
         row_u = units[ry * ncols : (ry + 1) * ncols]
         cy = pdk.snap(0.5 * (row_u[0].y0 + row_u[0].y1))
-        cell.add_rect(top_lyr, pdk.snap(row_u[0].x0 + margin), pdk.snap(cy - 0.5 * w_top_tie), pdk.snap(row_u[-1].x1 - margin), pdk.snap(cy + 0.5 * w_top_tie), net=plus_net, role="mim_route")
-    if core_end - core_start > 1:
-        col_spine = (ncols - 1) if spine_side == "right" else 0
-        r_first = units[core_start * ncols + col_spine]
-        r_last = units[(core_end - 1) * ncols + col_spine]
-        cx_spine = pdk.snap(0.5 * (r_first.x0 + r_first.x1))
-        cell.add_rect(top_lyr, pdk.snap(cx_spine - 0.5 * w_top_tie), pdk.snap(r_first.y0 + margin), pdk.snap(cx_spine + 0.5 * w_top_tie), pdk.snap(r_last.y1 - margin), net=plus_net, role="mim_route")
+        c_idx = 0
+        while c_idx < ncols:
+            if row_u[c_idx].is_dummy:
+                c_idx += 1
+                continue
+            tnet = row_u[c_idx].nets["TOP"]
+            end_idx = c_idx
+            while end_idx + 1 < ncols and (not row_u[end_idx + 1].is_dummy) and row_u[end_idx + 1].nets["TOP"] == tnet:
+                end_idx += 1
+            if end_idx > c_idx:
+                cell.add_rect(
+                    top_lyr,
+                    pdk.snap(row_u[c_idx].x0 + margin),
+                    pdk.snap(cy - 0.5 * w_top_tie),
+                    pdk.snap(row_u[end_idx].x1 - margin),
+                    pdk.snap(cy + 0.5 * w_top_tie),
+                    net=tnet,
+                    role="mim_route",
+                )
+            c_idx = end_idx + 1
+
+    # Connect vertical top-plate spine across active rows on the chosen spine column ONLY if every spanned unit shares plus_net!
+    if bit_top_nets is None and core_end - core_start > 1:
+        pref_cols = [ncols - 1, 0] if spine_side == "right" else [0, ncols - 1]
+        pref_cols += [c for c in range(ncols) if c not in pref_cols]
+        for col_spine in pref_cols:
+            col_units = [units[ry * ncols + col_spine] for ry in range(core_start, core_end)]
+            active_col_rows = [ry for ry, u in zip(range(core_start, core_end), col_units) if (not u.is_dummy) and u.nets["TOP"] == plus_net]
+            if len(active_col_rows) >= 2:
+                # Connect contiguous runs of active plus_net cells along this column
+                r_lo, r_hi = active_col_rows[0], active_col_rows[-1]
+                span_ok = all((not units[ry * ncols + col_spine].is_dummy) and units[ry * ncols + col_spine].nets["TOP"] == plus_net for ry in range(r_lo, r_hi + 1))
+                if span_ok:
+                    r_first = units[r_lo * ncols + col_spine]
+                    r_last = units[r_hi * ncols + col_spine]
+                    cx_spine = pdk.snap(0.5 * (r_first.x0 + r_first.x1))
+                    cell.add_rect(
+                        top_lyr,
+                        pdk.snap(cx_spine - 0.5 * w_top_tie),
+                        pdk.snap(r_first.y0 + margin),
+                        pdk.snap(cx_spine + 0.5 * w_top_tie),
+                        pdk.snap(r_last.y1 - margin),
+                        net=plus_net,
+                        role="mim_route",
+                    )
+                    break
 
     via_bt = "V5" if (bot_lyr == "M5" and top_lyr == "M6") else ("V4" if bot_lyr == "M4" else "V3")
     for du in dummy_units:
@@ -1172,19 +1259,22 @@ def place_binary_cap_array(
             )
         )
 
+    first_act = active_units[0] if active_units else units[core_start * ncols]
+    right_act = next((u for u in reversed(units[core_start * ncols : core_start * ncols + ncols]) if not u.is_dummy), first_act)
     return {
         "bbox": bb,
         "units": units,
         "active_units": active_units,
+        "units_by_bit": units_by_bit,
         "fixed_edge_units": fixed_units,
         "dummy_units": dummy_units,
         "total_active_fF": round(total_active_fF, 2),
         "total_fixed_fF": round(total_fixed_fF, 2),
         "bottom_metal": bot_lyr,
         "top_metal": top_lyr,
-        "plus_tap": (pdk.snap(units[core_start * ncols].cx), pdk.snap(units[core_start * ncols].cy)),
-        "plus_tap_left": (pdk.snap(units[core_start * ncols].cx), pdk.snap(units[core_start * ncols].cy)),
-        "plus_tap_right": (pdk.snap(units[core_start * ncols + ncols - 1].cx), pdk.snap(units[core_start * ncols + ncols - 1].cy)),
+        "plus_tap": (pdk.snap(first_act.cx), pdk.snap(first_act.cy)),
+        "plus_tap_left": (pdk.snap(first_act.cx), pdk.snap(first_act.cy)),
+        "plus_tap_right": (pdk.snap(right_act.cx), pdk.snap(right_act.cy)),
         "minus_tap": (pdk.snap(arr_x0 + 0.5 * w_bot_tie), pdk.snap(arr_y0 + 0.5 * w_bot_tie)),
         "minus_tap_right": (pdk.snap(arr_x1 - 0.5 * w_bot_tie), pdk.snap(arr_y0 + 0.5 * w_bot_tie)),
     }

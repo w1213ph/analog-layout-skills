@@ -23,6 +23,8 @@ def main() -> int:
     ap.add_argument("--out", required=True, help="Output directory for CSV tables and pex_cap_audit.json")
     ap.add_argument("--max-single-delta-fF", type=float, default=None, help="Optional max |delta C| budget (fF)")
     ap.add_argument("--max-diff-delta-fF", type=float, default=None, help="Optional max |dD| imbalance budget (fF)")
+    ap.add_argument("--top-subckt", default=None, help="Select a specific flat .SUBCKT scope from SPICE PEX")
+    ap.add_argument("--scope-subckts", action="store_true", help="Prefix multi-subckt local nodes as <SUBCKT>.<net>")
     args = ap.parse_args()
 
     res = audit_pex_capacitance(
@@ -31,7 +33,9 @@ def main() -> int:
         diff_pairs=[tuple(p) for p in args.pair],
         out_dir=args.out,
         max_single_delta_fF=args.max_single_delta_fF,
-        max_diff_delta_fF=args.max_diff_delta_fF,
+        max_diff_imbalance_delta_fF=args.max_diff_delta_fF,
+        top_subckt=args.top_subckt,
+        scope_subckts=args.scope_subckts,
     )
     print(json.dumps(res, indent=2))
     return 1 if res["status"] == "HOLD" else 0

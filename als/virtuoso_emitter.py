@@ -95,6 +95,9 @@ def emit_virtuoso_skill(
     lib_name: str = "ALS_DEMO_LIB",
     helper_load_path: str = "backends/virtuoso/analog_lay_lib.il",
     mode: str = "flat",  # "flat" | "pcell"
+    view_name: str = "layout_ai_v001",
+    allow_overwrite_baseline: bool = False,
+    strict_vias: bool = True,
 ) -> Path:
     """Emit a Cadence Virtuoso SKILL builder script for the LayoutCell.
 
@@ -131,14 +134,17 @@ def emit_virtuoso_skill(
     lines.append("")
 
     lines.append(f"procedure(build_{cell.name}()")
-    lines.append("  let((cv)")
-    lines.append(f'    cv = als_open_cell("{lib_name}" "{cell.name}" "layout")')
+    lines.append("  let((cv inst)")
+    ow_flag = "t" if allow_overwrite_baseline else "nil"
+    lines.append(f'    cv = als_open_cell("{lib_name}" "{cell.name}" "{view_name}" {ow_flag})')
     lines.append("")
 
     if mode == "pcell":
-        lines.append("    ;; 1. Native Foundry PDK PCell device instances")
+        lines.append("    ;; 1. Native Foundry PDK PCell device instances + live OA readback verification")
         for dev in cell.devices:
-            lines.append(_device_to_pcell_call(dev, pdk))
+            pcall = _device_to_pcell_call(dev, pdk).strip()
+            lines.append(f"    inst = {pcall}")
+            lines.append(f'    als_verify_pcell_readback(inst "{dev.name}" t)')
         lines.append("")
         lines.append("    ;; 2. Interconnect, power rails, shields, guard-ring straps & prBoundary")
         for r in cell.rects:
@@ -149,11 +155,12 @@ def emit_virtuoso_skill(
                     f'    als_rect(cv "{r.layer}" {r.x0:.4f} {r.y0:.4f} {r.x1:.4f} {r.y1:.4f} "{r.net}")'
                 )
         lines.append("")
-        lines.append("    ;; 3. Native PDK redundant multi-cut via arrays (interconnect & guard rings)")
+        lines.append("    ;; 3. Native PDK redundant multi-cut via arrays (strict: aborts on missing ViaDef!)")
+        sv_flag = "t" if strict_vias else "nil"
         for va in cell.vias:
             if va.role != "device":
                 lines.append(
-                    f'    als_via_array(cv "{va.via_type}" {va.cx:.4f} {va.cy:.4f} {va.rows} {va.cols} "{va.net}")'
+                    f'    als_via_array(cv "{va.via_type}" {va.cx:.4f} {va.cy:.4f} {va.rows} {va.cols} "{va.net}" {sv_flag})'
                 )
     else:
         lines.append("    ;; 1. Flat geometry rectangles")
@@ -165,10 +172,11 @@ def emit_virtuoso_skill(
                     f'    als_rect(cv "{r.layer}" {r.x0:.4f} {r.y0:.4f} {r.x1:.4f} {r.y1:.4f} "{r.net}")'
                 )
         lines.append("")
-        lines.append("    ;; 2. Redundant multi-cut via arrays")
+        lines.append("    ;; 2. Redundant multi-cut via arrays (strict: aborts on missing ViaDef!)")
+        sv_flag = "t" if strict_vias else "nil"
         for va in cell.vias:
             lines.append(
-                f'    als_via_array(cv "{va.via_type}" {va.cx:.4f} {va.cy:.4f} {va.rows} {va.cols} "{va.net}")'
+                f'    als_via_array(cv "{va.via_type}" {va.cx:.4f} {va.cy:.4f} {va.rows} {va.cols} "{va.net}" {sv_flag})'
             )
 
     lines.append("")

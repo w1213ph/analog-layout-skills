@@ -156,32 +156,47 @@ let((win)
 def parse_calibre_drc_summary(
     summary_path: str | Path,
     chip_border_rules: Sequence[str] = tuple(sorted(_CHIP_BORDER_RULES)),
+    expected_top_cell: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Strictly parse a Mentor Calibre DRC/Antenna summary report and verify internal count consistency."""
+    """Strictly parse a Mentor Calibre DRC/Antenna summary report and reject truncated/incomplete/mismatched reports."""
     p = Path(summary_path)
     text = p.read_text(encoding="utf-8", errors="replace")
 
     m_exec = re.findall(r"(?m)^TOTAL DRC RuleChecks Executed:\s+(\d+)", text)
     m_res = re.findall(r"(?m)^TOTAL DRC Results Generated:\s+(\d+)", text)
     if len(m_exec) != 1 or len(m_res) != 1:
-        raise ValueError(f"{p}: incomplete Calibre DRC summary (missing TOTAL lines)")
+        raise ValueError(f"INCOMPLETE_DRC_SUMMARY: {p} missing TOTAL DRC lines")
     executed = int(m_exec[0])
     total = int(m_res[0])
-
-    # Extract per-rule flat counts from the RULECHECK SUMMARY section
-    # Calibre prints each executed rulecheck as: RULECHECK <name> ... TOTAL Result Count = <flat> (<hier>)
-    found = re.findall(r"(?m)^RULECHECK\s+(\S+)\s+\.+\s+TOTAL Result Count\s*=\s*(\d+)", text)
     if executed <= 0:
-        raise ValueError(f"{p}: 0 DRC rulechecks executed")
-    # Deduplicate if summary repeats sections; keep final total section counts
+        raise ValueError(f"INCOMPLETE_DRC_SUMMARY: {p} reports 0 DRC rulechecks executed")
+
+    m_prim = re.findall(r"(?m)^Layout Primary Cell:\s*(\S+)", text)
+    primary_cell = m_prim[0] if m_prim else None
+    if expected_top_cell and primary_cell and primary_cell != expected_top_cell:
+        raise ValueError(
+            f"DRC_PRIMARY_CELL_MISMATCH: {p} primary cell '{primary_cell}' != expected '{expected_top_cell}'"
+        )
+
+    # Extract per-rule counts from the RULECHECK lines (MUST be present and complete — NEVER accept summary-only truncation!)
+    found = re.findall(r"(?m)^RULECHECK\s+(\S+)\s+\.+\s+TOTAL Result Count\s*=\s*(\d+)", text)
     rule_counts: Dict[str, int] = {}
     for rname, cnt_s in found:
         rule_counts[rname] = int(cnt_s)
 
-    nonzero = {k: v for k, v in rule_counts.items() if v > 0}
-    if rule_counts and sum(nonzero.values()) != total:
+    if not rule_counts:
         raise ValueError(
-            f"{p}: Calibre summary inconsistency (sum of nonzero rules={sum(nonzero.values())} != TOTAL={total})"
+            f"INCOMPLETE_DRC_SUMMARY: {p} has 0 RULECHECK detail lines (executed={executed}, total={total}); refusing to classify violations!"
+        )
+    if len(rule_counts) != executed:
+        raise ValueError(
+            f"TRUNCATED_DRC_SUMMARY: {p} parsed {len(rule_counts)} unique RULECHECK lines != executed {executed}"
+        )
+
+    nonzero = {k: v for k, v in rule_counts.items() if v > 0}
+    if sum(nonzero.values()) != total:
+        raise ValueError(
+            f"INCONSISTENT_DRC_SUMMARY: {p} sum of nonzero rules ({sum(nonzero.values())}) != TOTAL ({total})"
         )
 
     border_set = set(chip_border_rules)
@@ -191,7 +206,9 @@ def parse_calibre_drc_summary(
     return {
         "file": p.name,
         "sha256": sha256_file(p),
+        "primary_cell": primary_cell,
         "executed_rules": executed,
+        "parsed_rules": len(rule_counts),
         "total_results": total,
         "module_results": sum(module_nonzero.values()),
         "chip_border_results": sum(border_nonzero.values()),
@@ -269,7 +286,7 @@ def build_external_signoff_ledger(
 
     drc_state = "NOT RUN"
     if drc_summary_path:
-        dres = parse_calibre_drc_summary(drc_summary_path)
+        dres = parse_calibre_drc_summary(drc_summary_path, expected_top_cell=top_cell)
         evidence["calibre_drc"] = dres
         is_clean = dres["module_clean"] if allow_module_drc_ignoring_chip_border else dres["full_chip_clean"]
         drc_state = "PASS" if is_clean else "FAIL"
@@ -282,7 +299,7 @@ def build_external_signoff_ledger(
 
     erc_ant_state = "NOT RUN"
     if antenna_summary_path:
-        ares = parse_calibre_drc_summary(antenna_summary_path, chip_border_rules=())
+        ares = parse_calibre_drc_summary(antenna_summary_path, chip_border_rules=(), expected_top_cell=top_cell)
         evidence["calibre_antenna"] = ares
         erc_ant_state = "PASS" if ares["full_chip_clean"] else "FAIL"
 

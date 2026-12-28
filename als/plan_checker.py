@@ -244,6 +244,31 @@ def detect_layout_candidates(circuit: ParsedCircuit) -> Dict[str, Any]:
     }
 
 
+def _default_match_matrix(member_units: List[Tuple[str, int]]) -> Tuple[Dict[str, str], List[str], int]:
+    """Generate a ratio-conserving, centroid-balanced, 2nd-order-friendly matching grid & symbol_map."""
+    syms = [chr(ord("A") + i) for i in range(len(member_units))]
+    smap = {sym: name for sym, (name, _) in zip(syms, member_units)}
+    counts = [max(1, u) for _, u in member_units]
+    if len(member_units) == 2:
+        ca, cb = counts
+        if ca == cb:
+            if ca == 2:
+                return smap, ["AB", "BA"], 1
+            if ca == 1:
+                return smap, ["AB", "BA"], 2
+            row0 = ("A" * (ca // 2) + "B" * (cb // 2)) if (ca % 2 == 0) else ("A" * ca + "B" * cb)
+            row1 = row0[::-1]
+            split = 1 if (ca % 2 == 0) else 2
+            return smap, [row0, row1], split
+        # Asymmetric 2-member ratio (e.g. 2:1 mirror): 2 rows with reversed mirror order preserves ratio + centroid + bounded RMS!
+        r0 = "A" * ca + "B" * cb
+        r1 = r0[::-1]
+        return smap, [r0, r1], 2
+    # General k-member fallback: 2 mirrored rows (split_factor=2)
+    r0 = "".join(sym * cnt for sym, cnt in zip(syms, counts))
+    return smap, [r0, r0[::-1]], 2
+
+
 def init_plan_draft(
     cdl_path: str | Path,
     top_cell: str,
@@ -255,6 +280,7 @@ def init_plan_draft(
     cand = detect_layout_candidates(circuit)
     intent = intent or {}
 
+    dev_map = {d.inst_path: d for d in circuit.devices}
     classes = dict(cand["net_classes"])
     classes.update(intent.get("classes", {}))
     ext_budgets = intent.get("budgets", {})
@@ -269,26 +295,53 @@ def init_plan_draft(
             "allowed_layers": default_layers,
             "layer_exception": "",
         }
-        if cls in ("sensitive", "bias"):
-            eb = ext_budgets.get(net, {})
-            entry["max_r_ohm"] = eb.get("max_r_ohm")
-            entry["max_c_total_fF"] = eb.get("max_c_total_fF")
+        eb = ext_budgets.get(net, {})
+        if cls in ("sensitive", "bias") or eb:
+            if cls in ("sensitive", "bias") or "max_r_ohm" in eb:
+                entry["max_r_ohm"] = eb.get("max_r_ohm")
+            if cls in ("sensitive", "bias") or "max_c_total_fF" in eb:
+                entry["max_c_total_fF"] = eb.get("max_c_total_fF")
+            for bk, bv in eb.items():
+                if bk not in entry:
+                    entry[bk] = bv
         nets_plan[net] = entry
+
+    def _member_base_units(inst_name: str) -> int:
+        d = dev_map.get(inst_name)
+        if not d:
+            return 1
+        return max(1, int(round(d.params.get("m", 1.0) * d.params.get("nf", 1.0))))
 
     match_plan: List[Dict[str, Any]] = []
     for mc in cand["mirror_candidates"] + cand["diff_pair_candidates"]:
+        mu = [(m, _member_base_units(m)) for m in mc["members"]]
+        smap, rows, split_f = _default_match_matrix(mu)
         match_plan.append(
             {
                 "name": mc["name"],
                 "members": mc["members"],
-                "rows": ["AB", "BA"],
+                "symbol_map": smap,
+                "split_factor": split_f,
+                "rows": rows,
                 "pitch_um": [3.0, 4.0],
                 "max_rms_ratio": 1.5,
             }
         )
     for mname, mmembers in intent.get("match", {}).items():
         if not any(m["name"] == mname for m in match_plan):
-            match_plan.append({"name": mname, "members": list(mmembers), "rows": ["AB", "BA"], "pitch_um": [3.0, 4.0], "max_rms_ratio": 1.5})
+            mu = [(m, _member_base_units(m)) for m in mmembers]
+            smap, rows, split_f = _default_match_matrix(mu)
+            match_plan.append(
+                {
+                    "name": mname,
+                    "members": list(mmembers),
+                    "symbol_map": smap,
+                    "split_factor": split_f,
+                    "rows": rows,
+                    "pitch_um": [3.0, 4.0],
+                    "max_rms_ratio": 1.5,
+                }
+            )
 
     collect_plan: List[Dict[str, Any]] = []
     ext_clims = intent.get("collect_limits_um", {})
@@ -382,10 +435,16 @@ def verify_plan_against_cdl(
 
     ext_classes = intent.get("classes", {})
     ext_budgets = intent.get("budgets", {})
+    auto_classes = cand["net_classes"]
     for net, ninfo in plan_nets.items():
         cls = ninfo.get("class", "")
         if net in ext_classes and cls != ext_classes[net]:
             gates["P1_budgets_layers"].append(f"Net '{net}' class '{cls}' contradicts external intent '{ext_classes[net]}'")
+        # Prevent silently downgrading auto-detected sensitive/bias nets to 'signal' unless explicitly allowed in intent.classes
+        if net not in ext_classes and auto_classes.get(net) in ("sensitive", "bias") and cls == "signal":
+            gates["P1_budgets_layers"].append(
+                f"Net '{net}' silently downgraded from auto-detected '{auto_classes[net]}' to 'signal' (not permitted without intent.classes override!)"
+            )
         lyrs = ninfo.get("allowed_layers", [])
         if not lyrs:
             gates["P1_budgets_layers"].append(f"Net '{net}' missing allowed_layers")
@@ -401,10 +460,21 @@ def verify_plan_against_cdl(
                 val = ninfo.get(bkey)
                 if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
                     gates["P1_budgets_layers"].append(f"Sensitive/bias net '{net}' missing positive finite {bkey}")
-                elif net in ext_budgets and bkey in ext_budgets[net] and float(val) > float(ext_budgets[net][bkey]) + 1e-9:
-                    gates["P1_budgets_layers"].append(
-                        f"Net '{net}' weakened external intent {bkey} ({val} > {ext_budgets[net][bkey]})!"
-                    )
+
+    # Enforce EVERY external intent budget UNCONDITIONALLY (independent of net 'class' written by Agent!)
+    for net, bspec in ext_budgets.items():
+        if net not in plan_nets:
+            gates["P1_budgets_layers"].append(f"External budgeted net '{net}' missing from plan.nets")
+            continue
+        ninfo = plan_nets[net]
+        for bkey, blim in bspec.items():
+            val = ninfo.get(bkey)
+            if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                gates["P1_budgets_layers"].append(f"Net '{net}' missing positive finite external intent budget '{bkey}' (limit={blim})")
+            elif float(val) > float(blim) + 1e-9:
+                gates["P1_budgets_layers"].append(
+                    f"Net '{net}' weakened external intent {bkey} ({val} > {blim})!"
+                )
 
     # --- P2: Floorplan Alternatives & Block Legality ---
     fp = plan.get("floorplans", {})
@@ -441,29 +511,113 @@ def verify_plan_against_cdl(
 
     _check_blocks(sel_blocks, "selected")
 
-    # --- P3: Matching 1st + 2nd-Order Moments & Collector Tap Span ---
+    # --- P3: Matching Symbol/Unit Conservation, 1st + 2nd-Order Moments & Collector Tap Span ---
+    dev_map = {d.inst_path: d for d in circuit.devices}
     max_cerr = float(ext_limits.get("max_centroid_um", plan.get("limits", {}).get("max_centroid_um", 0.15)))
     max_rms = float(ext_limits.get("max_rms_ratio", plan.get("limits", {}).get("max_rms_ratio", 1.5)))
-    req_match_names = {mc["name"] for mc in cand["mirror_candidates"] + cand["diff_pair_candidates"]} | set(intent.get("match", {}).keys())
+    req_match_members: Dict[str, List[str]] = {
+        mc["name"]: list(mc["members"]) for mc in cand["mirror_candidates"] + cand["diff_pair_candidates"]
+    }
+    for mname, mmembers in intent.get("match", {}).items():
+        req_match_members[mname] = list(mmembers)
     plan_mgs = {mg["name"]: mg for mg in plan.get("match_groups", []) if "name" in mg}
-    for rname in sorted(req_match_names):
+    for rname, rmembers in sorted(req_match_members.items()):
         if rname not in plan_mgs:
             gates["P3_matching_collectors"].append(f"Required matching group '{rname}' missing from plan.match_groups")
+        else:
+            pmems = set(plan_mgs[rname].get("members", []))
+            if not set(rmembers).issubset(pmems):
+                gates["P3_matching_collectors"].append(
+                    f"Matching group '{rname}' dropped required CDL members {sorted(set(rmembers) - pmems)}"
+                )
 
     for mg_name, mg in plan_mgs.items():
+        members = list(mg.get("members", []))
+        if len(members) < 2:
+            gates["P3_matching_collectors"].append(f"Matching group '{mg_name}' must declare >= 2 CDL member devices")
+            continue
+        unknown_devs = [m for m in members if m not in dev_map]
+        if unknown_devs:
+            gates["P3_matching_collectors"].append(f"Matching group '{mg_name}' references unknown CDL devices {unknown_devs}")
+            continue
+
+        # Build strict symbol_map -> CDL device instance mapping (reject unmapped symbols like X/Y!)
+        raw_smap = mg.get("symbol_map")
+        if isinstance(raw_smap, dict) and raw_smap:
+            smap = {str(k): str(v) for k, v in raw_smap.items()}
+        else:
+            smap = {chr(ord("A") + i): m for i, m in enumerate(members)}
+        if set(smap.values()) != set(members):
+            gates["P3_matching_collectors"].append(
+                f"Matching group '{mg_name}' symbol_map devices {sorted(smap.values())} != declared members {sorted(members)}"
+            )
+            continue
+
+        dummy_syms = set(mg.get("dummy_symbols", [".", "D"])) - set(smap.keys())
         rows = mg.get("rows", [])
         pitch = mg.get("pitch_um", [1.0, 1.0])
         if not rows or len({len(r) for r in rows}) != 1:
             gates["P3_matching_collectors"].append(f"Matching group '{mg_name}' has invalid rectangular rows")
             continue
+
         pts: Dict[str, List[Tuple[float, float]]] = {}
+        bad_syms: Set[str] = set()
         for ry, rstr in enumerate(rows):
             for cx_i, ch in enumerate(rstr):
-                if ch != ".":
-                    pts.setdefault(ch, []).append((cx_i * float(pitch[0]), ry * float(pitch[1])))
-        if len(pts) < 2:
-            gates["P3_matching_collectors"].append(f"Matching group '{mg_name}' rows must contain >= 2 member symbols")
+                if ch in dummy_syms:
+                    continue
+                if ch not in smap:
+                    bad_syms.add(ch)
+                    continue
+                pts.setdefault(ch, []).append((cx_i * float(pitch[0]), ry * float(pitch[1])))
+        if bad_syms:
+            gates["P3_matching_collectors"].append(
+                f"Matching group '{mg_name}' rows contain unmapped symbols {sorted(bad_syms)} (expected {sorted(smap.keys())})"
+            )
             continue
+        missing_syms = [s for s in smap if s not in pts]
+        if missing_syms:
+            gates["P3_matching_collectors"].append(
+                f"Matching group '{mg_name}' rows omit declared member symbols {missing_syms}"
+            )
+            continue
+
+        # Strict unit-count & effective-area/width ratio conservation against authoritative CDL devices!
+        split_f = mg.get("split_factor", 1)
+        if not isinstance(split_f, int) or isinstance(split_f, bool) or split_f < 1:
+            gates["P3_matching_collectors"].append(f"Matching group '{mg_name}' invalid split_factor={split_f!r}")
+            continue
+        unit_w_override = mg.get("unit_w_um")
+        eff_sizes: Dict[str, float] = {}
+        for sym, dev_name in smap.items():
+            d = dev_map[dev_name]
+            base_u = max(1, int(round(d.params.get("m", 1.0) * d.params.get("nf", 1.0))))
+            w_um = d.params.get("w", 0.0) * 1e6
+            eff_w = (w_um * base_u) if w_um > 0 else float(base_u)
+            eff_sizes[sym] = eff_w
+            cnt = len(pts[sym])
+            if unit_w_override is not None and w_um > 0:
+                if abs(cnt * float(unit_w_override) - eff_w) > max(0.02, 1e-3 * eff_w):
+                    gates["P3_matching_collectors"].append(
+                        f"Matching group '{mg_name}' member '{dev_name}' ({sym}) area/width mismatch: {cnt}*{unit_w_override}um != CDL {eff_w:.3f}um"
+                    )
+            else:
+                exp_cnt = base_u * split_f
+                if cnt != exp_cnt:
+                    gates["P3_matching_collectors"].append(
+                        f"Matching group '{mg_name}' member '{dev_name}' ({sym}) unit count conservation violated: rows have {cnt}, CDL expects {exp_cnt} (m*nf={base_u}, split_factor={split_f})"
+                    )
+        sym_list = sorted(smap.keys())
+        ref_s = sym_list[0]
+        for other_s in sym_list[1:]:
+            if eff_sizes[ref_s] > 0 and eff_sizes[other_s] > 0:
+                cdl_ratio = eff_sizes[other_s] / eff_sizes[ref_s]
+                row_ratio = len(pts[other_s]) / len(pts[ref_s])
+                if abs(row_ratio - cdl_ratio) / max(cdl_ratio, 1e-9) > 1e-3:
+                    gates["P3_matching_collectors"].append(
+                        f"Matching group '{mg_name}' ratio mismatch between {smap[other_s]}/{smap[ref_s]}: rows={row_ratio:.4f} != CDL={cdl_ratio:.4f}"
+                    )
+
         stats: Dict[str, Tuple[float, float, float, float]] = {}
         for k, plist in pts.items():
             mx = sum(x for x, _ in plist) / len(plist)

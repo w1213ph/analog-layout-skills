@@ -25,9 +25,11 @@ def main() -> int:
     ap.add_argument("--out-md", default="", help="Optional output signoff_report.md path")
     ap.add_argument("--preview", default="", help="Rendered preview PNG/SVG path (verified on disk + SHA-256 bound)")
     ap.add_argument("--gds", default="", help="Optional exported GDSII path (verified on disk + SHA-256 bound)")
-    ap.add_argument("--external-signoff", default="", help="Optional JSON ledger of external Foundry DRC/LVS/ERC/PEX results")
+    ap.add_argument("--external-signoff", default="", help="Optional JSON ledger of external Foundry DRC/LVS/ERC/PEX results (requires SHA-256 evidence)")
+    ap.add_argument("--review-signoff", default="", help="Optional JSON file containing SHA-256-bound visual_review & human_approval signoff records")
     ap.add_argument("--visual-review", default="NOT RUN", choices=["PASS", "FAIL", "NOT RUN", "BLOCKED", "N/A"])
     ap.add_argument("--human-approval", default="NOT RUN", choices=["PASS", "FAIL", "NOT RUN", "BLOCKED", "N/A"])
+    ap.add_argument("--require-constraints", action="store_true", help="Fail multi-device cells that have 0 matching/diff/budget constraints")
     ap.add_argument("--check-freshness", default="", help="Verify an existing signoff_report.json is not stale vs current IR/GDS/preview")
     ap.add_argument("--strict", action="store_true", help="Exit non-zero unless >= INTERNAL_CHECK_PASS")
     ap.add_argument("--require-physical-signoff", action="store_true", help="Exit non-zero unless >= PHYSICAL_VERIFICATION_PASS")
@@ -52,6 +54,7 @@ def main() -> int:
     pdk = load_pdk(args.pdk)
     cell = LayoutCell.load_json(args.layout)
     ext_data = json.loads(Path(args.external_signoff).read_text(encoding="utf-8")) if args.external_signoff else None
+    rev_data = json.loads(Path(args.review_signoff).read_text(encoding="utf-8")) if args.review_signoff else None
 
     report = verify_layout(
         cell,
@@ -61,6 +64,8 @@ def main() -> int:
         external_signoff_override=ext_data,
         visual_review_status=args.visual_review,
         human_approval_status=args.human_approval,
+        review_signoff_evidence=rev_data,
+        require_constraints=args.require_constraints,
     )
 
     out_dir = Path(args.layout).parent

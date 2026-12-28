@@ -66,8 +66,19 @@ def _parse_spice_cap_fF(token: str) -> Decimal:
     return res
 
 
-def load_cap_matrix(path: str | Path) -> Tuple[Dict[Tuple[str, str], Decimal], str]:
-    """Load undirected net-to-net capacitance (in fF) from CSV (`a,b,C_fF` / `net_a,net_b,c_ff`) or SPICE `.pex/.pxi`."""
+def load_cap_matrix(
+    path: str | Path,
+    top_subckt: Optional[str] = None,
+    scope_subckts: bool = False,
+) -> Tuple[Dict[Tuple[str, str], Decimal], str]:
+    """Load undirected net-to-net capacitance (in fF) from CSV (`a,b,C_fF` / `net_a,net_b,c_ff`) or SPICE `.pex/.pxi`.
+
+    Strict hierarchy guard for SPICE PEX files:
+    - Tracks `.SUBCKT` / `.ENDS` scopes and `X...` hierarchical instantiations.
+    - NEVER silently merges same-named local nets from multiple distinct `.SUBCKT` blocks!
+    - If >1 `.SUBCKT` definitions or unflattened `X...` sub-instances are present without selecting a flat `top_subckt`
+      (or explicitly requesting `scope_subckts=True` to qualify names as `<SUBCKT>.<net>`), raises `ValueError`.
+    """
     p = Path(path)
     raw = p.read_bytes()
     digest = _sha256_bytes(raw)
@@ -104,20 +115,69 @@ def load_cap_matrix(path: str | Path) -> Tuple[Dict[Tuple[str, str], Decimal], s
                 raise ValueError(f"{p}:{idx}: duplicate edge {ek}")
             caps[ek] = val
     else:
-        # SPICE / Calibre xRC capacitor list: aggregate parallel C instances between same net pair
+        # SPICE / Calibre xRC capacitor list with strict .SUBCKT scope & hierarchy guard
         joined = re.sub(r"\r?\n\s*\+", " ", text)
+        subckt_stack: List[str] = []
+        subckts_defined: List[str] = []
+        caps_by_scope: Dict[str, Dict[Tuple[str, str], Decimal]] = defaultdict(dict)
+        sub_calls_by_scope: Dict[str, List[str]] = defaultdict(list)
+
         for line in joined.splitlines():
             clean = line.split("$")[0].strip()
             if not clean or clean.startswith("*"):
                 continue
             toks = clean.split()
-            if len(toks) >= 4 and toks[0].upper().startswith("C"):
+            head = toks[0].upper()
+            if head == ".SUBCKT" and len(toks) >= 2:
+                sname = toks[1]
+                subckt_stack.append(sname)
+                subckts_defined.append(sname)
+                continue
+            if head == ".ENDS":
+                if subckt_stack:
+                    subckt_stack.pop()
+                continue
+            scope = subckt_stack[-1] if subckt_stack else "__TOP__"
+            if head.startswith("X"):
+                sub_calls_by_scope[scope].append(toks[0])
+                continue
+            if len(toks) >= 4 and head.startswith("C"):
                 na, nb, vc = toks[1], toks[2], toks[3]
                 if na == nb:
                     continue
                 val = _parse_spice_cap_fF(vc)
                 ek = _canon_edge(na, nb)
-                caps[ek] = caps.get(ek, _ZERO) + val
+                caps_by_scope[scope][ek] = caps_by_scope[scope].get(ek, _ZERO) + val
+
+        if top_subckt is not None:
+            if top_subckt not in subckts_defined:
+                raise ValueError(f"{p}: requested top_subckt '{top_subckt}' not found (defined: {subckts_defined})")
+            if sub_calls_by_scope.get(top_subckt):
+                raise ValueError(
+                    f"HIERARCHICAL_PEX_UNFLATTENED: subckt '{top_subckt}' contains unflattened sub-instances "
+                    f"{sub_calls_by_scope[top_subckt][:5]}; export a flat PEX netlist before differential auditing!"
+                )
+            caps = dict(caps_by_scope.get(top_subckt, {}))
+        elif len(subckts_defined) > 1:
+            if not scope_subckts:
+                raise ValueError(
+                    f"HIERARCHICAL_PEX_UNFLATTENED: {p.name} defines {len(subckts_defined)} subcircuits "
+                    f"{subckts_defined}; refusing to merge local nets across distinct subcircuits! "
+                    "Provide a flattened PEX netlist, --top-subckt <NAME>, or --scope-subckts."
+                )
+            for sc, smat in caps_by_scope.items():
+                prefix = "" if sc == "__TOP__" else f"{sc}."
+                for (na, nb), val in smat.items():
+                    ek = _canon_edge(f"{prefix}{na}", f"{prefix}{nb}")
+                    caps[ek] = caps.get(ek, _ZERO) + val
+        else:
+            only_scope = subckts_defined[0] if len(subckts_defined) == 1 else "__TOP__"
+            if sub_calls_by_scope.get(only_scope):
+                raise ValueError(
+                    f"HIERARCHICAL_PEX_UNFLATTENED: scope '{only_scope}' contains unflattened sub-instances "
+                    f"{sub_calls_by_scope[only_scope][:5]}; export a flat PEX netlist!"
+                )
+            caps = dict(caps_by_scope.get(only_scope, {}))
 
     if not caps:
         raise ValueError(f"{p}: no capacitance entries found")
@@ -138,10 +198,12 @@ def audit_pex_capacitance(
     out_dir: Optional[str | Path] = None,
     max_single_delta_fF: Optional[float] = None,
     max_diff_imbalance_delta_fF: Optional[float] = None,
+    top_subckt: Optional[str] = None,
+    scope_subckts: bool = False,
 ) -> Dict[str, Any]:
     """Compare baseline vs candidate PEX capacitance matrices across single-ended & differential metrics."""
-    old_caps, old_sha = load_cap_matrix(old_path)
-    new_caps, new_sha = load_cap_matrix(new_path)
+    old_caps, old_sha = load_cap_matrix(old_path, top_subckt=top_subckt, scope_subckts=scope_subckts)
+    new_caps, new_sha = load_cap_matrix(new_path, top_subckt=top_subckt, scope_subckts=scope_subckts)
 
     neighbors: Dict[str, Set[str]] = defaultdict(set)
     all_edges = sorted(set(old_caps.keys()) | set(new_caps.keys()))

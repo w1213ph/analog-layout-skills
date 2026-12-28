@@ -564,27 +564,130 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                 )
             )
 
-    # 6. Check active device terminals against physical conductors (catches disconnected or swapped terminals!)
+    # 6. Check active AND dummy device terminals against physical conductors (NEVER silently skip unrouted/unknown nets!)
     terminal_errs = 0
+    dummy_errs = 0
     pinned_or_routed = set(routed_net_roots.keys())
+    all_known_nets = {r.net for r in cell.rects if r.net} | {p.name for p in cell.pins if p.name}
+
+    def _terminal_check_layers(dev: DeviceInstance, tname: str) -> List[str]:
+        if dev.kind == "mim_cap":
+            mspec = pdk.devices["mim_cap"]
+            return [mspec["top_metal"]] if tname == "TOP" else [mspec["bottom_metal"]]
+        if tname in ("S", "D"):
+            return ["M1", "LI1"]
+        return ["M1", "LI1", "POLY"]
+
     for dev in cell.devices:
+        allowed_float = set(dev.params.get("allowed_floating_terminals", []))
         if dev.is_dummy:
+            # Verify dummy electrical tie-off: every declared terminal must carry a known net & touch matching metal
+            dum_nets: Set[str] = set()
+            for tname, tbox_list in dev.terminals.items():
+                if tname in allowed_float:
+                    continue
+                decl_net = dev.nets.get(tname, "")
+                if not decl_net:
+                    dummy_errs += 1
+                    viols.append(
+                        Violation(
+                            "gate2_lvs_lite",
+                            "MISSING_TERMINAL_NET",
+                            "HIGH",
+                            f"Dummy device '{dev.name}' terminal '{tname}' has empty net declaration",
+                            tbox_list,
+                        )
+                    )
+                    continue
+                if decl_net not in all_known_nets:
+                    dummy_errs += 1
+                    viols.append(
+                        Violation(
+                            "gate2_lvs_lite",
+                            "DUMMY_TERMINAL_MISMATCH",
+                            "HIGH",
+                            f"Dummy device '{dev.name}' terminal '{tname}' references unknown net '{decl_net}'",
+                            tbox_list,
+                        )
+                    )
+                    continue
+                dum_nets.add(decl_net)
+                tbb = BBox(*tbox_list)
+                hit_roots: Set[int] = set()
+                for lyr in _terminal_check_layers(dev, tname):
+                    for nid in by_layer.get(lyr, []):
+                        if cond_rects[nid][1].bbox.touches_or_intersects(tbb, tol=0.05):
+                            hit_roots.add(uf.find(nid))
+                if not hit_roots:
+                    dummy_errs += 1
+                    viols.append(
+                        Violation(
+                            "gate2_lvs_lite",
+                            "DUMMY_TERMINAL_MISMATCH",
+                            "HIGH",
+                            f"Dummy device '{dev.name}' terminal '{tname}' ('{decl_net}') touches no physical conductor",
+                            tbox_list,
+                        )
+                    )
+                else:
+                    actual_nets = {n for rt in hit_roots for n in comp_nets.get(rt, set())}
+                    if decl_net not in actual_nets:
+                        dummy_errs += 1
+                        viols.append(
+                            Violation(
+                                "gate2_lvs_lite",
+                                "DUMMY_TERMINAL_MISMATCH",
+                                "HIGH",
+                                f"Dummy device '{dev.name}' terminal '{tname}' declared as '{decl_net}' physically touches {sorted(actual_nets)}",
+                                tbox_list,
+                            )
+                        )
+            if dev.device_role == "TRUE_DUMMY":
+                all_dum_decl = {v for v in dev.nets.values() if v} | dum_nets
+                if len(all_dum_decl) > 1:
+                    dummy_errs += 1
+                    viols.append(
+                        Violation(
+                            "gate2_lvs_lite",
+                            "DUMMY_TERMINAL_MISMATCH",
+                            "HIGH",
+                            f"TRUE_DUMMY '{dev.name}' terminals must be shorted to one tie net, found {sorted(all_dum_decl)}",
+                            dev.bbox.to_list(),
+                        )
+                    )
             continue
+
         for tname, tbox_list in dev.terminals.items():
+            if tname in allowed_float:
+                continue
             decl_net = dev.nets.get(tname, "")
-            if not decl_net or decl_net not in pinned_or_routed:
+            if not decl_net:
+                terminal_errs += 1
+                viols.append(
+                    Violation(
+                        "gate2_lvs_lite",
+                        "MISSING_TERMINAL_NET",
+                        "CRITICAL",
+                        f"Active device '{dev.name}' terminal '{tname}' has empty/missing net declaration",
+                        tbox_list,
+                    )
+                )
+                continue
+            if decl_net not in all_known_nets:
+                terminal_errs += 1
+                viols.append(
+                    Violation(
+                        "gate2_lvs_lite",
+                        "UNKNOWN_NET",
+                        "CRITICAL",
+                        f"Active device '{dev.name}' terminal '{tname}' declared on non-existent/unrouted net '{decl_net}'",
+                        tbox_list,
+                    )
+                )
                 continue
             tbb = BBox(*tbox_list)
-            # Determine which physical layers belong to this terminal
-            if dev.kind == "mim_cap":
-                mspec = pdk.devices["mim_cap"]
-                check_lyrs = [mspec["top_metal"]] if tname == "TOP" else [mspec["bottom_metal"]]
-            elif tname in ("S", "D"):
-                # MOS S/D terminals are accessed on M1/LI1 (POLY fingers cross underneath oxide and do not short S/D)
-                check_lyrs = ["M1", "LI1"]
-            else:
-                check_lyrs = ["M1", "LI1", "POLY"]
-            hit_roots: Set[int] = set()
+            check_lyrs = _terminal_check_layers(dev, tname)
+            hit_roots = set()
             for lyr in check_lyrs:
                 for nid in by_layer.get(lyr, []):
                     if cond_rects[nid][1].bbox.touches_or_intersects(tbb, tol=0.05):
@@ -601,6 +704,25 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                     )
                 )
                 continue
+            if decl_net not in pinned_or_routed:
+                # Allow shared-diffusion internal node ONLY if another device also shares the exact same connected conductor island!
+                peer_count = sum(
+                    1
+                    for other in cell.devices
+                    if other.name != dev.name and decl_net in other.nets.values()
+                )
+                if peer_count == 0:
+                    terminal_errs += 1
+                    viols.append(
+                        Violation(
+                            "gate2_lvs_lite",
+                            "UNROUTED_DEVICE_TERMINAL",
+                            "CRITICAL",
+                            f"Active device '{dev.name}' terminal '{tname}' net '{decl_net}' has no route, pin, or peer connection",
+                            tbox_list,
+                        )
+                    )
+                    continue
             # Check that terminal's physical conductor connects to the declared net's pin/routed conductor!
             expected_roots = pin_root_map.get(decl_net) or routed_net_roots.get(decl_net, set())
             if expected_roots and not (hit_roots & expected_roots):
@@ -615,6 +737,152 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                         tbox_list,
                     )
                 )
+
+    # 6b. IR Device Parameter <-> Physical IR Geometry Consistency Check (catches mutated PCell params vs static boxes!)
+    param_geom_errs = 0
+    geom_tol = max(2.0 * pdk.mfg_grid_um, 0.02)
+    rects_by_layer_all: Dict[str, List[Rect]] = {}
+    for r in cell.rects:
+        rects_by_layer_all.setdefault(r.layer, []).append(r)
+
+    for dev in cell.devices:
+        dbb = dev.bbox
+        if dev.kind == "mim_cap":
+            pw = dev.params.get("w_um")
+            pl = dev.params.get("l_um")
+            if pw is not None and pl is not None:
+                pw_f, pl_f = float(pw), float(pl)
+                if "TOP" in dev.terminals:
+                    tbb = BBox(*dev.terminals["TOP"])
+                    if abs(tbb.width - pw_f) > geom_tol or abs(tbb.height - pl_f) > geom_tol:
+                        param_geom_errs += 1
+                        viols.append(
+                            Violation(
+                                "gate2_lvs_lite",
+                                "PARAM_GEOMETRY_MISMATCH",
+                                "CRITICAL",
+                                f"MIM '{dev.name}' params ({pw_f:.3f}x{pl_f:.3f}um) disagree with TOP terminal geometry ({tbb.width:.3f}x{tbb.height:.3f}um)",
+                                dbb.to_list(),
+                            )
+                        )
+                mim_rects = [
+                    r
+                    for r in rects_by_layer_all.get("MIM", [])
+                    if r.x0 >= dbb.x0 - 0.05 and r.y0 >= dbb.y0 - 0.05 and r.x1 <= dbb.x1 + 0.05 and r.y1 <= dbb.y1 + 0.05
+                ]
+                if mim_rects:
+                    mr = max(mim_rects, key=lambda r: r.area)
+                    if abs(mr.width - pw_f) > geom_tol or abs(mr.height - pl_f) > geom_tol:
+                        param_geom_errs += 1
+                        viols.append(
+                            Violation(
+                                "gate2_lvs_lite",
+                                "PARAM_GEOMETRY_MISMATCH",
+                                "CRITICAL",
+                                f"MIM '{dev.name}' params ({pw_f:.3f}x{pl_f:.3f}um) disagree with drawn MIM dielectric ({mr.width:.3f}x{mr.height:.3f}um)",
+                                dbb.to_list(),
+                            )
+                        )
+                if "cap_fF" in dev.params and "mim_cap" in pdk.devices:
+                    cdens = float(pdk.devices["mim_cap"].get("cap_density_fF_um2", 0.0))
+                    if cdens > 0:
+                        exp_c = pw_f * pl_f * cdens
+                        act_c = float(dev.params["cap_fF"])
+                        if exp_c > 0 and abs(act_c - exp_c) / exp_c > 0.05:
+                            param_geom_errs += 1
+                            viols.append(
+                                Violation(
+                                    "gate2_lvs_lite",
+                                    "PARAM_GEOMETRY_MISMATCH",
+                                    "CRITICAL",
+                                    f"MIM '{dev.name}' cap_fF={act_c:.2f} disagrees with w*l*density={exp_c:.2f} fF",
+                                    dbb.to_list(),
+                                )
+                            )
+        elif dev.kind in ("nmos", "pmos"):
+            fw_p = dev.params.get("fw_um")
+            l_p = dev.params.get("l_um")
+            nf_p = dev.params.get("nf")
+            diffs = [
+                r
+                for r in rects_by_layer_all.get("DIFF", [])
+                if r.x0 >= dbb.x0 - 0.05 and r.y0 >= dbb.y0 - 0.05 and r.x1 <= dbb.x1 + 0.05 and r.y1 <= dbb.y1 + 0.05
+            ]
+            if diffs and fw_p is not None:
+                dr = max(diffs, key=lambda r: r.area)
+                if abs(dr.height - float(fw_p)) > geom_tol:
+                    param_geom_errs += 1
+                    viols.append(
+                        Violation(
+                            "gate2_lvs_lite",
+                            "PARAM_GEOMETRY_MISMATCH",
+                            "CRITICAL",
+                            f"MOS '{dev.name}' param fw_um={float(fw_p):.3f} != drawn DIFF height {dr.height:.3f}um",
+                            dbb.to_list(),
+                        )
+                    )
+                if nf_p is not None and l_p is not None:
+                    # Vertical poly fingers cross DIFF strictly in Y
+                    fingers = [
+                        r
+                        for r in rects_by_layer_all.get("POLY", [])
+                        if r.x0 >= dr.x0 - 0.01 and r.x1 <= dr.x1 + 0.01 and r.y0 < dr.y0 + 0.01 and r.y1 > dr.y1 - 0.01
+                    ]
+                    if fingers:
+                        if len(fingers) != int(round(float(nf_p))):
+                            param_geom_errs += 1
+                            viols.append(
+                                Violation(
+                                    "gate2_lvs_lite",
+                                    "PARAM_GEOMETRY_MISMATCH",
+                                    "CRITICAL",
+                                    f"MOS '{dev.name}' param nf={int(round(float(nf_p)))} != drawn POLY finger count {len(fingers)}",
+                                    dbb.to_list(),
+                                )
+                            )
+                        elif any(abs(fg.width - float(l_p)) > geom_tol for fg in fingers):
+                            param_geom_errs += 1
+                            viols.append(
+                                Violation(
+                                    "gate2_lvs_lite",
+                                    "PARAM_GEOMETRY_MISMATCH",
+                                    "CRITICAL",
+                                    f"MOS '{dev.name}' param l_um={float(l_p):.3f} != drawn POLY finger widths {[round(f.width, 3) for f in fingers]}",
+                                    dbb.to_list(),
+                                )
+                            )
+        elif dev.kind in ("resistor", "res"):
+            rw_p = dev.params.get("w_um")
+            sl_p = dev.params.get("seg_l_um")
+            res_rects = [
+                r
+                for r in rects_by_layer_all.get("RES", [])
+                if r.x0 >= dbb.x0 - 0.05 and r.y0 >= dbb.y0 - 0.05 and r.x1 <= dbb.x1 + 0.05 and r.y1 <= dbb.y1 + 0.05
+            ]
+            if res_rects and rw_p is not None:
+                if any(abs(min(r.width, r.height) - float(rw_p)) > geom_tol for r in res_rects):
+                    param_geom_errs += 1
+                    viols.append(
+                        Violation(
+                            "gate2_lvs_lite",
+                            "PARAM_GEOMETRY_MISMATCH",
+                            "CRITICAL",
+                            f"Resistor '{dev.name}' param w_um={float(rw_p):.3f} disagrees with drawn RES strips",
+                            dbb.to_list(),
+                        )
+                    )
+            if res_rects and sl_p is not None:
+                if any(abs(max(r.width, r.height) - float(sl_p)) > geom_tol for r in res_rects):
+                    param_geom_errs += 1
+                    viols.append(
+                        Violation(
+                            "gate2_lvs_lite",
+                            "PARAM_GEOMETRY_MISMATCH",
+                            "CRITICAL",
+                            f"Resistor '{dev.name}' param seg_l_um={float(sl_p):.3f} disagrees with drawn RES strip lengths",
+                            dbb.to_list(),
+                        )
+                    )
 
     # 7. Verify Top-Down Parent-Child Interface Pin-Abutment Contracts (zero-crossover inter-block alignment!)
     iface_errs = 0
@@ -720,6 +988,8 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
             "physical_shorts": physical_shorts,
             "physical_opens": physical_opens,
             "terminal_errs": terminal_errs,
+            "dummy_errs": dummy_errs,
+            "param_geom_errs": param_geom_errs,
             "interface_errs": iface_errs,
             "device_count_errs": device_count_errs,
             "extracted_conductors": len(comp_nets),
@@ -1759,6 +2029,73 @@ def check_artifacts_and_visual_gate(
 # Full 6-Gate + 3-Tier Verification Orchestrator & Staleness Checker
 # ---------------------------------------------------------------------------
 
+def _is_sha256_hex(val: Any) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdefABCDEF" for c in val)
+
+
+def _validate_stage_evidence(stage_key: str, evidence: Dict[str, Any]) -> Tuple[bool, str]:
+    """Require concrete cryptographic tool evidence before accepting any external PASS stage."""
+    if not isinstance(evidence, dict) or not evidence:
+        return False, f"Stage '{stage_key}' marked PASS without cryptographic tool evidence"
+    if stage_key == "Foundry DRC (Magic / Calibre)":
+        rec = evidence.get("calibre_drc") or evidence.get("magic_drc") or evidence.get("drc")
+        if not isinstance(rec, dict):
+            return False, "Missing calibre_drc / magic_drc evidence record"
+        if not rec.get("file") or not _is_sha256_hex(rec.get("sha256")):
+            return False, "DRC evidence missing file name or 64-hex sha256"
+        if int(rec.get("executed_rules", 0)) <= 0:
+            return False, "DRC evidence executed_rules <= 0"
+        if not (rec.get("module_clean") is True or rec.get("full_chip_clean") is True):
+            return False, "DRC evidence does not certify module_clean or full_chip_clean"
+        return True, "ok"
+    if stage_key == "Foundry LVS (Netgen / Calibre)":
+        rec = evidence.get("calibre_lvs") or evidence.get("netgen_lvs") or evidence.get("lvs")
+        if not isinstance(rec, dict):
+            return False, "Missing calibre_lvs / netgen_lvs evidence record"
+        if not rec.get("file") or not _is_sha256_hex(rec.get("sha256")):
+            return False, "LVS evidence missing file name or 64-hex sha256"
+        if not (rec.get("clean") is True or rec.get("status") == "PASS"):
+            return False, "LVS evidence does not certify clean/PASS match"
+        return True, "ok"
+    if stage_key == "Foundry ERC / Antenna / CMP Density":
+        rec = evidence.get("calibre_antenna") or evidence.get("erc_antenna") or evidence.get("antenna")
+        if not isinstance(rec, dict):
+            return False, "Missing calibre_antenna / erc_antenna evidence record"
+        if not rec.get("file") or not _is_sha256_hex(rec.get("sha256")):
+            return False, "ERC/Antenna evidence missing file name or 64-hex sha256"
+        if not (rec.get("full_chip_clean") is True or rec.get("status") == "PASS"):
+            return False, "ERC/Antenna evidence does not certify clean/PASS"
+        return True, "ok"
+    if stage_key == "Distributed PEX + Full-PVT/MC Post-Sim":
+        rec = evidence.get("pex_postsim") or evidence.get("calibre_xrc")
+        if not isinstance(rec, dict):
+            return False, "Missing pex_postsim / calibre_xrc evidence record"
+        has_hash = any(_is_sha256_hex(rec.get(k)) for k in ("sha256", "netlist_sha256", "report_sha256"))
+        if not has_hash or rec.get("status") != "PASS":
+            return False, "PEX/Post-Sim evidence missing valid 64-hex sha256 or status=='PASS'"
+        return True, "ok"
+    return False, f"Unknown stage '{stage_key}'"
+
+
+def _validate_review_evidence(
+    rec: Any,
+    layout_sha: str,
+    preview_sha: Optional[str],
+    label: str,
+) -> Tuple[bool, str]:
+    if not isinstance(rec, dict):
+        return False, f"{label} marked PASS without bound reviewer approval record"
+    if not str(rec.get("reviewer", "")).strip() or not str(rec.get("timestamp", "")).strip():
+        return False, f"{label} record missing reviewer or timestamp"
+    if rec.get("bound_layout_sha256") != layout_sha:
+        return False, f"{label} record bound_layout_sha256 mismatch or missing"
+    if preview_sha and rec.get("preview_sha256") != preview_sha:
+        return False, f"{label} record preview_sha256 mismatch or missing"
+    if rec.get("status", "PASS") != "PASS":
+        return False, f"{label} record status is not PASS"
+    return True, "ok"
+
+
 def verify_layout(
     cell: LayoutCell,
     pdk: PDKProfile,
@@ -1767,6 +2104,8 @@ def verify_layout(
     external_signoff_override: Optional[Dict[str, Any]] = None,
     visual_review_status: str = "NOT RUN",
     human_approval_status: str = "NOT RUN",
+    review_signoff_evidence: Optional[Dict[str, Any]] = None,
+    require_constraints: bool = False,
 ) -> SignoffReport:
     layout_sha = cell.sha256()
     g1 = check_drc(cell, pdk)
@@ -1782,17 +2121,50 @@ def verify_layout(
         human_approval_status=human_approval_status,
     )
 
+    # Honest constraint coverage reporting (never mistake an empty-constraint precheck for full electrical coverage!)
+    active_devs_cnt = sum(1 for d in cell.devices if not d.is_dummy)
+    has_constraints = bool(cell.matching_groups or cell.diff_pairs or cell.net_budgets)
+    constraint_scope = "CONSTRAINED_CHECK" if (has_constraints or active_devs_cnt < 2) else "GEOMETRY_PRECHECK_ONLY"
+    g4.metrics["constraint_scope"] = constraint_scope
+    g4.metrics["matching_groups_count"] = len(cell.matching_groups)
+    g4.metrics["diff_pairs_count"] = len(cell.diff_pairs)
+    g5.metrics["net_budgets_count"] = len(cell.net_budgets)
+    if require_constraints and active_devs_cnt >= 2 and not has_constraints:
+        g4.status = "FAIL"
+        g4.violations.append(
+            Violation(
+                "gate4_beyond_drc",
+                "MISSING_REQUIRED_CONSTRAINTS",
+                "CRITICAL",
+                f"Multi-device cell ({active_devs_cnt} active devices) has 0 matching_groups, 0 diff_pairs, and 0 net_budgets under require_constraints=True!",
+            )
+        )
+
     ext: Dict[str, str] = {
         "Foundry DRC (Magic / Calibre)": "NOT RUN",
         "Foundry LVS (Netgen / Calibre)": "NOT RUN",
         "Foundry ERC / Antenna / CMP Density": "NOT RUN",
         "Distributed PEX + Full-PVT/MC Post-Sim": "NOT RUN",
     }
-    ext_stale = False
+    ext_invalid = False
     if external_signoff_override:
+        stages = external_signoff_override.get("stages", external_signoff_override)
+        evidence = external_signoff_override.get("evidence", {})
+        claims_pass = any(stages.get(k) == "PASS" for k in ext)
         bound_sha = external_signoff_override.get("bound_layout_sha256")
-        if bound_sha and bound_sha != layout_sha:
-            ext_stale = True
+        if claims_pass and not bound_sha:
+            ext_invalid = True
+            g6.status = "FAIL"
+            g6.violations.append(
+                Violation(
+                    "gate6_artifacts",
+                    "MISSING_SIGNOFF_BINDING",
+                    "CRITICAL",
+                    "External signoff claims PASS without bound_layout_sha256 binding to current layout IR!",
+                )
+            )
+        elif bound_sha and bound_sha != layout_sha:
+            ext_invalid = True
             g6.status = "FAIL"
             g6.violations.append(
                 Violation(
@@ -1803,10 +2175,52 @@ def verify_layout(
                 )
             )
         else:
-            stages = external_signoff_override.get("stages", external_signoff_override)
-            for k, v in stages.items():
-                if k in ext and v in VALID_EXTERNAL_STATES:
+            for k in ext:
+                v = stages.get(k)
+                if v in VALID_EXTERNAL_STATES:
+                    if v == "PASS":
+                        ok_ev, reason_ev = _validate_stage_evidence(k, evidence)
+                        if not ok_ev:
+                            ext_invalid = True
+                            g6.status = "FAIL"
+                            g6.violations.append(
+                                Violation(
+                                    "gate6_artifacts",
+                                    "UNSUPPORTED_SIGNOFF_CLAIM",
+                                    "CRITICAL",
+                                    f"Rejected unverified PASS for '{k}': {reason_ev}",
+                                )
+                            )
+                            continue
                     ext[k] = v
+
+    # Validate human & visual review signoff records (bare manual "PASS" strings cannot unlock TAPEOUT_READY!)
+    approvals = review_signoff_evidence or (external_signoff_override or {}).get("signoff_approvals") or {}
+    vis_verified = False
+    hum_verified = False
+    if review["visual_review"] == "PASS":
+        vis_ok, vis_msg = _validate_review_evidence(
+            approvals.get("visual_review"), layout_sha, hashes.get("preview_sha256"), "visual_review"
+        )
+        if vis_ok:
+            vis_verified = True
+        else:
+            g6.violations.append(
+                Violation("gate6_artifacts", "UNSUPPORTED_SIGNOFF_CLAIM", "HIGH", f"visual_review PASS not backed by bound approval record: {vis_msg}")
+            )
+    if review["human_approval"] == "PASS":
+        hum_ok, hum_msg = _validate_review_evidence(
+            approvals.get("human_approval"), layout_sha, hashes.get("preview_sha256"), "human_approval"
+        )
+        if hum_ok:
+            hum_verified = True
+        else:
+            g6.violations.append(
+                Violation("gate6_artifacts", "UNSUPPORTED_SIGNOFF_CLAIM", "HIGH", f"human_approval PASS not backed by bound approval record: {hum_msg}")
+            )
+    g6.metrics["visual_review_verified"] = vis_verified
+    g6.metrics["human_approval_verified"] = hum_verified
+    g6.metrics["constraint_scope"] = constraint_scope
 
     gates = {
         "gate1_drc": g1,
@@ -1820,7 +2234,7 @@ def verify_layout(
     internal_core_ok = (
         all(gates[k].status == "PASS" for k in ("gate1_drc", "gate2_lvs_lite", "gate3_density", "gate4_beyond_drc", "gate5_parasitics"))
         and g6.status != "FAIL"
-        and not ext_stale
+        and not ext_invalid
     )
 
     foundry_drc_lvs_ok = (
@@ -1830,8 +2244,8 @@ def verify_layout(
     all_ext_ok = all(v == "PASS" for v in ext.values())
     all_reviews_ok = (
         g6.status == "PASS"
-        and review["visual_review"] == "PASS"
-        and review["human_approval"] == "PASS"
+        and vis_verified
+        and hum_verified
     )
 
     if not internal_core_ok:

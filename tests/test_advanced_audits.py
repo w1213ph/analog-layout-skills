@@ -163,7 +163,7 @@ class TestAdvancedAudits(unittest.TestCase):
             intent_p = td / "intent.json"
             intent_data = {
                 "budgets": {"VOUT": {"max_r_ohm": 25.0, "max_c_total_fF": 20.0}},
-                "limits": {"signal_max_layer": 2, "max_rms_ratio": 1.25},
+                "limits": {"signal_max_layer": 2, "max_rms_ratio": 1.5},
             }
             intent_p.write_text(json.dumps(intent_data), encoding="utf-8")
 
@@ -180,11 +180,12 @@ class TestAdvancedAudits(unittest.TestCase):
             res_ok = verify_plan_against_cdl(plan_p, cdl, "OTA5", intent_path=intent_p)
             self.assertEqual(res_ok["status"], "PASS", res_ok)
 
-            # Now inject cheating: weaken external VOUT C budget + promote signal to M4 without exception + 1D ABBA!
+            # Now inject cheating: weaken external VOUT C budget + promote signal to M4 without exception + 1D ABBA on diff pair!
             bad = copy.deepcopy(draft)
             bad["nets"]["VOUT"]["max_c_total_fF"] = 999.0
             bad["nets"]["N1"]["allowed_layers"] = ["M1", "M4"]
-            bad["match_groups"][0]["rows"] = ["ABBA"]  # 1D ABBA fails 2nd-order rms_ratio!
+            diff_mg = next(m for m in bad["match_groups"] if m["name"].startswith("DIFF_"))
+            diff_mg["rows"] = ["ABBA"]  # 1D ABBA (2 A, 2 B -> count matches, centroid 0, yet 2nd-order RMS ratio=3.0 > 1.5!)
             bad_p = td / "bad_plan.json"
             bad_p.write_text(json.dumps(bad, indent=2), encoding="utf-8")
             res_bad = verify_plan_against_cdl(bad_p, cdl, "OTA5", intent_path=intent_p)

@@ -26,16 +26,37 @@ procedure(als_reg_via(logicalVia viaDefName cutSize cutSpacing)
   t
 )
 
-procedure(als_open_cell(libName cellName @optional (viewName "layout"))
+procedure(als_open_cell(libName cellName @optional (viewName "layout_ai_v001") (allowOverwriteBaseline nil))
   let((cv)
     unless(ddGetObj(libName)
       error("[ALS] Target Virtuoso library '%s' does not exist. Create or attach techfile first." libName)
+    )
+    ;; Non-destructive baseline guard: NEVER overwrite an existing official 'layout' view unless explicitly authorized!
+    when(and(viewName == "layout" ddGetObj(libName cellName "layout") not(allowOverwriteBaseline))
+      error("[ALS][PROTECTED] Refusing to overwrite existing baseline %s/%s/layout! Use als_open_candidate_cell() or pass allowOverwriteBaseline=t." libName cellName)
     )
     cv = dbOpenCellViewByType(libName cellName viewName "maskLayout" "w")
     unless(cv
       error("[ALS] Failed to open %s/%s/%s for write." libName cellName viewName)
     )
     cv
+  )
+)
+
+procedure(als_open_candidate_cell(libName cellName @optional (prefix "layout_ai_v"))
+  ;; Allocate the next non-destructive candidate view (e.g. layout_ai_v001, layout_ai_v002, ...)
+  let((idx vname)
+    unless(ddGetObj(libName)
+      error("[ALS] Target Virtuoso library '%s' does not exist." libName)
+    )
+    idx = 1
+    vname = sprintf(nil "%s%03d" prefix idx)
+    while(ddGetObj(libName cellName vname)
+      idx = idx + 1
+      vname = sprintf(nil "%s%03d" prefix idx)
+    )
+    printf("[ALS] Opening non-destructive candidate view %s/%s/%s (baseline protected).\n" libName cellName vname)
+    dbOpenCellViewByType(libName cellName vname "maskLayout" "w")
   )
 )
 
@@ -81,7 +102,7 @@ procedure(als_pr_boundary(cv x0 y0 x1 y1)
   dbCreatePRBoundary(cv list(list(x0 y0) list(x1 y0) list(x1 y1) list(x0 y1)))
 )
 
-procedure(als_via_array(cv logicalVia cx cy rows cols @optional (netName ""))
+procedure(als_via_array(cv logicalVia cx cy rows cols @optional (netName "") (strict t))
   let((vinfo viaDefName tech tfViaDef via net)
     vinfo = ALS_VIA_TBL[logicalVia]
     unless(vinfo
@@ -98,14 +119,25 @@ procedure(als_via_array(cv logicalVia cx cy rows cols @optional (netName ""))
         "R0"
         list(list("cutRows" rows) list("cutColumns" cols))
       )
+      unless(via
+        if(strict then
+          error("[ALS][FATAL] dbCreateVia failed for ViaDef '%s' at (%.4f %.4f) on net '%s'; aborting save!" viaDefName cx cy netName)
+        else
+          printf("[ALS][WARN] dbCreateVia returned nil for '%s' at (%.4f %.4f).\n" viaDefName cx cy)
+        )
+      )
       when(and(via stringp(netName) strlen(netName) > 0)
         net = dbMakeNet(cv netName)
         dbAddFigToNet(via net)
       )
       via
     else
-      printf("[ALS][WARN] ViaDef '%s' not found in techfile; verify your local PDK profile.\n" viaDefName)
-      nil
+      if(strict then
+        error("[ALS][FATAL] ViaDef '%s' not found in techfile; aborting candidate cell save (prevents open-circuit OA)!" viaDefName)
+      else
+        printf("[ALS][WARN] ViaDef '%s' not found in techfile; verify your local PDK profile.\n" viaDefName)
+        nil
+      )
     )
   )
 )
@@ -156,4 +188,57 @@ procedure(als_inst_term_bbox(inst termName)
   )
 )
 
-printf("[ALS] Loaded analog_lay_lib.il (native PCell + routing engine) successfully.\n")
+procedure(als_inst_term_shapes(inst termName)
+  ;; Read back EVERY individual physical metal pin shape (list of (lpp bbox)) of a native PCell terminal
+  ;; in parent coordinates (avoids treating hollow gaps between disconnected multi-finger stripes as legal landing!).
+  let((mcv term out bb)
+    out = nil
+    mcv = inst~>master
+    when(mcv
+      term = dbFindTermByName(mcv termName)
+      when(term
+        foreach(pin term~>pins
+          foreach(fig pin~>figs
+            bb = dbTransformBBox(fig~>bBox inst~>transform)
+            out = cons(list(fig~>lpp bb) out)
+          )
+        )
+      )
+    )
+    reverse(out)
+  )
+)
+
+procedure(als_verify_inst_term_landing(inst termName x y @optional (tol 0.02))
+  ;; Verify that coordinate (x y) physically lands on an actual metal pin shape of native PCell inst/termName.
+  let((shapes hit bb)
+    shapes = als_inst_term_shapes(inst termName)
+    hit = nil
+    foreach(sh shapes
+      bb = cadr(sh)
+      when(and(x >= caar(bb) - tol x <= caadr(bb) + tol y >= cadar(bb) - tol y <= cadadr(bb) + tol)
+        hit = t
+      )
+    )
+    hit
+  )
+)
+
+procedure(als_verify_pcell_readback(inst expectedName @optional (strict t))
+  ;; Read back live evaluated native PCell bbox & terminal shapes before saving candidate OA.
+  let((mcv bb tcnt)
+    mcv = inst~>master
+    bb = inst~>bBox
+    tcnt = if(mcv then length(mcv~>terminals) else 0)
+    when(or(null(mcv) null(bb) tcnt == 0)
+      if(strict then
+        error("[ALS][FATAL] Native PCell '%s' failed live OA readback (master/bbox/terminals empty)!" expectedName)
+      else
+        printf("[ALS][WARN] Native PCell '%s' readback empty.\n" expectedName)
+      )
+    )
+    t
+  )
+)
+
+printf("[ALS] Loaded analog_lay_lib.il (native PCell + strict ViaDef + non-destructive candidate view engine) successfully.\n")

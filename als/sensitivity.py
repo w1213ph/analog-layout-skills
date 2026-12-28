@@ -73,16 +73,15 @@ def derive_budgets_from_sensitivity(
     margin_map = {m.name: m.allowed_delta() for m in margins}
     budgets: List[CriticalNetBudget] = []
 
-    # Count how many nets significantly affect each metric so budget is shared fairly (RSS/N sharing)
-    n_cap_nets: Dict[str, int] = {}
-    n_res_nets: Dict[str, int] = {}
+    # Count ALL active sensitivity terms (C_gnd + R_series + C_coup) jointly per metric so
+    # cumulative degradation across ALL nets and ALL parasitic types strictly satisfies:
+    #   sum_{net, type} |s_{net,type}| * B_{net,type} <= allowed_delta(metric) * safety_factor
+    n_total_terms: Dict[str, int] = {}
     for row in sensitivities:
-        for mk, sv in row.d_metric_per_fF.items():
-            if abs(sv) > 1e-12:
-                n_cap_nets[mk] = n_cap_nets.get(mk, 0) + 1
-        for mk, sv in row.d_metric_per_ohm.items():
-            if abs(sv) > 1e-12:
-                n_res_nets[mk] = n_res_nets.get(mk, 0) + 1
+        for dmap in (row.d_metric_per_fF, row.d_metric_per_ohm, row.d_metric_per_fF_coup):
+            for mk, sv in dmap.items():
+                if abs(sv) > 1e-12:
+                    n_total_terms[mk] = n_total_terms.get(mk, 0) + 1
 
     for row in sensitivities:
         c_limits: List[float] = []
@@ -91,17 +90,17 @@ def derive_budgets_from_sensitivity(
 
         for mk, sv in row.d_metric_per_fF.items():
             if abs(sv) > 1e-12 and mk in margin_map:
-                share = margin_map[mk] * safety_factor / max(1, n_cap_nets.get(mk, 1))
+                share = margin_map[mk] * safety_factor / max(1, n_total_terms.get(mk, 1))
                 c_limits.append(share / abs(sv))
 
         for mk, sv in row.d_metric_per_ohm.items():
             if abs(sv) > 1e-12 and mk in margin_map:
-                share = margin_map[mk] * safety_factor / max(1, n_res_nets.get(mk, 1))
+                share = margin_map[mk] * safety_factor / max(1, n_total_terms.get(mk, 1))
                 r_limits.append(share / abs(sv))
 
         for mk, sv in row.d_metric_per_fF_coup.items():
             if abs(sv) > 1e-12 and mk in margin_map:
-                share = margin_map[mk] * safety_factor * 0.5
+                share = margin_map[mk] * safety_factor / max(1, n_total_terms.get(mk, 1))
                 cc_limits.append(share / abs(sv))
 
         max_c = round(min(c_limits), 2) if c_limits else None

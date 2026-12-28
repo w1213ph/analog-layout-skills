@@ -62,10 +62,13 @@ python examples/04-smic18mmrf-pcell-mirror/build.py
 # 5. SMIC 0.18 µm 负责人全对称翼式示范宏：中央 1:8 共质心 + 双端栅差分 + 齐平 Decap，左右镜像 MIM 翼 + 双 InterfaceContract + 双保护环/DNW + 3 视图渲染
 python examples/05-smic18mmrf-design-lead-analog-macro/build.py
 
-# 6. 运行 35 项故障注入、高级审计与双后端单元测试（覆盖开路/缺孔/短路/器件数锁/二阶矩/布孔跨距/器件禁穿与M1-M2限层/CDL规划防作弊/GDS冻结窗差分/PEX差分耦合/Virtuoso+Calibre签核台账）
+# 6. 运行 46 项故障注入、红队反例与双后端单元测试（含器件守恒、参数-几何一致性、未连端/Dummy核查、CDL防绕过、GDS PATH宽变更、层级PEX隔离、签核证据防伪与联合预算校验）
 python -m unittest discover -s tests -v
 
-# 7. 高级独立审计命令行（零 Cadence 依赖即可运行）
+# 7. 工程模式端到端联合验收（强制绑定 CDL <-> intent.json <-> plan.json <-> Layout IR <-> GDS）
+python scripts/verify_project.py --source <source.cdl> --top <TOP> --intent <intent.json> --plan layout_plan.json --layout <cell>.layout.json --gds <cell>.gds --pdk profiles/smic18mmrf.json --mode engineering
+
+# 8. 独立专项审计命令行（零 Cadence 依赖即可运行）
 python scripts/check_plan.py --init --cdl <source.cdl> --top <TOP> --out layout_plan.json
 python scripts/diff_gds.py --old <base.gds> --new <cand.gds> --top <TOP> --freeze 61/0 --allow-window 63/0@0,0,20,20
 python scripts/audit_pex_caps.py --old <base.csv> --new <cand.csv> --pair VIP VIN --out out/pex_audit
