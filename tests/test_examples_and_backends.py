@@ -13,8 +13,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from als.gds_diff import inspect_gds_integrity
 from als.gds_writer import inspect_gds, write_gds
 from als.pdk import load_pdk
+from als.project_verifier import verify_project
 from als.renderer import render_svg
 from als.sensitivity import (
     MetricMarginSpec,
@@ -25,6 +27,7 @@ from als.sensitivity import (
 )
 from als.verifier import verify_layout
 from als.virtuoso_emitter import check_skill_paren_balance, emit_virtuoso_skill
+from als.virtuoso_runner import parse_calibre_erc_summary
 
 
 def _load_module(path: Path, mod_name: str):
@@ -128,6 +131,127 @@ class TestExamplesAndBackends(unittest.TestCase):
             check_skill_paren_balance(pcell_code)
             self.assertIn('"smic18mmrf" "n18_ckt"', pcell_code)
             self.assertIn('"smic18mmrf" "mim2_ckt"', pcell_code)
+
+    def test_example_06_smic18mmrf_miller_ota_closed_loop(self) -> None:
+        smic_pdk_path = ROOT / "profiles" / "smic18mmrf.json"
+        smic_pdk = load_pdk(smic_pdk_path)
+        self.assertAlmostEqual(smic_pdk.mfg_grid_um, 0.001, places=6)
+        mod = _load_module(ROOT / "examples" / "06-smic18mmrf-two-stage-miller-ota" / "build.py", "ex06_mod")
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            cdl_p = mod.emit_ota_cdl(td / "smic18mmrf_miller_ota.cdl")
+            intent_p, plan_p = mod.emit_ota_intent_and_plan(cdl_p, td / "intent.json", td / "plan.json")
+            cell = mod.build_two_stage_miller_ota(smic_pdk_path)
+            self.assertAlmostEqual(cell.symmetry_axis_x or 0.0, 0.0, places=3)
+            self.assertEqual(len(cell.devices), 42)
+            self.assertEqual(len([d for d in cell.devices if not d.is_dummy]), 32)
+            ir_p = cell.save_json(td / f"{cell.name}.layout.json")
+            gds_p = td / f"{cell.name}.gds"
+            il_pcell_p = td / f"{cell.name}_pcell.il"
+            svg_p = td / f"{cell.name}.svg"
+            write_gds(cell, smic_pdk, gds_p)
+            render_svg(cell, smic_pdk, svg_p)
+            rep = verify_layout(cell, smic_pdk, visual_preview_path=str(svg_p), gds_path=str(gds_p))
+            self.assertEqual(rep.verification_level, "INTERNAL_CHECK_PASS", rep.to_markdown())
+            self.assertEqual(rep.beyond_drc_score, 100.0, rep.to_markdown())
+
+            emit_virtuoso_skill(cell, smic_pdk, il_pcell_p, lib_name="ALS_OTA_DEMO", mode="pcell")
+            pcell_code = il_pcell_p.read_text(encoding="utf-8")
+            check_skill_paren_balance(pcell_code)
+            for master in ('"n18_ckt"', '"p18_ckt"', '"mim2_ckt"', '"rpposab_ckt"'):
+                self.assertIn(master, pcell_code)
+
+            vp = verify_project(
+                source_cdl=cdl_p,
+                top_cell="smic18mmrf_miller_ota",
+                plan_path=plan_p,
+                layout_path=ir_p,
+                pdk_path=smic_pdk_path,
+                intent_path=intent_p,
+                gds_path=gds_p,
+                preview_path=svg_p,
+                mode="engineering",
+                require_level="internal",
+                gds_mode="flat",
+            )
+            self.assertEqual(vp["exit_code"], 0, vp)
+            self.assertEqual(vp["status"], "INTERNAL_CHECK_PASS", vp)
+            self.assertEqual(vp["errors"], [], vp)
+
+    def test_calibre_erc_summary_parser_clean_and_violation(self) -> None:
+        clean_erc = (
+            "=== CALIBRE::ERC-H SUMMARY REPORT\n"
+            "Layout Primary Cell:          demo_ota\n"
+            "RULECHECK ptd_to_power .................. TOTAL Result Count = 0  (0)\n"
+            "RULECHECK nwell_floating ................ NOT EXECUTED\n"
+            "RULECHECK nwell_not_to_power ............ TOTAL Result Count = 0  (0)\n"
+            "TOTAL ERC RuleChecks Executed:               2\n"
+            "TOTAL ERC RuleCheck Results Generated:       0 (0)\n"
+            "TOTAL ERC PATHCHK Operations Executed:       3\n"
+        )
+        bad_erc = (
+            "=== CALIBRE::ERC-H SUMMARY REPORT\n"
+            "Layout Primary Cell:          demo_ota\n"
+            "RULECHECK ptd_to_power .................. TOTAL Result Count = 0  (0)\n"
+            "RULECHECK nwell_not_to_power ............ TOTAL Result Count = 1  (1)\n"
+            "TOTAL ERC RuleChecks Executed:               2\n"
+            "TOTAL ERC RuleCheck Results Generated:       1 (1)\n"
+            "TOTAL ERC PATHCHK Operations Executed:       3\n"
+        )
+        trunc_erc = (
+            "=== CALIBRE::ERC-H SUMMARY REPORT\n"
+            "Layout Primary Cell:          demo_ota\n"
+            "RULECHECK ptd_to_power .................. TOTAL Result Count = 0  (0)\n"
+            "TOTAL ERC RuleChecks Executed:               2\n"
+            "TOTAL ERC RuleCheck Results Generated:       0 (0)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            p_ok = td / "erc_ok.rep"
+            p_bad = td / "erc_bad.rep"
+            p_tr = td / "erc_trunc.rep"
+            p_ok.write_text(clean_erc, encoding="utf-8")
+            p_bad.write_text(bad_erc, encoding="utf-8")
+            p_tr.write_text(trunc_erc, encoding="utf-8")
+
+            r_ok = parse_calibre_erc_summary(p_ok, expected_top_cell="demo_ota")
+            self.assertTrue(r_ok["module_clean"])
+            self.assertTrue(r_ok["full_chip_clean"])
+            self.assertEqual(r_ok["executed_rules"], 2)
+            self.assertEqual(r_ok["pathchk_executed"], 3)
+
+            r_bad = parse_calibre_erc_summary(p_bad, expected_top_cell="demo_ota")
+            self.assertFalse(r_bad["module_clean"])
+            self.assertFalse(r_bad["full_chip_clean"])
+            self.assertEqual(r_bad["module_violations"], {"nwell_not_to_power": 1})
+
+            with self.assertRaises(ValueError):
+                parse_calibre_erc_summary(p_tr, expected_top_cell="demo_ota")
+
+    def test_gds_endlib_zero_padding_and_garbage_rejection(self) -> None:
+        mod = _load_module(ROOT / "examples" / "01-sky130-current-mirror" / "build.py", "ex01_gds_pad")
+        cell = mod.build_current_mirror(self.pdk_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            base_gds = td / "base.gds"
+            pad_gds = td / "padded_2048.gds"
+            bad_gds = td / "trailing_garbage.gds"
+            write_gds(cell, self.pdk, base_gds)
+            raw = base_gds.read_bytes()
+            rem = (2048 - (len(raw) % 2048)) % 2048
+            pad_bytes = b"\x00" * (rem if rem > 0 else 2048)
+            pad_gds.write_bytes(raw + pad_bytes)
+            bad_gds.write_bytes(raw + b"\x00\x00\xDE\xAD")
+
+            self.assertTrue(inspect_gds(pad_gds)["valid"])
+            integ = inspect_gds_integrity(pad_gds, cell.name, self.pdk.mfg_grid_um)
+            self.assertEqual(integ["status"], "PASS", integ)
+            self.assertEqual(integ["total_offgrid_vertices"], 0)
+
+            with self.assertRaises(ValueError):
+                inspect_gds(bad_gds)
+            with self.assertRaises(ValueError):
+                inspect_gds_integrity(bad_gds, cell.name, self.pdk.mfg_grid_um)
 
     def test_skill_paren_balance_and_helper_lib(self) -> None:
         check_skill_paren_balance('(procedure foo() (let ((x 1)) x))')

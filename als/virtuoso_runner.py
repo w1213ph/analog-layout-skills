@@ -220,6 +220,65 @@ def parse_calibre_drc_summary(
     }
 
 
+def parse_calibre_erc_summary(
+    summary_path: str | Path,
+    expected_top_cell: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Strictly parse a Mentor Calibre ERC-H summary report (`erc.rep`), with fallback to DRC-H format."""
+    p = Path(summary_path)
+    text = p.read_text(encoding="utf-8", errors="replace")
+
+    m_exec = re.findall(r"(?m)^TOTAL ERC RuleChecks Executed:\s+(\d+)", text)
+    m_res = re.findall(r"(?m)^TOTAL ERC RuleCheck Results Generated:\s+(\d+)", text)
+    if not m_exec or not m_res:
+        # Fallback if a foundry runs ERC via DRC-H deck
+        return parse_calibre_drc_summary(summary_path, chip_border_rules=(), expected_top_cell=expected_top_cell)
+    if len(m_exec) != 1 or len(m_res) != 1:
+        raise ValueError(f"INCOMPLETE_ERC_SUMMARY: {p} duplicate TOTAL ERC lines")
+    executed = int(m_exec[0])
+    total = int(m_res[0])
+    if executed <= 0:
+        raise ValueError(f"INCOMPLETE_ERC_SUMMARY: {p} reports 0 ERC rulechecks executed")
+
+    m_prim = re.findall(r"(?m)^Layout Primary Cell:\s*(\S+)", text)
+    primary_cell = m_prim[0] if m_prim else None
+    if expected_top_cell and primary_cell and primary_cell != expected_top_cell:
+        raise ValueError(
+            f"ERC_PRIMARY_CELL_MISMATCH: {p} primary cell '{primary_cell}' != expected '{expected_top_cell}'"
+        )
+
+    found = re.findall(r"(?m)^RULECHECK\s+(\S+)\s+\.+\s+TOTAL Result Count\s*=\s*(\d+)", text)
+    rule_counts: Dict[str, int] = {rname: int(cnt_s) for rname, cnt_s in found}
+    if not rule_counts:
+        raise ValueError(f"INCOMPLETE_ERC_SUMMARY: {p} has 0 RULECHECK detail lines")
+    if len(rule_counts) != executed:
+        raise ValueError(
+            f"TRUNCATED_ERC_SUMMARY: {p} parsed {len(rule_counts)} executed RULECHECK lines != executed {executed}"
+        )
+    nonzero = {k: v for k, v in rule_counts.items() if v > 0}
+    if sum(nonzero.values()) != total:
+        raise ValueError(
+            f"INCONSISTENT_ERC_SUMMARY: {p} sum of nonzero rules ({sum(nonzero.values())}) != TOTAL ({total})"
+        )
+    m_pathchk = re.findall(r"(?m)^TOTAL ERC PATHCHK Operations Executed:\s+(\d+)", text)
+    return {
+        "file": p.name,
+        "path": str(p.resolve()),
+        "sha256": sha256_file(p),
+        "primary_cell": primary_cell,
+        "executed_rules": executed,
+        "parsed_rules": len(rule_counts),
+        "pathchk_executed": int(m_pathchk[0]) if m_pathchk else 0,
+        "total_results": total,
+        "module_results": total,
+        "chip_border_results": 0,
+        "module_violations": nonzero,
+        "chip_border_violations": {},
+        "module_clean": total == 0,
+        "full_chip_clean": total == 0,
+    }
+
+
 def parse_calibre_lvs_report(report_path: str | Path, top_cell: str) -> Dict[str, Any]:
     """Strictly parse a Mentor Calibre LVS report and verify top-cell CORRECT match without fatal tags."""
     p = Path(report_path)
@@ -319,7 +378,7 @@ def build_external_signoff_ledger(
 
     erc_state = "NOT RUN"
     if erc_summary_path:
-        eres = parse_calibre_drc_summary(erc_summary_path, chip_border_rules=(), expected_top_cell=top_cell)
+        eres = parse_calibre_erc_summary(erc_summary_path, expected_top_cell=top_cell)
         if gds_sha:
             eres["gds_sha256"] = gds_sha
         evidence["calibre_erc"] = eres

@@ -103,12 +103,22 @@ def _topo_key_cdl(
         ds = (d, s) if asym_sd else tuple(sorted((d, s)))
         return (kind, flavor, l_key, g, b, ds)
     if kind == "mim_cap":
-        t = terms.get("TOP") or terms.get("P1") or ""
-        bt = terms.get("BOT") or terms.get("P2") or ""
+        if "TOP" in terms or "BOT" in terms:
+            t, bt = terms.get("TOP", ""), terms.get("BOT", "")
+        elif "PLUS" in terms or "MINUS" in terms:
+            t, bt = terms.get("PLUS", ""), terms.get("MINUS", "")
+        elif "P0" in terms:
+            t, bt = terms.get("P0", ""), terms.get("P1", "")
+        else:
+            t, bt = terms.get("P1", ""), terms.get("P2", "")
         return (kind, flavor, (t, bt) if strict_cap_pol else tuple(sorted((t, bt))))
     if kind == "resistor":
-        p1 = terms.get("PLUS") or terms.get("P1") or ""
-        p2 = terms.get("MINUS") or terms.get("P2") or ""
+        if "PLUS" in terms or "MINUS" in terms:
+            p1, p2 = terms.get("PLUS", ""), terms.get("MINUS", "")
+        elif "P0" in terms:
+            p1, p2 = terms.get("P0", ""), terms.get("P1", "")
+        else:
+            p1, p2 = terms.get("P1", ""), terms.get("P2", "")
         return (kind, flavor, tuple(sorted((p1, p2))))
     return (kind, flavor, tuple(sorted(terms.values())))
 
@@ -129,7 +139,8 @@ def _topo_key_ir(
         ds = (d, s) if asym_sd else tuple(sorted((d, s)))
         return (kind, flavor, l_key, g, b, ds)
     if kind == "mim_cap":
-        t, bt = nets.get("TOP", ""), nets.get("BOT", "")
+        t = nets.get("TOP") or nets.get("PLUS") or ""
+        bt = nets.get("BOT") or nets.get("MINUS") or ""
         return (kind, flavor, (t, bt) if strict_cap_pol else tuple(sorted((t, bt))))
     if kind == "resistor":
         return (kind, flavor, tuple(sorted((nets.get("PLUS", ""), nets.get("MINUS", "")))))
@@ -198,7 +209,7 @@ def verify_project(
         mapped_m = model_map.get(m_low, m_low)
         flavor = _extract_model_flavor(mapped_m)
         asym_sd = (m_low in asym_models) or bool(set(flavor.split("+")) & _ASYM_SD_TOKENS)
-        m_val = float(d.params.get("m", 1.0))
+        m_val = float(d.params.get("m", d.params.get("mr", 1.0)))
         nf_val = float(d.params.get("nf", 1.0))
         w_um = float(d.params.get("w", d.params.get("wr", 0.0))) * 1e6
         l_um = float(d.params.get("l", d.params.get("lr", 0.0))) * 1e6

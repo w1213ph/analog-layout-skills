@@ -2,7 +2,7 @@
   "name": "smic18mmrf",
   "license_notice": "Sanitized 180nm 1P6M RF/Analog layout adapter profile for native Virtuoso PCell instantiation and internal pre-screen verification. Replace environment variable placeholders with your licensed local PDK signoff decks for foundry DRC/LVS/PEX.",
   "node_nm": 180,
-  "mfg_grid_um": 0.005,
+  "mfg_grid_um": 0.001,
   "gds_unit_m": 1e-6,
   "gds_dbu_m": 1e-9,
   "external_signoff_decks": {
@@ -133,8 +133,26 @@
     },
     "resistor": {
       "virtuoso_lib": "smic18mmrf",
+      "virtuoso_cell": "rpposab_ckt",
+      "r_sheet_ohm_sq": 316.9,
+      "min_w_um": 0.50,
+      "max_seg_l_um": 100.0,
+      "seg_pitch_extra_um": 0.50,
+      "head_ext_um": 0.60,
+      "pcell_param_map": {
+        "w_um": ["segW", "m_float"],
+        "seg_l_um": ["segL", "m_float"]
+      },
+      "extra_pcell_params": {
+        "leftDummy": { "type": "bool", "value": true },
+        "rightDummy": { "type": "bool", "value": true },
+        "cntOnDummy": { "type": "bool", "value": true }
+      }
+    },
+    "high_r_resistor": {
+      "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "rhrpo_ckt",
-      "r_sheet_ohm_sq": 1000.0,
+      "r_sheet_ohm_sq": 1050.0,
       "min_w_um": 0.50,
       "max_seg_l_um": 100.0,
       "seg_pitch_extra_um": 0.50,

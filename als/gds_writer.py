@@ -201,6 +201,10 @@ def inspect_gds(path: str | Path) -> Dict[str, object]:
             saw_header = True
         elif rtype == REC_ENDLIB:
             saw_endlib = True
+            # Real EDA GDSII streams (e.g. Cadence strmout) pad with 0x00 to 2048-byte blocks after ENDLIB.
+            if any(b != 0 for b in raw[pos:]):
+                raise ValueError(f"Non-zero trailing bytes after ENDLIB at offset {pos}")
+            break
         elif rtype == REC_BOUNDARY:
             boundaries += 1
         elif rtype == REC_TEXT:

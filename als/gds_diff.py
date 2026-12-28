@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 # GDSII record type constants
 _UNITS = 0x0305
+_ENDLIB = 0x0400
 _BGNSTR = 0x0502
 _STRNAME = 0x0606
 _ENDSTR = 0x0700
@@ -87,7 +88,12 @@ def _read_gds_structures(path: str | Path) -> Dict[str, Any]:
         payload = raw[pos + 4 : pos + rlen]
         pos += rlen
 
-        if rtype == _UNITS and len(payload) == 16:
+        if rtype == _ENDLIB:
+            # Official Calma GDSII v6.0 stream files (e.g. Cadence strmout) pad with 0x00 to a 2048-byte block after ENDLIB.
+            if any(b != 0 for b in raw[pos:]):
+                raise ValueError(f"Unexpected non-zero trailing data after ENDLIB at byte {pos}")
+            break
+        elif rtype == _UNITS and len(payload) == 16:
             _user_unit = _gds_real8(payload[0:8])
             dbu_m = _gds_real8(payload[8:16])
             dbu_um = round(dbu_m * 1e6, 12)

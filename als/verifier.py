@@ -2148,7 +2148,7 @@ def _validate_stage_evidence(
     """Require REAL on-disk report file + live SHA-256 verification + independent re-parsing before accepting any external PASS!"""
     if not isinstance(evidence, dict) or not evidence:
         return False, f"Stage '{stage_key}' marked PASS without cryptographic tool evidence"
-    from .virtuoso_runner import parse_calibre_drc_summary, parse_calibre_lvs_report
+    from .virtuoso_runner import parse_calibre_drc_summary, parse_calibre_erc_summary, parse_calibre_lvs_report
 
     def _check_stage_gds_sha(rec: Dict[str, Any], label: str) -> Optional[str]:
         s_gds = rec.get("gds_sha256")
@@ -2249,7 +2249,7 @@ def _validate_stage_evidence(
             return False, f"ERC report live SHA-256 != ledger sha256 for {fp.name}"
         if "calibre_erc" in evidence:
             try:
-                parsed_e = parse_calibre_drc_summary(fp, chip_border_rules=(), expected_top_cell=expected_top_cell)
+                parsed_e = parse_calibre_erc_summary(fp, expected_top_cell=expected_top_cell)
             except Exception as exc:
                 return False, f"ERC report independent re-parse failed: {exc}"
             if not parsed_e["full_chip_clean"]:

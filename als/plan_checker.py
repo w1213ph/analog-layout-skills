@@ -197,7 +197,8 @@ def detect_layout_candidates(circuit: ParsedCircuit) -> Dict[str, Any]:
         else:
             net_classes[net] = "signal"
 
-    mos_list = [d for d in circuit.devices if d.prefix == "M"]
+    # Exclude shorted layout dummies (D==G==S==B) from active mirror/diff-pair/power-FET detection!
+    mos_list = [d for d in circuit.devices if d.prefix == "M" and len(set(d.terminals.values())) > 1]
     mirrors: List[Dict[str, Any]] = []
     diff_pairs: List[Dict[str, Any]] = []
     power_fets: List[Dict[str, Any]] = []
