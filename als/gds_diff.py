@@ -473,6 +473,7 @@ def diff_gds_files(
             layer_stats[lyr]["klayout_xor_area_um2"] = round(klayout_xor[lyr]["xor_area_dbu2"] * scale_a, 4)
 
     ok = not (frozen_violations or window_violations or extra_offgrid_total)
+    new_total_offgrid = sum(int(st["new_offgrid"]) for st in layer_stats.values())
     report: Dict[str, Any] = {
         "status": "PASS" if ok else "FAIL",
         "scope": "GDS_MASK_DIFF_ONLY",
@@ -487,6 +488,7 @@ def diff_gds_files(
         "frozen_violations": frozen_violations,
         "window_violations": window_violations,
         "extra_offgrid_vertices": extra_offgrid_total,
+        "new_total_offgrid_vertices": new_total_offgrid,
         "layers": layer_stats,
     }
     if out_dir is not None:
@@ -494,6 +496,59 @@ def diff_gds_files(
         od.mkdir(parents=True, exist_ok=True)
         (od / "gds_diff.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
+
+
+def inspect_gds_integrity(
+    gds_path: str | Path,
+    top_cell: str,
+    mfg_grid_um: float = 0.005,
+) -> Dict[str, Any]:
+    """Single-file GDS integrity audit: top cell presence, non-empty geometry, and ABSOLUTE off-grid vertex count == 0."""
+    data = _read_gds_structures(gds_path)
+    dbu_um = data["dbu_um"]
+    step_dbu = int(round(mfg_grid_um / dbu_um))
+    if step_dbu < 1 or abs(step_dbu * dbu_um - mfg_grid_um) > 1e-9:
+        raise ValueError(f"mfg_grid_um={mfg_grid_um} is not an integral multiple of DBU={dbu_um}")
+    if top_cell not in data["cells"]:
+        return {
+            "status": "FAIL",
+            "reason": f"TOP_CELL_MISSING('{top_cell}' not in {sorted(data['cells'].keys())})",
+            "file": data["file"],
+            "sha256": data["sha256"],
+            "dbu_um": dbu_um,
+            "mfg_grid_um": mfg_grid_um,
+            "total_shapes": 0,
+            "total_offgrid_vertices": 0,
+            "layers": {},
+        }
+    flat = _flatten_cell_polys(data["cells"], top_cell)
+    total_shapes = 0
+    total_offgrid = 0
+    layers_summary: Dict[str, Dict[str, Any]] = {}
+    scale_a = dbu_um * dbu_um
+    for lyr, shapes in sorted(flat.items()):
+        off = sum(1 for sh in shapes for x, y in sh["pts"] if (x % step_dbu or y % step_dbu))
+        total_shapes += len(shapes)
+        total_offgrid += off
+        layers_summary[lyr] = {
+            "shapes": len(shapes),
+            "area_um2": round(sum(_shape_area_dbu2(sh) for sh in shapes) * scale_a, 4),
+            "offgrid_vertices": off,
+        }
+    ok = (total_shapes > 0) and (total_offgrid == 0)
+    reason = "OK" if ok else ("EMPTY_GDS" if total_shapes == 0 else f"ABSOLUTE_OFFGRID_VERTICES({total_offgrid})")
+    return {
+        "status": "PASS" if ok else "FAIL",
+        "reason": reason,
+        "file": data["file"],
+        "sha256": data["sha256"],
+        "top_cell": top_cell,
+        "dbu_um": dbu_um,
+        "mfg_grid_um": mfg_grid_um,
+        "total_shapes": total_shapes,
+        "total_offgrid_vertices": total_offgrid,
+        "layers": layers_summary,
+    }
 
 
 def audit_gds_hierarchy(

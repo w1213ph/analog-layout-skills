@@ -2,11 +2,31 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from .ir import DeviceInstance, LayoutCell
 from .pdk import PDKProfile
+
+_REQUIRED_PCELL_PARAMS: Dict[str, Tuple[str, ...]] = {
+    "nmos": ("fw_um", "l_um", "nf"),
+    "pmos": ("fw_um", "l_um", "nf"),
+    "mim_cap": ("w_um", "l_um"),
+    "resistor": ("w_um", "seg_l_um"),
+}
+
+
+def _validate_pcell_params(dev: DeviceInstance, base_kind: str) -> None:
+    req = _REQUIRED_PCELL_PARAMS.get(base_kind, ())
+    for rk in req:
+        val = dev.params.get(rk)
+        if rk == "seg_l_um" and val is None:
+            val = dev.params.get("l_um")
+        if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
+            raise ValueError(
+                f"MISSING_REQUIRED_PCELL_PARAM: device '{dev.name}' ({base_kind}) missing or non-positive required parameter '{rk}' (got {val!r}; implicit PDK defaults are forbidden!)"
+            )
 
 
 def check_skill_paren_balance(code: str) -> None:
@@ -61,6 +81,7 @@ def _device_to_pcell_call(dev: DeviceInstance, pdk: PDKProfile) -> str:
     base_kind = dev.kind.replace("dummy_", "")
     if base_kind == "res":
         base_kind = "resistor"
+    _validate_pcell_params(dev, base_kind)
     dspec = pdk.devices.get(base_kind, {})
     pdk_lib = dspec.get("virtuoso_lib", "TARGET_PDK_LIB")
     pdk_cell = dspec.get("virtuoso_cell", base_kind)
@@ -140,11 +161,17 @@ def emit_virtuoso_skill(
     lines.append("")
 
     if mode == "pcell":
-        lines.append("    ;; 1. Native Foundry PDK PCell device instances + live OA readback verification")
+        lines.append("    ;; 1. Native Foundry PDK PCell device instances + deep OA bbox/terminal-shape readback verification")
         for dev in cell.devices:
             pcall = _device_to_pcell_call(dev, pdk).strip()
+            exp_w = max(0.01, dev.x1 - dev.x0)
+            exp_h = max(0.01, dev.y1 - dev.y0)
+            term_names = [t for t in ("S", "D", "G", "TOP", "BOT", "PLUS", "MINUS") if t in dev.terminals]
+            tlist_expr = ("list(" + " ".join(f'"{t}"' for t in term_names) + ")") if term_names else "nil"
             lines.append(f"    inst = {pcall}")
-            lines.append(f'    als_verify_pcell_readback(inst "{dev.name}" t)')
+            lines.append(
+                f'    als_verify_pcell_readback(inst "{dev.name}" {exp_w:.4f} {exp_h:.4f} {tlist_expr} 1.50 t)'
+            )
         lines.append("")
         lines.append("    ;; 2. Interconnect, power rails, shields, guard-ring straps & prBoundary")
         for r in cell.rects:

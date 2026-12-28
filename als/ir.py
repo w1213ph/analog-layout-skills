@@ -237,10 +237,12 @@ class CriticalNetBudget:
     max_c_coup_fF: Optional[float] = None
     forbid_crossover_nets: List[str] = field(default_factory=list)
     require_shielded: bool = False
+    min_shield_coverage: float = 0.75  # minimum merged coverage ratio on EACH opposite side of a shielded wire
     allowed_layers: List[str] = field(default_factory=list)  # e.g. ["M1", "M2"] to forbid unauthorized upper-metal detours
     layer_exception_reason: str = ""  # required rationale when upper metal is intentionally granted
     forbid_device_overflight: bool = False  # forbids flying over unrelated active device bodies outside terminal windows
     max_via_tap_span_um: Optional[float] = None  # max distance along a long collector/power bar to nearest via cluster
+    budget_warnings: List[str] = field(default_factory=list)  # e.g. below-extraction-resolution warnings
 
 
 @dataclass

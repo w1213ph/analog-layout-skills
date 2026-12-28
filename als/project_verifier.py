@@ -1,25 +1,53 @@
 """Unified Engineering-Mode End-to-End Project Verifier (CDL <-> Intent <-> Plan <-> Layout IR <-> GDS).
 
-Closes the "empty constraint = 100/100 PASS" loophole by binding the authoritative CDL schematic,
-read-only project intent, pre-layout plan, LayoutCell IR, and binary GDSII together in one command:
+Closes ALL cross-artifact loopholes by binding the authoritative CDL schematic, read-only project intent,
+pre-layout plan, LayoutCell IR, binary GDSII, and real on-disk external signoff reports in one audit:
 1. Plan Gate (P0-P3): verifies `plan.json` against `source.cdl` + `intent.json`.
-2. Schematic <-> IR Equivalence: checks top-level ports and active device-type counts & total widths/units.
-3. Constraint Completeness: ensures EVERY required matching group and budgeted net from `plan.json`/`intent.json`
-   is actually populated (and NOT weakened or cleared!) inside `LayoutCell` IR before running 6-Gate verification.
-4. Full 6-Gate + 3-Tier Verification (`require_constraints=True`) + GDS binary/off-grid check.
+2. Schematic <-> IR Topology & Dimensional Equivalence:
+   - Top-level port equality
+   - Per-terminal-topology grouping (MOS: `(kind, G, B, {D, S})`, MIM: `(kind, {TOP, BOT})`, RES: `(kind, {PLUS, MINUS})`)
+   - Exact effective MOS width conservation `W_eff = sum(w_f * nf * m)`, exact channel length `L`, MIM area, and resistor squares!
+3. Constraint Completeness: ensures EVERY required matching group, budgeted net, and diff pair from `plan`/`intent`
+   is populated (and not weakened or cleared) inside `LayoutCell` IR.
+4. Full 6-Gate + 3-Tier Verification (`require_constraints=True`, on-disk cryptographic evidence re-parsing).
+5. Separate Single-File GDS Integrity (absolute off-grid == 0) + Flat IR-vs-GDS Equivalence XOR check (or LVS-bound native PCell mode).
+6. Explicit `--require-level` (`internal | physical | tapeout`) with deterministic automation exit codes (0..5).
 """
 
 from __future__ import annotations
 
 import json
+import math
+import tempfile
+from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from .gds_diff import diff_gds_files
+from .gds_diff import diff_gds_files, inspect_gds_integrity
+from .gds_writer import write_gds
 from .ir import LayoutCell
 from .pdk import load_pdk
 from .plan_checker import parse_cdl_subckt, verify_plan_against_cdl
 from .verifier import verify_layout
+
+EXIT_OK = 0
+EXIT_VIOLATION = 1
+EXIT_INPUT_ERROR = 2
+EXIT_NOT_RUN = 3
+EXIT_STALE_OR_MISMATCH = 4
+EXIT_EXTERNAL_TOOL_FAIL = 5
+
+_LEVEL_RANK = {
+    "FAIL": 0,
+    "INTERNAL_CHECK_PASS": 1,
+    "PHYSICAL_VERIFICATION_PASS": 2,
+    "TAPEOUT_READY": 3,
+}
+_REQ_TO_RANK = {
+    "internal": 1,
+    "physical": 2,
+    "tapeout": 3,
+}
 
 
 def _classify_cdl_kind(prefix: str, model: str) -> str:
@@ -31,6 +59,38 @@ def _classify_cdl_kind(prefix: str, model: str) -> str:
     if prefix == "R" or "res" in m or m.startswith("rpp") or m.startswith("rnp"):
         return "resistor"
     return prefix.lower()
+
+
+def _topo_key_cdl(kind: str, terms: Dict[str, str]) -> Tuple[Any, ...]:
+    if kind in ("nmos", "pmos"):
+        d = terms.get("D", "")
+        s = terms.get("S", "")
+        g = terms.get("G", "")
+        b = terms.get("B", "")
+        return (kind, g, b, tuple(sorted((d, s))))
+    if kind == "mim_cap":
+        t = terms.get("TOP") or terms.get("P1") or ""
+        bt = terms.get("BOT") or terms.get("P2") or ""
+        return (kind, tuple(sorted((t, bt))))
+    if kind == "resistor":
+        p1 = terms.get("PLUS") or terms.get("P1") or ""
+        p2 = terms.get("MINUS") or terms.get("P2") or ""
+        return (kind, tuple(sorted((p1, p2))))
+    return (kind, tuple(sorted(terms.values())))
+
+
+def _topo_key_ir(kind: str, nets: Dict[str, str]) -> Tuple[Any, ...]:
+    if kind in ("nmos", "pmos"):
+        d = nets.get("D", "")
+        s = nets.get("S", "")
+        g = nets.get("G", "")
+        b = nets.get("B", "")
+        return (kind, g, b, tuple(sorted((d, s))))
+    if kind == "mim_cap":
+        return (kind, tuple(sorted((nets.get("TOP", ""), nets.get("BOT", "")))))
+    if kind == "resistor":
+        return (kind, tuple(sorted((nets.get("PLUS", ""), nets.get("MINUS", "")))))
+    return (kind, tuple(sorted(nets.values())))
 
 
 def verify_project(
@@ -45,10 +105,16 @@ def verify_project(
     external_signoff_path: Optional[str | Path] = None,
     review_signoff_path: Optional[str | Path] = None,
     mode: str = "engineering",
+    require_level: str = "internal",
+    gds_mode: str = "flat",  # "flat" | "native_pcell"
 ) -> Dict[str, Any]:
-    """Run unified end-to-end verification across CDL, Intent, Plan, Layout IR, and GDS."""
+    """Run unified end-to-end verification across CDL, Intent, Plan, Layout IR, GDS, and on-disk signoff reports."""
     if mode not in ("engineering", "precheck"):
         raise ValueError(f"Unsupported mode '{mode}' (expected 'engineering' or 'precheck')")
+    if require_level not in _REQ_TO_RANK:
+        raise ValueError(f"Unsupported require_level '{require_level}' (expected internal|physical|tapeout)")
+    if gds_mode not in ("flat", "native_pcell"):
+        raise ValueError(f"Unsupported gds_mode '{gds_mode}' (expected flat|native_pcell)")
 
     plan = json.loads(Path(plan_path).read_text(encoding="utf-8-sig"))
     intent = json.loads(Path(intent_path).read_text(encoding="utf-8-sig")) if intent_path else {}
@@ -56,50 +122,104 @@ def verify_project(
     cell = LayoutCell.load_json(layout_path)
 
     errors: List[str] = []
+    stale_flags: List[str] = []
+    ext_tool_failures: List[str] = []
 
     # 1. Authoritative CDL <-> Plan Gate (P0-P3)
     plan_res = verify_plan_against_cdl(plan_path, source_cdl, top_cell, intent_path=intent_path)
     if plan_res["status"] != "PASS":
         errors.append(f"PLAN_GATE_BLOCKED: first_blocked_gate={plan_res['first_blocked_gate']}")
+        if any("SHA-256 mismatch" in m for m in plan_res["gates"].get("P0_circuit", [])):
+            stale_flags.append("STALE_PLAN_CDL_SHA")
 
-    # 2. Schematic <-> IR Port & Active Device Conservation
+    # 2. Schematic <-> IR Port, Topology & Effective-Dimension Equivalence
     circuit = parse_cdl_subckt(source_cdl, top_cell, x_mos_models=intent.get("x_mos", ()))
     ir_ports = sorted({p.name for p in cell.pins})
     cdl_ports = sorted(circuit.ports)
     if ir_ports != cdl_ports:
         errors.append(f"SCHEMATIC_IR_PORT_MISMATCH: IR ports {ir_ports} != CDL ports {cdl_ports}")
 
-    # Count active devices & effective total multiplier/width per kind in CDL vs IR
-    cdl_active_units: Dict[str, int] = {}
-    cdl_active_insts: Dict[str, int] = {}
+    # Group active devices by canonical electrical terminal topology & compare effective dimensions!
+    cdl_groups: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
+        lambda: {"count": 0, "weff_um": 0.0, "l_vals": set(), "area_um2": 0.0, "squares": 0.0}
+    )
     for d in circuit.devices:
-        # Skip explicitly shorted dummy devices in CDL (all terminals tied to same supply net)
         if len(set(d.terminals.values())) <= 1:
             continue
         k = _classify_cdl_kind(d.prefix, d.model)
-        cdl_active_insts[k] = cdl_active_insts.get(k, 0) + 1
-        cdl_active_units[k] = cdl_active_units.get(k, 0) + max(1, int(round(d.params.get("m", 1.0))))
+        tkey = _topo_key_cdl(k, d.terminals)
+        g = cdl_groups[tkey]
+        m_val = float(d.params.get("m", 1.0))
+        nf_val = float(d.params.get("nf", 1.0))
+        w_um = float(d.params.get("w", d.params.get("wr", 0.0))) * 1e6
+        l_um = float(d.params.get("l", d.params.get("lr", 0.0))) * 1e6
+        g["count"] += 1
+        if k in ("nmos", "pmos"):
+            g["weff_um"] += w_um * nf_val * m_val
+            if l_um > 0:
+                g["l_vals"].add(round(l_um, 4))
+        elif k == "mim_cap":
+            g["area_um2"] += w_um * l_um * m_val
+        elif k == "resistor" and w_um > 0 and l_um > 0:
+            g["squares"] += (l_um / w_um) * m_val
 
-    ir_active_insts: Dict[str, int] = {}
-    ir_active_units: Dict[str, int] = {}
+    ir_groups: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
+        lambda: {"count": 0, "weff_um": 0.0, "l_vals": set(), "area_um2": 0.0, "squares": 0.0}
+    )
     for dev in cell.devices:
         if dev.is_dummy:
             continue
         k = dev.kind.replace("dummy_", "")
         if k == "res":
             k = "resistor"
-        ir_active_insts[k] = ir_active_insts.get(k, 0) + 1
-        ir_active_units[k] = ir_active_units.get(k, 0) + max(1, int(round(float(dev.params.get("m", 1)))))
+        tkey = _topo_key_ir(k, dev.nets)
+        g = ir_groups[tkey]
+        m_val = float(dev.params.get("m", 1.0))
+        g["count"] += 1
+        if k in ("nmos", "pmos"):
+            fw = float(dev.params.get("fw_um", 0.0))
+            nf = float(dev.params.get("nf", 1.0))
+            lv = float(dev.params.get("l_um", 0.0))
+            g["weff_um"] += fw * nf * m_val
+            if lv > 0:
+                g["l_vals"].add(round(lv, 4))
+        elif k == "mim_cap":
+            wu = float(dev.params.get("w_um", 0.0))
+            lu = float(dev.params.get("l_um", 0.0))
+            g["area_um2"] += wu * lu * m_val
+        elif k == "resistor":
+            wu = float(dev.params.get("w_um", 0.0))
+            lu = float(dev.params.get("seg_l_um", dev.params.get("l_um", 0.0)))
+            segs = float(dev.params.get("segments", 1.0))
+            if wu > 0 and lu > 0:
+                g["squares"] += (lu * segs / wu) * m_val
 
-    for k in sorted(set(cdl_active_insts.keys()) | set(ir_active_insts.keys())):
-        ci, cu = cdl_active_insts.get(k, 0), cdl_active_units.get(k, 0)
-        ii, iu = ir_active_insts.get(k, 0), ir_active_units.get(k, 0)
-        # Allow unit-split representation in IR (e.g. m=2 in CDL placed as 2 unit instances in IR -> ii == cu),
-        # or 1:1 instance match (ii == ci and iu == cu). Reject any non-conserving mismatch!
-        if not ((ii == ci and iu == cu) or (iu == cu) or (ii == cu)):
-            errors.append(
-                f"SCHEMATIC_IR_DEVICE_MISMATCH({k}): IR has insts={ii}/units={iu}, CDL expects insts={ci}/units={cu}"
-            )
+    for tkey in sorted(set(cdl_groups.keys()) | set(ir_groups.keys()), key=str):
+        cg = cdl_groups.get(tkey)
+        ig = ir_groups.get(tkey)
+        if cg is None or ig is None:
+            errors.append(f"SCHEMATIC_IR_TOPOLOGY_MISMATCH: electrical branch {tkey} missing in {'CDL' if cg is None else 'Layout IR'}")
+            continue
+        kind = tkey[0]
+        if kind in ("nmos", "pmos"):
+            if cg["weff_um"] > 0 and abs(ig["weff_um"] - cg["weff_um"]) / cg["weff_um"] > 0.01:
+                errors.append(
+                    f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR W_eff={ig['weff_um']:.3f}um != CDL W_eff={cg['weff_um']:.3f}um"
+                )
+            if cg["l_vals"] and ig["l_vals"] != cg["l_vals"]:
+                errors.append(
+                    f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR L={sorted(ig['l_vals'])}um != CDL L={sorted(cg['l_vals'])}um"
+                )
+        elif kind == "mim_cap":
+            if cg["area_um2"] > 0 and abs(ig["area_um2"] - cg["area_um2"]) / cg["area_um2"] > 0.01:
+                errors.append(
+                    f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR MIM area={ig['area_um2']:.3f}um2 != CDL area={cg['area_um2']:.3f}um2"
+                )
+        elif kind == "resistor":
+            if cg["squares"] > 0 and abs(ig["squares"] - cg["squares"]) / cg["squares"] > 0.02:
+                errors.append(
+                    f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR resistor squares={ig['squares']:.3f} != CDL squares={cg['squares']:.3f}"
+                )
 
     # 3. Constraint Completeness Lock (prevents clearing matching_groups / net_budgets / diff_pairs!)
     req_mgs = {mg["name"] for mg in plan.get("match_groups", []) if "name" in mg}
@@ -140,33 +260,88 @@ def verify_project(
         if dp not in ir_diff_pairs:
             errors.append(f"MISSING_IR_DIFF_PAIR: {list(dp)} required by intent.json but absent from cell.diff_pairs")
 
-    # 4. Full 6-Gate + 3-Tier Layout Verification
-    ext_data = json.loads(Path(external_signoff_path).read_text(encoding="utf-8")) if external_signoff_path else None
+    # 4. Full 6-Gate + 3-Tier Layout Verification (with real on-disk evidence verification!)
+    ext_path = Path(external_signoff_path) if external_signoff_path else None
+    ext_data = json.loads(ext_path.read_text(encoding="utf-8")) if ext_path else None
     rev_data = json.loads(Path(review_signoff_path).read_text(encoding="utf-8")) if review_signoff_path else None
+
+    if ext_data and ext_data.get("bound_cdl_sha256") and ext_data["bound_cdl_sha256"] != circuit.cdl_sha256:
+        stale_flags.append("STALE_EXTERNAL_CDL_SHA")
+        errors.append("STALE_EXTERNAL_CDL_SHA: external signoff bound_cdl_sha256 != current CDL SHA-256")
+
+    # Strict: NEVER infer review PASS from mere key presence — require explicit status=='PASS'
+    vis_status = "PASS" if (isinstance(rev_data, dict) and isinstance(rev_data.get("visual_review"), dict) and rev_data["visual_review"].get("status") == "PASS") else "NOT RUN"
+    hum_status = "PASS" if (isinstance(rev_data, dict) and isinstance(rev_data.get("human_approval"), dict) and rev_data["human_approval"].get("status") == "PASS") else "NOT RUN"
+
     rep = verify_layout(
         cell,
         pdk,
         visual_preview_path=str(preview_path or ""),
         gds_path=str(gds_path or ""),
         external_signoff_override=ext_data,
-        visual_review_status="PASS" if (rev_data and "visual_review" in rev_data) else "NOT RUN",
-        human_approval_status="PASS" if (rev_data and "human_approval" in rev_data) else "NOT RUN",
+        visual_review_status=vis_status,
+        human_approval_status=hum_status,
         review_signoff_evidence=rev_data,
         require_constraints=(mode == "engineering"),
+        evidence_base_dir=ext_path.parent if ext_path else None,
     )
+    g6_codes = {v.code for v in rep.gates["gate6_artifacts"].violations}
+    if "STALE_EXTERNAL_SIGNOFF" in g6_codes:
+        stale_flags.append("STALE_EXTERNAL_SIGNOFF")
+    if "EXTERNAL_SIGNOFF_FAILED" in g6_codes:
+        ext_tool_failures.append("EXTERNAL_SIGNOFF_FAILED")
     if rep.verification_level == "FAIL":
-        errors.append("LAYOUT_6GATE_FAIL: verify_layout returned FAIL")
+        errors.append(f"LAYOUT_6GATE_FAIL: verify_layout returned FAIL (g6={sorted(g6_codes)})")
 
-    # 5. Binary GDS Grid & Self-Integrity Check (when GDS supplied)
-    gds_check: Optional[Dict[str, Any]] = None
+    # 5. Separated GDS Integrity (ABSOLUTE off-grid == 0) + GDS <-> IR Equivalence!
+    gds_integrity: Optional[Dict[str, Any]] = None
+    gds_equiv: Optional[Dict[str, Any]] = None
     if gds_path:
-        gds_check = diff_gds_files(gds_path, gds_path, top_cell=cell.name, mfg_grid_um=pdk.mfg_grid_um)
-        if gds_check["status"] != "PASS":
-            errors.append("GDS_INTEGRITY_FAIL: binary GDS failed self-check or grid verification")
+        gds_integrity = inspect_gds_integrity(gds_path, top_cell=cell.name, mfg_grid_um=pdk.mfg_grid_um)
+        if gds_integrity["status"] != "PASS":
+            errors.append(f"GDS_INTEGRITY_FAIL: {gds_integrity['reason']}")
+        elif gds_mode == "flat":
+            with tempfile.TemporaryDirectory() as td:
+                ref_gds = Path(td) / f"{cell.name}_ref.gds"
+                write_gds(cell, pdk, ref_gds)
+                ref_int = inspect_gds_integrity(ref_gds, top_cell=cell.name, mfg_grid_um=pdk.mfg_grid_um)
+                all_lyrs = sorted(set(ref_int["layers"].keys()) | set(gds_integrity["layers"].keys()))
+                gds_equiv = diff_gds_files(
+                    ref_gds, gds_path, top_cell=cell.name, mfg_grid_um=pdk.mfg_grid_um, freeze_layers=all_lyrs
+                )
+                if gds_equiv["status"] != "PASS":
+                    errors.append(
+                        f"GDS_IR_EQUIVALENCE_MISMATCH: delivered GDS differs from Layout IR on layers {gds_equiv['changed_layers']}"
+                    )
+        else:
+            # Native PCell GDS cannot be compared polygon-for-polygon against Python flat preview; require real Foundry LVS PASS!
+            lvs_ok = rep.external_signoff.get("Foundry LVS (Netgen / Calibre)") == "PASS"
+            gds_equiv = {"mode": "native_pcell", "foundry_lvs_verified": lvs_ok}
+            if require_level in ("physical", "tapeout") and not lvs_ok:
+                errors.append("NATIVE_PCELL_GDS_REQUIRES_FOUNDRY_LVS_PASS")
+    elif require_level in ("physical", "tapeout"):
+        errors.append(f"MISSING_GDS_FOR_{require_level.upper()}_SIGNOFF")
 
     overall_status = "FAIL" if errors else rep.verification_level
+    req_rank = _REQ_TO_RANK[require_level]
+    actual_rank = _LEVEL_RANK.get(overall_status, 0)
+
+    # Deterministic exit code mapping for multi-Agent automation!
+    if ext_tool_failures:
+        exit_code = EXIT_EXTERNAL_TOOL_FAIL
+    elif stale_flags:
+        exit_code = EXIT_STALE_OR_MISMATCH
+    elif errors:
+        exit_code = EXIT_VIOLATION
+    elif actual_rank < req_rank:
+        exit_code = EXIT_NOT_RUN
+    else:
+        exit_code = EXIT_OK
+
     return {
         "mode": mode,
+        "require_level": require_level,
+        "exit_code": exit_code,
         "status": overall_status,
         "layout_verification_level": rep.verification_level,
         "layout_sha256": rep.layout_sha256,
@@ -176,5 +351,6 @@ def verify_project(
         "plan_report": plan_res,
         "layout_gates": {k: {"status": g.status, "violations": len(g.violations)} for k, g in rep.gates.items()},
         "external_signoff": rep.external_signoff,
-        "gds_check": {k: v for k, v in gds_check.items() if k != "layers"} if gds_check else None,
+        "gds_integrity": {k: v for k, v in gds_integrity.items() if k != "layers"} if gds_integrity else None,
+        "gds_equivalence": {k: v for k, v in gds_equiv.items() if k != "layers"} if gds_equiv else None,
     }

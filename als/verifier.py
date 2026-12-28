@@ -738,19 +738,67 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                     )
                 )
 
-    # 6b. IR Device Parameter <-> Physical IR Geometry Consistency Check (catches mutated PCell params vs static boxes!)
+    # 6b. Required Device Parameter Contract + IR Parameter <-> Physical IR Geometry Consistency Check
     param_geom_errs = 0
     geom_tol = max(2.0 * pdk.mfg_grid_um, 0.02)
     rects_by_layer_all: Dict[str, List[Rect]] = {}
     for r in cell.rects:
         rects_by_layer_all.setdefault(r.layer, []).append(r)
 
+    def _valid_pos_num(v: Any) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) > 0.0
+
     for dev in cell.devices:
         dbb = dev.bbox
-        if dev.kind == "mim_cap":
+        base_kind = dev.kind.replace("dummy_", "")
+        if base_kind == "res":
+            base_kind = "resistor"
+
+        # Strict Required Parameter Contract (prevents deleting w_um / l_um / nf to bypass verification or emit implicit PCell defaults!)
+        if base_kind in ("nmos", "pmos"):
+            for req_k in ("fw_um", "l_um", "nf"):
+                if dev.terminals and (req_k not in dev.params or not _valid_pos_num(dev.params.get(req_k))):
+                    param_geom_errs += 1
+                    viols.append(
+                        Violation(
+                            "gate2_lvs_lite",
+                            "MISSING_REQUIRED_DEVICE_PARAM",
+                            "CRITICAL",
+                            f"MOS '{dev.name}' missing or invalid required parameter '{req_k}' (got {dev.params.get(req_k)!r}; implicit defaults forbidden!)",
+                            dbb.to_list(),
+                        )
+                    )
+        elif base_kind == "mim_cap":
+            for req_k in ("w_um", "l_um"):
+                if dev.terminals and (req_k not in dev.params or not _valid_pos_num(dev.params.get(req_k))):
+                    param_geom_errs += 1
+                    viols.append(
+                        Violation(
+                            "gate2_lvs_lite",
+                            "MISSING_REQUIRED_DEVICE_PARAM",
+                            "CRITICAL",
+                            f"MIM '{dev.name}' missing or invalid required parameter '{req_k}' (got {dev.params.get(req_k)!r}; implicit defaults forbidden!)",
+                            dbb.to_list(),
+                        )
+                    )
+        elif base_kind == "resistor":
+            has_len = _valid_pos_num(dev.params.get("seg_l_um")) or _valid_pos_num(dev.params.get("l_um"))
+            if dev.terminals and (not _valid_pos_num(dev.params.get("w_um")) or not has_len):
+                param_geom_errs += 1
+                viols.append(
+                    Violation(
+                        "gate2_lvs_lite",
+                        "MISSING_REQUIRED_DEVICE_PARAM",
+                        "CRITICAL",
+                        f"Resistor '{dev.name}' missing or invalid required parameters ('w_um' and 'seg_l_um'/'l_um')",
+                        dbb.to_list(),
+                    )
+                )
+
+        if base_kind == "mim_cap":
             pw = dev.params.get("w_um")
             pl = dev.params.get("l_um")
-            if pw is not None and pl is not None:
+            if _valid_pos_num(pw) and _valid_pos_num(pl):
                 pw_f, pl_f = float(pw), float(pl)
                 if "TOP" in dev.terminals:
                     tbb = BBox(*dev.terminals["TOP"])
@@ -799,7 +847,7 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                                     dbb.to_list(),
                                 )
                             )
-        elif dev.kind in ("nmos", "pmos"):
+        elif base_kind in ("nmos", "pmos"):
             fw_p = dev.params.get("fw_um")
             l_p = dev.params.get("l_um")
             nf_p = dev.params.get("nf")
@@ -808,7 +856,7 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                 for r in rects_by_layer_all.get("DIFF", [])
                 if r.x0 >= dbb.x0 - 0.05 and r.y0 >= dbb.y0 - 0.05 and r.x1 <= dbb.x1 + 0.05 and r.y1 <= dbb.y1 + 0.05
             ]
-            if diffs and fw_p is not None:
+            if diffs and _valid_pos_num(fw_p):
                 dr = max(diffs, key=lambda r: r.area)
                 if abs(dr.height - float(fw_p)) > geom_tol:
                     param_geom_errs += 1
@@ -821,8 +869,7 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                             dbb.to_list(),
                         )
                     )
-                if nf_p is not None and l_p is not None:
-                    # Vertical poly fingers cross DIFF strictly in Y
+                if _valid_pos_num(nf_p) and _valid_pos_num(l_p):
                     fingers = [
                         r
                         for r in rects_by_layer_all.get("POLY", [])
@@ -851,7 +898,7 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                                     dbb.to_list(),
                                 )
                             )
-        elif dev.kind in ("resistor", "res"):
+        elif base_kind == "resistor":
             rw_p = dev.params.get("w_um")
             sl_p = dev.params.get("seg_l_um")
             res_rects = [
@@ -859,7 +906,7 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                 for r in rects_by_layer_all.get("RES", [])
                 if r.x0 >= dbb.x0 - 0.05 and r.y0 >= dbb.y0 - 0.05 and r.x1 <= dbb.x1 + 0.05 and r.y1 <= dbb.y1 + 0.05
             ]
-            if res_rects and rw_p is not None:
+            if res_rects and _valid_pos_num(rw_p):
                 if any(abs(min(r.width, r.height) - float(rw_p)) > geom_tol for r in res_rects):
                     param_geom_errs += 1
                     viols.append(
@@ -871,7 +918,7 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                             dbb.to_list(),
                         )
                     )
-            if res_rects and sl_p is not None:
+            if res_rects and _valid_pos_num(sl_p):
                 if any(abs(max(r.width, r.height) - float(sl_p)) > geom_tol for r in res_rects):
                     param_geom_errs += 1
                     viols.append(
@@ -1849,19 +1896,58 @@ def check_parasitics_and_performance(cell: LayoutCell, pdk: PDKProfile) -> GateR
             viols.append(Violation("gate5_parasitics", "COUPLING_BUDGET_EXCEEDED", "CRITICAL", f"Net '{nb.net}' coupling={c_coup + c_cross:.3f}fF > budget {nb.max_c_coup_fF:.3f}fF"))
         if nb.require_shielded and net_wires:
             longest = max(net_wires, key=lambda rr: rr.max_dim)
-            adj_shields = [
-                sr
-                for sr in shield_rects_by_layer.get(longest.layer, [])
-                if sr.bbox.gap_to(longest.bbox) <= max(2.5, pdk.layer_spacing(longest.layer) * 6.0)
-            ]
-            if len(adj_shields) < 2:
+            is_horiz = longest.width >= longest.height
+            wire_lo, wire_hi = (longest.x0, longest.x1) if is_horiz else (longest.y0, longest.y1)
+            wire_len = max(wire_hi - wire_lo, 1e-6)
+            max_gap = max(2.5, pdk.layer_spacing(longest.layer) * 6.0)
+            neg_ivals: List[Tuple[float, float]] = []
+            pos_ivals: List[Tuple[float, float]] = []
+            for sr in shield_rects_by_layer.get(longest.layer, []):
+                if sr.net == nb.net:
+                    continue
+                if is_horiz:
+                    ov_lo, ov_hi = max(wire_lo, sr.x0), min(wire_hi, sr.x1)
+                    if ov_hi <= ov_lo + 1e-6:
+                        continue
+                    if sr.y1 <= longest.y0 + 1e-6 and (longest.y0 - sr.y1) <= max_gap:
+                        neg_ivals.append((ov_lo, ov_hi))
+                    elif sr.y0 >= longest.y1 - 1e-6 and (sr.y0 - longest.y1) <= max_gap:
+                        pos_ivals.append((ov_lo, ov_hi))
+                else:
+                    ov_lo, ov_hi = max(wire_lo, sr.y0), min(wire_hi, sr.y1)
+                    if ov_hi <= ov_lo + 1e-6:
+                        continue
+                    if sr.x1 <= longest.x0 + 1e-6 and (longest.x0 - sr.x1) <= max_gap:
+                        neg_ivals.append((ov_lo, ov_hi))
+                    elif sr.x0 >= longest.x1 - 1e-6 and (sr.x0 - longest.x1) <= max_gap:
+                        pos_ivals.append((ov_lo, ov_hi))
+
+            def _merged_len(ivals: List[Tuple[float, float]]) -> float:
+                if not ivals:
+                    return 0.0
+                s_iv = sorted(ivals)
+                cur_a, cur_b = s_iv[0]
+                tot = 0.0
+                for a, b in s_iv[1:]:
+                    if a <= cur_b + 1e-6:
+                        cur_b = max(cur_b, b)
+                    else:
+                        tot += cur_b - cur_a
+                        cur_a, cur_b = a, b
+                return tot + (cur_b - cur_a)
+
+            eta_neg = _merged_len(neg_ivals) / wire_len
+            eta_pos = _merged_len(pos_ivals) / wire_len
+            eta_min = min(eta_neg, eta_pos)
+            req_cov = float(getattr(nb, "min_shield_coverage", 0.75))
+            if eta_min < req_cov - 1e-6:
                 net_ok = False
                 viols.append(
                     Violation(
                         "gate5_parasitics",
                         "MISSING_DUAL_SHIELD",
                         "HIGH",
-                        f"Sensitive net '{nb.net}' on {longest.layer} requires bilateral shielding (found {len(adj_shields)})",
+                        f"Sensitive net '{nb.net}' on {longest.layer} (len={wire_len:.2f}um) insufficient bilateral shield coverage: side_neg={eta_neg*100:.1f}%, side_pos={eta_pos*100:.1f}% < required {req_cov*100:.1f}% on EACH side",
                         longest.bbox.to_list(),
                     )
                 )
@@ -2033,46 +2119,132 @@ def _is_sha256_hex(val: Any) -> bool:
     return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdefABCDEF" for c in val)
 
 
-def _validate_stage_evidence(stage_key: str, evidence: Dict[str, Any]) -> Tuple[bool, str]:
-    """Require concrete cryptographic tool evidence before accepting any external PASS stage."""
+def _resolve_evidence_file(rec: Dict[str, Any], base_dir: Optional[Path]) -> Optional[Path]:
+    raw_p = rec.get("path") or rec.get("file")
+    if not raw_p or not isinstance(raw_p, str):
+        return None
+    p = Path(raw_p)
+    if p.is_file():
+        return p
+    if base_dir is not None:
+        cand = base_dir / raw_p
+        if cand.is_file():
+            return cand
+        if rec.get("file"):
+            cand2 = base_dir / str(rec["file"])
+            if cand2.is_file():
+                return cand2
+    return None
+
+
+def _validate_stage_evidence(
+    stage_key: str,
+    evidence: Dict[str, Any],
+    base_dir: Optional[Path] = None,
+    expected_top_cell: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Require REAL on-disk report file + live SHA-256 verification + independent re-parsing before accepting any external PASS!"""
     if not isinstance(evidence, dict) or not evidence:
         return False, f"Stage '{stage_key}' marked PASS without cryptographic tool evidence"
+    from .virtuoso_runner import parse_calibre_drc_summary, parse_calibre_lvs_report
+
     if stage_key == "Foundry DRC (Magic / Calibre)":
         rec = evidence.get("calibre_drc") or evidence.get("magic_drc") or evidence.get("drc")
         if not isinstance(rec, dict):
             return False, "Missing calibre_drc / magic_drc evidence record"
         if not rec.get("file") or not _is_sha256_hex(rec.get("sha256")):
             return False, "DRC evidence missing file name or 64-hex sha256"
-        if int(rec.get("executed_rules", 0)) <= 0:
-            return False, "DRC evidence executed_rules <= 0"
-        if not (rec.get("module_clean") is True or rec.get("full_chip_clean") is True):
-            return False, "DRC evidence does not certify module_clean or full_chip_clean"
+        fp = _resolve_evidence_file(rec, base_dir)
+        if fp is None:
+            return False, f"DRC report file does not exist on disk: {rec.get('path') or rec.get('file')}"
+        if sha256_file(fp) != rec["sha256"]:
+            return False, f"DRC report live SHA-256 != ledger sha256 for {fp.name}"
+        if "calibre_drc" in evidence:
+            try:
+                parsed = parse_calibre_drc_summary(fp, expected_top_cell=expected_top_cell)
+            except Exception as exc:
+                return False, f"DRC report independent re-parse failed: {exc}"
+            if not (parsed["module_clean"] or parsed["full_chip_clean"]):
+                return False, f"Re-parsed DRC report is NOT clean: {parsed['module_violations']}"
+        else:
+            if int(rec.get("executed_rules", 0)) <= 0 or not (rec.get("module_clean") is True or rec.get("full_chip_clean") is True):
+                return False, "DRC evidence does not certify clean run with executed_rules > 0"
         return True, "ok"
+
     if stage_key == "Foundry LVS (Netgen / Calibre)":
         rec = evidence.get("calibre_lvs") or evidence.get("netgen_lvs") or evidence.get("lvs")
         if not isinstance(rec, dict):
             return False, "Missing calibre_lvs / netgen_lvs evidence record"
         if not rec.get("file") or not _is_sha256_hex(rec.get("sha256")):
             return False, "LVS evidence missing file name or 64-hex sha256"
-        if not (rec.get("clean") is True or rec.get("status") == "PASS"):
-            return False, "LVS evidence does not certify clean/PASS match"
+        fp = _resolve_evidence_file(rec, base_dir)
+        if fp is None:
+            return False, f"LVS report file does not exist on disk: {rec.get('path') or rec.get('file')}"
+        if sha256_file(fp) != rec["sha256"]:
+            return False, f"LVS report live SHA-256 != ledger sha256 for {fp.name}"
+        if "calibre_lvs" in evidence:
+            top_check = str(rec.get("top_cell") or expected_top_cell or "")
+            if not top_check:
+                return False, "LVS evidence missing top_cell name"
+            parsed_lvs = parse_calibre_lvs_report(fp, top_cell=top_check)
+            if not parsed_lvs["clean"]:
+                return False, f"Re-parsed LVS report for '{top_check}' is NOT clean"
+        else:
+            if not (rec.get("clean") is True or rec.get("status") == "PASS"):
+                return False, "LVS evidence does not certify clean/PASS match"
         return True, "ok"
+
     if stage_key == "Foundry ERC / Antenna / CMP Density":
         rec = evidence.get("calibre_antenna") or evidence.get("erc_antenna") or evidence.get("antenna")
         if not isinstance(rec, dict):
             return False, "Missing calibre_antenna / erc_antenna evidence record"
         if not rec.get("file") or not _is_sha256_hex(rec.get("sha256")):
             return False, "ERC/Antenna evidence missing file name or 64-hex sha256"
-        if not (rec.get("full_chip_clean") is True or rec.get("status") == "PASS"):
+        fp = _resolve_evidence_file(rec, base_dir)
+        if fp is None:
+            return False, f"ERC/Antenna report file does not exist on disk: {rec.get('path') or rec.get('file')}"
+        if sha256_file(fp) != rec["sha256"]:
+            return False, f"ERC/Antenna report live SHA-256 != ledger sha256 for {fp.name}"
+        if "calibre_antenna" in evidence:
+            try:
+                parsed_a = parse_calibre_drc_summary(fp, chip_border_rules=(), expected_top_cell=expected_top_cell)
+            except Exception as exc:
+                return False, f"Antenna report independent re-parse failed: {exc}"
+            if not parsed_a["full_chip_clean"]:
+                return False, f"Re-parsed Antenna report has violations: {parsed_a['module_violations']}"
+        elif not (rec.get("full_chip_clean") is True or rec.get("status") == "PASS"):
             return False, "ERC/Antenna evidence does not certify clean/PASS"
         return True, "ok"
+
     if stage_key == "Distributed PEX + Full-PVT/MC Post-Sim":
         rec = evidence.get("pex_postsim") or evidence.get("calibre_xrc")
         if not isinstance(rec, dict):
             return False, "Missing pex_postsim / calibre_xrc evidence record"
-        has_hash = any(_is_sha256_hex(rec.get(k)) for k in ("sha256", "netlist_sha256", "report_sha256"))
-        if not has_hash or rec.get("status") != "PASS":
+        claim_sha = rec.get("sha256") or rec.get("report_sha256") or rec.get("netlist_sha256")
+        if not _is_sha256_hex(claim_sha) or rec.get("status") != "PASS":
             return False, "PEX/Post-Sim evidence missing valid 64-hex sha256 or status=='PASS'"
+        fp = _resolve_evidence_file(rec, base_dir)
+        if fp is None:
+            return False, f"PEX/Post-Sim report file does not exist on disk: {rec.get('path') or rec.get('file')}"
+        if sha256_file(fp) != claim_sha:
+            return False, f"PEX/Post-Sim report live SHA-256 != ledger sha256 for {fp.name}"
+        if fp.suffix.lower() == ".json":
+            try:
+                pdata = json.loads(fp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return False, f"PEX/Post-Sim JSON unreadable: {exc}"
+            if pdata.get("overall") != "PASS" and pdata.get("status") != "PASS":
+                return False, f"Re-parsed PEX/Post-Sim JSON status is not PASS (got {pdata.get('overall') or pdata.get('status')!r})"
+            metrics = pdata.get("metrics")
+            if isinstance(metrics, list):
+                if not metrics:
+                    return False, "PEX/Post-Sim JSON contains empty metrics list"
+                for mr in metrics:
+                    if mr.get("status") != "PASS":
+                        return False, f"PEX/Post-Sim metric '{mr.get('metric')}' status={mr.get('status')!r} != PASS"
+                    pv = mr.get("post")
+                    if pv is None or isinstance(pv, bool) or not isinstance(pv, (int, float)) or not math.isfinite(float(pv)):
+                        return False, f"PEX/Post-Sim metric '{mr.get('metric')}' has non-finite post value {pv!r}"
         return True, "ok"
     return False, f"Unknown stage '{stage_key}'"
 
@@ -2089,10 +2261,11 @@ def _validate_review_evidence(
         return False, f"{label} record missing reviewer or timestamp"
     if rec.get("bound_layout_sha256") != layout_sha:
         return False, f"{label} record bound_layout_sha256 mismatch or missing"
-    if preview_sha and rec.get("preview_sha256") != preview_sha:
+    if not preview_sha or rec.get("preview_sha256") != preview_sha:
         return False, f"{label} record preview_sha256 mismatch or missing"
-    if rec.get("status", "PASS") != "PASS":
-        return False, f"{label} record status is not PASS"
+    # Strict: NEVER default missing 'status' to 'PASS'!
+    if rec.get("status") != "PASS":
+        return False, f"{label} record missing explicit status=='PASS' (got {rec.get('status')!r})"
     return True, "ok"
 
 
@@ -2106,6 +2279,7 @@ def verify_layout(
     human_approval_status: str = "NOT RUN",
     review_signoff_evidence: Optional[Dict[str, Any]] = None,
     require_constraints: bool = False,
+    evidence_base_dir: Optional[str | Path] = None,
 ) -> SignoffReport:
     layout_sha = cell.sha256()
     g1 = check_drc(cell, pdk)
@@ -2147,6 +2321,8 @@ def verify_layout(
         "Distributed PEX + Full-PVT/MC Post-Sim": "NOT RUN",
     }
     ext_invalid = False
+    ext_failed = False
+    ev_base = Path(evidence_base_dir) if evidence_base_dir else None
     if external_signoff_override:
         stages = external_signoff_override.get("stages", external_signoff_override)
         evidence = external_signoff_override.get("evidence", {})
@@ -2175,11 +2351,24 @@ def verify_layout(
                 )
             )
         else:
+            bound_gds_sha = external_signoff_override.get("bound_gds_sha256")
+            if bound_gds_sha and hashes.get("gds_sha256") and bound_gds_sha != hashes["gds_sha256"]:
+                ext_invalid = True
+                g6.status = "FAIL"
+                g6.violations.append(
+                    Violation(
+                        "gate6_artifacts",
+                        "STALE_EXTERNAL_SIGNOFF",
+                        "CRITICAL",
+                        f"External signoff ledger bound_gds_sha256 {bound_gds_sha[:12]} != current GDS SHA {hashes['gds_sha256'][:12]}",
+                    )
+                )
+            exp_top = external_signoff_override.get("top_cell") or cell.name
             for k in ext:
                 v = stages.get(k)
                 if v in VALID_EXTERNAL_STATES:
                     if v == "PASS":
-                        ok_ev, reason_ev = _validate_stage_evidence(k, evidence)
+                        ok_ev, reason_ev = _validate_stage_evidence(k, evidence, base_dir=ev_base, expected_top_cell=exp_top)
                         if not ok_ev:
                             ext_invalid = True
                             g6.status = "FAIL"
@@ -2192,6 +2381,17 @@ def verify_layout(
                                 )
                             )
                             continue
+                    elif v == "FAIL":
+                        ext_failed = True
+                        g6.status = "FAIL"
+                        g6.violations.append(
+                            Violation(
+                                "gate6_artifacts",
+                                "EXTERNAL_SIGNOFF_FAILED",
+                                "CRITICAL",
+                                f"External Foundry verification stage '{k}' reported FAIL!",
+                            )
+                        )
                     ext[k] = v
 
     # Validate human & visual review signoff records (bare manual "PASS" strings cannot unlock TAPEOUT_READY!)
@@ -2235,6 +2435,7 @@ def verify_layout(
         all(gates[k].status == "PASS" for k in ("gate1_drc", "gate2_lvs_lite", "gate3_density", "gate4_beyond_drc", "gate5_parasitics"))
         and g6.status != "FAIL"
         and not ext_invalid
+        and not ext_failed
     )
 
     foundry_drc_lvs_ok = (
@@ -2242,8 +2443,14 @@ def verify_layout(
         and ext["Foundry LVS (Netgen / Calibre)"] == "PASS"
     )
     all_ext_ok = all(v == "PASS" for v in ext.values())
+    gds_bound_for_tapeout = bool(hashes.get("gds_sha256")) and (
+        not external_signoff_override
+        or not external_signoff_override.get("bound_gds_sha256")
+        or external_signoff_override.get("bound_gds_sha256") == hashes.get("gds_sha256")
+    )
     all_reviews_ok = (
         g6.status == "PASS"
+        and gds_bound_for_tapeout
         and vis_verified
         and hum_verified
     )

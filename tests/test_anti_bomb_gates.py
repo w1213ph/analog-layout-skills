@@ -65,13 +65,47 @@ class TestAntiBombGates(unittest.TestCase):
     def test_01_three_tier_state_machine_progression(self) -> None:
         cell = self._fresh_cm()
         with tempfile.TemporaryDirectory() as tmp:
-            svg_p = Path(tmp) / "preview.svg"
+            td = Path(tmp)
+            svg_p = td / "preview.svg"
+            gds_p = td / "cell.gds"
             render_svg(cell, self.pdk, svg_p)
-            import hashlib
+            write_gds(cell, self.pdk, gds_p)
+            import hashlib, json
             prev_sha = hashlib.sha256(svg_p.read_bytes()).hexdigest()
-            fake_sha = "a" * 64
+            gds_sha = hashlib.sha256(gds_p.read_bytes()).hexdigest()
 
-            # Bare manual PASS without cryptographic evidence MUST BE REJECTED!
+            # Write genuine on-disk Calibre DRC/LVS/Antenna + Post-Sim JSON evidence files!
+            drc_f = td / "drc.sum"
+            drc_f.write_text(
+                f"Layout Primary Cell: {cell.name}\n"
+                "RULECHECK M1_1 .......... TOTAL Result Count = 0 (0)\n"
+                "TOTAL DRC RuleChecks Executed:   1\n"
+                "TOTAL DRC Results Generated:     0 (0)\n",
+                encoding="utf-8",
+            )
+            lvs_f = td / "lvs.rep"
+            lvs_f.write_text(
+                f"  CORRECT        {cell.name}    {cell.name}\n"
+                " Ports: 4 4\n Nets: 4 4\n Total Inst: 8 8\n",
+                encoding="utf-8",
+            )
+            ant_f = td / "ant.sum"
+            ant_f.write_text(
+                f"Layout Primary Cell: {cell.name}\n"
+                "RULECHECK ANT_1 ......... TOTAL Result Count = 0 (0)\n"
+                "TOTAL DRC RuleChecks Executed:   1\n"
+                "TOTAL DRC Results Generated:     0 (0)\n",
+                encoding="utf-8",
+            )
+            sim_f = td / "postsim.json"
+            sim_f.write_text(json.dumps({"overall": "PASS", "metrics": [{"metric": "Gain", "pre": 20.0, "post": 19.8, "status": "PASS"}]}), encoding="utf-8")
+
+            drc_sha = hashlib.sha256(drc_f.read_bytes()).hexdigest()
+            lvs_sha = hashlib.sha256(lvs_f.read_bytes()).hexdigest()
+            ant_sha = hashlib.sha256(ant_f.read_bytes()).hexdigest()
+            sim_sha = hashlib.sha256(sim_f.read_bytes()).hexdigest()
+
+            # Bare manual PASS without cryptographic on-disk evidence MUST BE REJECTED!
             forged = {
                 "bound_layout_sha256": cell.sha256(),
                 "stages": {
@@ -79,28 +113,30 @@ class TestAntiBombGates(unittest.TestCase):
                     "Foundry LVS (Netgen / Calibre)": "PASS",
                 },
             }
-            rep_forged = verify_layout(cell, self.pdk, visual_preview_path=str(svg_p), external_signoff_override=forged)
+            rep_forged = verify_layout(cell, self.pdk, visual_preview_path=str(svg_p), gds_path=str(gds_p), external_signoff_override=forged)
             self.assertEqual(rep_forged.verification_level, "FAIL")
             self.assertIn("UNSUPPORTED_SIGNOFF_CLAIM", {v.code for v in rep_forged.gates["gate6_artifacts"].violations})
 
-            # Tier 2: Cryptographically evidenced Foundry DRC + LVS PASS -> PHYSICAL_VERIFICATION_PASS
+            # Tier 2: Real on-disk SHA-256-verified Foundry DRC + LVS PASS -> PHYSICAL_VERIFICATION_PASS
             ext_drc_lvs = {
                 "bound_layout_sha256": cell.sha256(),
+                "bound_gds_sha256": gds_sha,
                 "stages": {
                     "Foundry DRC (Magic / Calibre)": "PASS",
                     "Foundry LVS (Netgen / Calibre)": "PASS",
                 },
                 "evidence": {
-                    "calibre_drc": {"file": "drc.sum", "sha256": fake_sha, "executed_rules": 100, "module_clean": True},
-                    "calibre_lvs": {"file": "lvs.rep", "sha256": fake_sha, "clean": True},
+                    "calibre_drc": {"file": drc_f.name, "path": str(drc_f), "sha256": drc_sha, "executed_rules": 1, "module_clean": True},
+                    "calibre_lvs": {"file": lvs_f.name, "path": str(lvs_f), "sha256": lvs_sha, "top_cell": cell.name, "clean": True},
                 },
             }
-            rep2 = verify_layout(cell, self.pdk, visual_preview_path=str(svg_p), external_signoff_override=ext_drc_lvs)
+            rep2 = verify_layout(cell, self.pdk, visual_preview_path=str(svg_p), gds_path=str(gds_p), external_signoff_override=ext_drc_lvs)
             self.assertEqual(rep2.verification_level, "PHYSICAL_VERIFICATION_PASS")
 
-            # Tier 3: All external stages + bound cryptographic evidence + bound reviewer records -> TAPEOUT_READY
+            # Tier 3: All real on-disk external reports + bound GDS + explicit status=="PASS" reviewer records -> TAPEOUT_READY
             ext_all = {
                 "bound_layout_sha256": cell.sha256(),
+                "bound_gds_sha256": gds_sha,
                 "stages": {
                     "Foundry DRC (Magic / Calibre)": "PASS",
                     "Foundry LVS (Netgen / Calibre)": "PASS",
@@ -108,10 +144,10 @@ class TestAntiBombGates(unittest.TestCase):
                     "Distributed PEX + Full-PVT/MC Post-Sim": "PASS",
                 },
                 "evidence": {
-                    "calibre_drc": {"file": "drc.sum", "sha256": fake_sha, "executed_rules": 100, "module_clean": True},
-                    "calibre_lvs": {"file": "lvs.rep", "sha256": fake_sha, "clean": True},
-                    "calibre_antenna": {"file": "ant.sum", "sha256": fake_sha, "full_chip_clean": True},
-                    "pex_postsim": {"file": "postsim.json", "sha256": fake_sha, "status": "PASS"},
+                    "calibre_drc": {"file": drc_f.name, "path": str(drc_f), "sha256": drc_sha, "executed_rules": 1, "module_clean": True},
+                    "calibre_lvs": {"file": lvs_f.name, "path": str(lvs_f), "sha256": lvs_sha, "top_cell": cell.name, "clean": True},
+                    "calibre_antenna": {"file": ant_f.name, "path": str(ant_f), "sha256": ant_sha, "full_chip_clean": True},
+                    "pex_postsim": {"file": sim_f.name, "path": str(sim_f), "sha256": sim_sha, "status": "PASS"},
                 },
                 "signoff_approvals": {
                     "visual_review": {"reviewer": "lead_eng", "timestamp": "2026-12-28T10:00Z", "bound_layout_sha256": cell.sha256(), "preview_sha256": prev_sha, "status": "PASS"},
@@ -122,6 +158,7 @@ class TestAntiBombGates(unittest.TestCase):
                 cell,
                 self.pdk,
                 visual_preview_path=str(svg_p),
+                gds_path=str(gds_p),
                 external_signoff_override=ext_all,
                 visual_review_status="PASS",
                 human_approval_status="PASS",
@@ -130,7 +167,7 @@ class TestAntiBombGates(unittest.TestCase):
 
             # Stale external signoff bound to wrong SHA must FAIL!
             ext_stale = {"bound_layout_sha256": "deadbeef" * 8, "stages": ext_all["stages"], "evidence": ext_all["evidence"]}
-            rep_stale = verify_layout(cell, self.pdk, visual_preview_path=str(svg_p), external_signoff_override=ext_stale)
+            rep_stale = verify_layout(cell, self.pdk, visual_preview_path=str(svg_p), gds_path=str(gds_p), external_signoff_override=ext_stale)
             self.assertEqual(rep_stale.verification_level, "FAIL")
             codes = {v.code for v in rep_stale.gates["gate6_artifacts"].violations}
             self.assertIn("STALE_EXTERNAL_SIGNOFF", codes)

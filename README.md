@@ -62,7 +62,7 @@ python examples/04-smic18mmrf-pcell-mirror/build.py
 # 5. SMIC 0.18 µm 负责人全对称翼式示范宏：中央 1:8 共质心 + 双端栅差分 + 齐平 Decap，左右镜像 MIM 翼 + 双 InterfaceContract + 双保护环/DNW + 3 视图渲染
 python examples/05-smic18mmrf-design-lead-analog-macro/build.py
 
-# 6. 运行 46 项故障注入、红队反例与双后端单元测试（含器件守恒、参数-几何一致性、未连端/Dummy核查、CDL防绕过、GDS PATH宽变更、层级PEX隔离、签核证据防伪与联合预算校验）
+# 6. 运行 56 项故障注入、两轮红队反例与双后端单元测试（含磁盘签核原件实证重解析、CDL↔IR 尺寸/体端拓扑等效、绝对格点/IR-GDS 等效校验、12 组全分位电容零开路校验、必填参数契约、NaN/Inf 拦截、双侧覆盖率屏蔽与确定性退出码）
 python -m unittest discover -s tests -v
 
 # 7. 工程模式端到端联合验收（强制绑定 CDL <-> intent.json <-> plan.json <-> Layout IR <-> GDS）

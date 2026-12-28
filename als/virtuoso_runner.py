@@ -205,6 +205,7 @@ def parse_calibre_drc_summary(
 
     return {
         "file": p.name,
+        "path": str(p.resolve()),
         "sha256": sha256_file(p),
         "primary_cell": primary_cell,
         "executed_rules": executed,
@@ -234,6 +235,7 @@ def parse_calibre_lvs_report(report_path: str | Path, top_cell: str) -> Dict[str
 
     return {
         "file": p.name,
+        "path": str(p.resolve()),
         "sha256": sha256_file(p),
         "top_cell": top_cell,
         "status": "PASS" if clean else "FAIL",
@@ -277,10 +279,13 @@ def build_external_signoff_ledger(
     lvs_report_path: Optional[str | Path] = None,
     antenna_summary_path: Optional[str | Path] = None,
     pex_postsim_status: str = "NOT RUN",
+    pex_postsim_report_path: Optional[str | Path] = None,
+    gds_path: Optional[str | Path] = None,
+    cdl_path: Optional[str | Path] = None,
     allow_module_drc_ignoring_chip_border: bool = True,
     out_path: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
-    """Build a SHA-256-bound `external_signoff.json` directly from real Mentor Calibre outputs."""
+    """Build a SHA-256-bound `external_signoff.json` directly from real Mentor Calibre & post-sim files on disk."""
     cell = LayoutCell.load_json(layout_json_path)
     evidence: Dict[str, Any] = {}
 
@@ -303,8 +308,21 @@ def build_external_signoff_ledger(
         evidence["calibre_antenna"] = ares
         erc_ant_state = "PASS" if ares["full_chip_clean"] else "FAIL"
 
+    if pex_postsim_report_path:
+        pp = Path(pex_postsim_report_path)
+        pjson = json.loads(pp.read_text(encoding="utf-8"))
+        p_ok = pjson.get("overall") == "PASS" or pjson.get("status") == "PASS"
+        evidence["pex_postsim"] = {
+            "file": pp.name,
+            "path": str(pp.resolve()),
+            "sha256": sha256_file(pp),
+            "status": "PASS" if p_ok else "FAIL",
+        }
+        pex_postsim_status = "PASS" if p_ok else "FAIL"
+
     ledger: Dict[str, Any] = {
         "bound_layout_sha256": cell.sha256(),
+        "top_cell": top_cell,
         "stages": {
             "Foundry DRC (Magic / Calibre)": drc_state,
             "Foundry LVS (Netgen / Calibre)": lvs_state,
@@ -313,6 +331,12 @@ def build_external_signoff_ledger(
         },
         "evidence": evidence,
     }
+    if gds_path:
+        gp = Path(gds_path)
+        ledger["bound_gds_sha256"] = sha256_file(gp)
+    if cdl_path:
+        cp = Path(cdl_path)
+        ledger["bound_cdl_sha256"] = sha256_file(cp)
     if out_path is not None:
         op = Path(out_path)
         op.parent.mkdir(parents=True, exist_ok=True)

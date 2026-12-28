@@ -224,9 +224,9 @@ procedure(als_verify_inst_term_landing(inst termName x y @optional (tol 0.02))
   )
 )
 
-procedure(als_verify_pcell_readback(inst expectedName @optional (strict t))
-  ;; Read back live evaluated native PCell bbox & terminal shapes before saving candidate OA.
-  let((mcv bb tcnt)
+procedure(als_verify_pcell_readback(inst expectedName @optional (expectedW 0.0) (expectedH 0.0) (expectedTerms nil) (sizeTol 1.50) (strict t))
+  ;; Deep live OA readback: verifies master, evaluated bbox dimensions, and non-empty physical metal shapes for EVERY expected terminal!
+  let((mcv bb bw bh tcnt missingTerms emptyTerms)
     mcv = inst~>master
     bb = inst~>bBox
     tcnt = if(mcv then length(mcv~>terminals) else 0)
@@ -237,6 +237,78 @@ procedure(als_verify_pcell_readback(inst expectedName @optional (strict t))
         printf("[ALS][WARN] Native PCell '%s' readback empty.\n" expectedName)
       )
     )
+    bw = caadr(bb) - caar(bb)
+    bh = cadadr(bb) - cadar(bb)
+    when(and(expectedW > 0.0 abs(bw - expectedW) > sizeTol)
+      if(strict then
+        error("[ALS][FATAL] Native PCell '%s' live width %.3f differs from IR expected %.3f (> tol %.2f)!" expectedName bw expectedW sizeTol)
+      else
+        printf("[ALS][WARN] Native PCell '%s' live width %.3f != %.3f.\n" expectedName bw expectedW)
+      )
+    )
+    when(and(expectedH > 0.0 abs(bh - expectedH) > sizeTol)
+      if(strict then
+        error("[ALS][FATAL] Native PCell '%s' live height %.3f differs from IR expected %.3f (> tol %.2f)!" expectedName bh expectedH sizeTol)
+      else
+        printf("[ALS][WARN] Native PCell '%s' live height %.3f != %.3f.\n" expectedName bh expectedH)
+      )
+    )
+    missingTerms = nil
+    emptyTerms = nil
+    foreach(tname expectedTerms
+      if(null(dbFindTermByName(mcv tname)) then
+        missingTerms = cons(tname missingTerms)
+      else
+        when(null(als_inst_term_shapes(inst tname))
+          emptyTerms = cons(tname emptyTerms)
+        )
+      )
+    )
+    when(or(missingTerms emptyTerms)
+      if(strict then
+        error("[ALS][FATAL] Native PCell '%s' terminal readback failed (missing=%L emptyShapes=%L)!" expectedName missingTerms emptyTerms)
+      else
+        printf("[ALS][WARN] Native PCell '%s' terminal readback issues (missing=%L empty=%L).\n" expectedName missingTerms emptyTerms)
+      )
+    )
+    t
+  )
+)
+
+procedure(als_export_pcell_readback_json(cv outPath)
+  ;; Stage-1 -> Stage-2 calibration export: dumps live evaluated PCell bboxes, CDF params, and multi-polygon terminal shapes to JSON!
+  let((fp first inst bb terms firstT tsh firstS sbb)
+    fp = outfile(outPath "w")
+    unless(fp error("[ALS] Cannot open readback file %s" outPath))
+    fprintf(fp "{\n  \"cell\": \"%s\",\n  \"instances\": [\n" cv~>cellName)
+    first = t
+    foreach(inst cv~>instances
+      when(inst~>master
+        unless(first fprintf(fp ",\n"))
+        first = nil
+        bb = inst~>bBox
+        fprintf(fp "    {\"name\": \"%s\", \"cell\": \"%s\", \"bbox\": [%.4f, %.4f, %.4f, %.4f], \"terminals\": {"
+          inst~>name inst~>cellName caar(bb) cadar(bb) caadr(bb) cadadr(bb))
+        firstT = t
+        foreach(term inst~>master~>terminals
+          unless(firstT fprintf(fp ", "))
+          firstT = nil
+          fprintf(fp "\"%s\": [" term~>name)
+          firstS = t
+          foreach(sh als_inst_term_shapes(inst term~>name)
+            unless(firstS fprintf(fp ", "))
+            firstS = nil
+            sbb = cadr(sh)
+            fprintf(fp "{\"layer\": \"%s\", \"bbox\": [%.4f, %.4f, %.4f, %.4f]}"
+              caar(sh) caar(sbb) cadar(sbb) caadr(sbb) cadadr(sbb))
+          )
+          fprintf(fp "]")
+        )
+        fprintf(fp "}}")
+      )
+    )
+    fprintf(fp "\n  ]\n}\n")
+    close(fp)
     t
   )
 )

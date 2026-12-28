@@ -320,8 +320,8 @@ class TestCredibilityHardening(unittest.TestCase):
             cdl = td / "cm.cdl"
             cdl.write_text(
                 ".SUBCKT sky130_abba_current_mirror IREF IOUT VG VSS\n"
-                "M_REF IREF VG VSS VSS nfet w=2u l=0.5u m=4\n"
-                "M_OUT IOUT VG VSS VSS nfet w=2u l=0.5u m=4\n"
+                "M_REF IREF VG VSS VSS nfet w=5.2u l=0.5u m=4\n"
+                "M_OUT IOUT VG VSS VSS nfet w=5.2u l=0.5u m=4\n"
                 ".ENDS sky130_abba_current_mirror\n",
                 encoding="utf-8",
             )
@@ -430,10 +430,21 @@ class TestCredibilityHardening(unittest.TestCase):
             self.assertEqual(rep1.verification_level, "FAIL")
             self.assertIn("MISSING_SIGNOFF_BINDING", {v.code for v in rep1.gates["gate6_artifacts"].violations})
 
-            # 2. Valid external tool evidence, yet bare visual_review/human_approval="PASS" WITHOUT bound approval records -> capped at PHYSICAL_VERIFICATION_PASS!
-            h = "b" * 64
+            # 2. Valid REAL on-disk external tool evidence, yet bare visual_review/human_approval="PASS" WITHOUT bound approval records -> capped at PHYSICAL_VERIFICATION_PASS!
+            td = Path(tmp)
+            gds_p = td / "ex05.gds"
+            write_gds(cell, self.smic_pdk, gds_p)
+            drc_f = td / "drc.sum"
+            drc_f.write_text(f"Layout Primary Cell: {cell.name}\nRULECHECK M1_1 .......... TOTAL Result Count = 0 (0)\nTOTAL DRC RuleChecks Executed: 1\nTOTAL DRC Results Generated: 0 (0)\n", encoding="utf-8")
+            lvs_f = td / "lvs.rep"
+            lvs_f.write_text(f"  CORRECT        {cell.name}    {cell.name}\n Ports: 8 8\n Nets: 8 8\n Total Inst: 23 23\n", encoding="utf-8")
+            ant_f = td / "ant.sum"
+            ant_f.write_text(f"Layout Primary Cell: {cell.name}\nRULECHECK ANT_1 ......... TOTAL Result Count = 0 (0)\nTOTAL DRC RuleChecks Executed: 1\nTOTAL DRC Results Generated: 0 (0)\n", encoding="utf-8")
+            sim_f = td / "sim.json"
+            sim_f.write_text(json.dumps({"overall": "PASS", "metrics": [{"metric": "PM", "pre": 65.0, "post": 64.5, "status": "PASS"}]}), encoding="utf-8")
             ext_only = {
                 "bound_layout_sha256": cell.sha256(),
+                "bound_gds_sha256": hashlib.sha256(gds_p.read_bytes()).hexdigest(),
                 "stages": {
                     "Foundry DRC (Magic / Calibre)": "PASS",
                     "Foundry LVS (Netgen / Calibre)": "PASS",
@@ -441,14 +452,14 @@ class TestCredibilityHardening(unittest.TestCase):
                     "Distributed PEX + Full-PVT/MC Post-Sim": "PASS",
                 },
                 "evidence": {
-                    "calibre_drc": {"file": "drc.sum", "sha256": h, "executed_rules": 100, "module_clean": True},
-                    "calibre_lvs": {"file": "lvs.rep", "sha256": h, "clean": True},
-                    "calibre_antenna": {"file": "ant.sum", "sha256": h, "full_chip_clean": True},
-                    "pex_postsim": {"file": "sim.json", "sha256": h, "status": "PASS"},
+                    "calibre_drc": {"file": drc_f.name, "path": str(drc_f), "sha256": hashlib.sha256(drc_f.read_bytes()).hexdigest(), "executed_rules": 1, "module_clean": True},
+                    "calibre_lvs": {"file": lvs_f.name, "path": str(lvs_f), "sha256": hashlib.sha256(lvs_f.read_bytes()).hexdigest(), "top_cell": cell.name, "clean": True},
+                    "calibre_antenna": {"file": ant_f.name, "path": str(ant_f), "sha256": hashlib.sha256(ant_f.read_bytes()).hexdigest(), "full_chip_clean": True},
+                    "pex_postsim": {"file": sim_f.name, "path": str(sim_f), "sha256": hashlib.sha256(sim_f.read_bytes()).hexdigest(), "status": "PASS"},
                 },
             }
             rep2 = verify_layout(
-                cell, self.smic_pdk, visual_preview_path=str(svg_p),
+                cell, self.smic_pdk, visual_preview_path=str(svg_p), gds_path=str(gds_p),
                 external_signoff_override=ext_only,
                 visual_review_status="PASS",
                 human_approval_status="PASS",

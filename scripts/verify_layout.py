@@ -53,7 +53,8 @@ def main() -> int:
 
     pdk = load_pdk(args.pdk)
     cell = LayoutCell.load_json(args.layout)
-    ext_data = json.loads(Path(args.external_signoff).read_text(encoding="utf-8")) if args.external_signoff else None
+    ext_path = Path(args.external_signoff) if args.external_signoff else None
+    ext_data = json.loads(ext_path.read_text(encoding="utf-8")) if ext_path else None
     rev_data = json.loads(Path(args.review_signoff).read_text(encoding="utf-8")) if args.review_signoff else None
 
     report = verify_layout(
@@ -66,6 +67,7 @@ def main() -> int:
         human_approval_status=args.human_approval,
         review_signoff_evidence=rev_data,
         require_constraints=args.require_constraints,
+        evidence_base_dir=ext_path.parent if ext_path else None,
     )
 
     out_dir = Path(args.layout).parent

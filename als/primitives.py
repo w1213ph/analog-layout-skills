@@ -1070,7 +1070,15 @@ def place_binary_cap_array(
 
     uw = pdk.snap_up(max(unit_w_um, pdk.min_width("MIM") + 2.0 * margin))
     uh = pdk.snap_up(max(unit_h_um, pdk.min_width("MIM") + 2.0 * margin))
-    gap = pdk.snap_up(max(pitch_gap_um, pdk.layer_spacing(bot_lyr), pdk.layer_spacing(top_lyr), 0.60))
+    w_bot_tie = pdk.snap_up(max(pdk.min_width(bot_lyr) * 1.5, 0.50))
+    w_top_tie = pdk.snap_up(max(pdk.min_width(top_lyr), 0.60))
+    sp_bot = pdk.layer_spacing(bot_lyr, uw, w_bot_tie)
+    sp_top = pdk.layer_spacing(top_lyr, uw, w_top_tie)
+    min_corridor_gap = 0.60
+    if bit_top_nets is not None or bit_bot_nets is not None:
+        # Reserve DRC-clean inter-row corridor for planar row-wrap Z-jogs (zero crossings, zero wide-metal spacing errors!)
+        min_corridor_gap = pdk.snap_up(max(w_bot_tie + 2.0 * sp_bot + 0.12, w_top_tie + 2.0 * sp_top + 0.12))
+    gap = pdk.snap_up(max(pitch_gap_um, sp_bot, sp_top, min_corridor_gap))
 
     entries: List[Tuple[str, str, bool, str, str]] = []
     for b_idx, wt in enumerate(bit_weights):
@@ -1162,10 +1170,81 @@ def place_binary_cap_array(
     arr_x1 = max(u.x1 for u in units)
     arr_y1 = max(u.y1 for u in units)
 
-    w_bot_tie = pdk.snap_up(max(pdk.min_width(bot_lyr) * 1.5, 0.50))
-    w_top_tie = pdk.snap_up(max(pdk.min_width(top_lyr), 0.60))
+    core_start = 1 if add_outer_dummies else 0
+    core_end = total_rows - 1 if add_outer_dummies else total_rows
 
-    # Connect bottom plates ONLY across units sharing the same bottom net (supports independent bit_bot_nets!)
+    def _connect_row_boundary_wraps(lyr: str, term_key: str, w_tie: float, plate_margin: float, skip_dummies: bool) -> None:
+        """Planar row-major inter-row connector: guarantees EVERY multi-row bit forms 1 single physical island (0 opens, 0 shorts)."""
+        for ry in range(core_start, core_end - 1):
+            row_lo = units[ry * ncols : (ry + 1) * ncols]
+            row_hi = units[(ry + 1) * ncols : (ry + 2) * ncols]
+            nets_lo = {u.nets[term_key] for u in row_lo if not (skip_dummies and u.is_dummy)}
+            nets_hi = {u.nets[term_key] for u in row_hi if not (skip_dummies and u.is_dummy)}
+            shared_nets = sorted(nets_lo & nets_hi)
+            for snet in shared_nets:
+                if skip_dummies and snet == minus_net:
+                    continue
+                # Prefer direct vertical bridge on any column shared by snet in both adjacent rows
+                pref_cols = [ncols - 1, 0] if spine_side == "right" else [0, ncols - 1]
+                pref_cols += [c for c in range(ncols) if c not in pref_cols]
+                direct_c = next(
+                    (
+                        c
+                        for c in pref_cols
+                        if row_lo[c].nets[term_key] == snet
+                        and row_hi[c].nets[term_key] == snet
+                        and not (skip_dummies and (row_lo[c].is_dummy or row_hi[c].is_dummy))
+                    ),
+                    None,
+                )
+                if direct_c is not None:
+                    u_lo, u_hi = row_lo[direct_c], row_hi[direct_c]
+                    cx = pdk.snap(u_lo.cx)
+                    cell.add_rect(
+                        lyr,
+                        pdk.snap(cx - 0.5 * w_tie),
+                        pdk.snap(u_lo.y1 - plate_margin - 0.10),
+                        pdk.snap(cx + 0.5 * w_tie),
+                        pdk.snap(u_hi.y0 + plate_margin + 0.10),
+                        net=snet,
+                        role="mim_route",
+                    )
+                else:
+                    # Row-major wrap: rightmost matching unit in row_lo -> clear inter-row corridor -> leftmost matching unit in row_hi!
+                    u_lo = next(u for u in reversed(row_lo) if u.nets[term_key] == snet and not (skip_dummies and u.is_dummy))
+                    u_hi = next(u for u in row_hi if u.nets[term_key] == snet and not (skip_dummies and u.is_dummy))
+                    y_mid = pdk.snap(0.5 * (u_lo.y1 + u_hi.y0))
+                    cx_lo, cx_hi = pdk.snap(u_lo.cx), pdk.snap(u_hi.cx)
+                    x_min, x_max = min(cx_lo, cx_hi), max(cx_lo, cx_hi)
+                    cell.add_rect(
+                        lyr,
+                        pdk.snap(cx_lo - 0.5 * w_tie),
+                        pdk.snap(u_lo.y1 - plate_margin - 0.10),
+                        pdk.snap(cx_lo + 0.5 * w_tie),
+                        pdk.snap(y_mid + 0.5 * w_tie),
+                        net=snet,
+                        role="mim_route",
+                    )
+                    cell.add_rect(
+                        lyr,
+                        pdk.snap(x_min - 0.5 * w_tie),
+                        pdk.snap(y_mid - 0.5 * w_tie),
+                        pdk.snap(x_max + 0.5 * w_tie),
+                        pdk.snap(y_mid + 0.5 * w_tie),
+                        net=snet,
+                        role="mim_route",
+                    )
+                    cell.add_rect(
+                        lyr,
+                        pdk.snap(cx_hi - 0.5 * w_tie),
+                        pdk.snap(y_mid - 0.5 * w_tie),
+                        pdk.snap(cx_hi + 0.5 * w_tie),
+                        pdk.snap(u_hi.y0 + plate_margin + 0.10),
+                        net=snet,
+                        role="mim_route",
+                    )
+
+    # Connect bottom plates: full common rail when shared, or contiguous intra-row + planar inter-row + outer dummy return bus!
     if bit_bot_nets is None:
         for ry in range(total_rows):
             row_u = units[ry * ncols : (ry + 1) * ncols]
@@ -1177,7 +1256,6 @@ def place_binary_cap_array(
     else:
         for ry in range(total_rows):
             row_u = units[ry * ncols : (ry + 1) * ncols]
-            # Tie contiguous same-bottom-net runs safely without shorting distinct bit nets
             c_idx = 0
             while c_idx < ncols:
                 bnet = row_u[c_idx].nets["BOT"]
@@ -1187,10 +1265,20 @@ def place_binary_cap_array(
                 if end_idx > c_idx:
                     cell.add_rect(bot_lyr, row_u[c_idx].x0, row_u[c_idx].y0, row_u[end_idx].x1, pdk.snap(row_u[c_idx].y0 + w_bot_tie), net=bnet, role="mim_route")
                 c_idx = end_idx + 1
+        _connect_row_boundary_wraps(bot_lyr, "BOT", w_bot_tie, 0.0, skip_dummies=True)
+        # Tie outer DUM_BOT, DUM_TOP, and any right-end DUM_PAD cells together via a dedicated clean right-side return bus!
+        dum_rows = sorted({ry for ry in range(total_rows) if units[ry * ncols + ncols - 1].is_dummy})
+        if len(dum_rows) >= 2:
+            x_ret = pdk.snap_up(arr_x1 + sp_bot + 0.15)
+            y_ret0 = units[dum_rows[0] * ncols + ncols - 1].y0
+            y_ret1 = pdk.snap(units[dum_rows[-1] * ncols + ncols - 1].y0 + w_bot_tie)
+            cell.add_rect(bot_lyr, x_ret, y_ret0, pdk.snap(x_ret + w_bot_tie), y_ret1, net=minus_net, role="mim_route")
+            for ry in dum_rows:
+                ru = units[ry * ncols + ncols - 1]
+                cell.add_rect(bot_lyr, pdk.snap(ru.x1 - 0.10), ru.y0, pdk.snap(x_ret + w_bot_tie), pdk.snap(ru.y0 + w_bot_tie), net=minus_net, role="mim_route")
+            arr_x1 = max(arr_x1, pdk.snap(x_ret + w_bot_tie))
 
-    # Connect top plates ONLY across contiguous non-dummy units sharing the SAME top net (NEVER bridge across DUM_PAD!)
-    core_start = 1 if add_outer_dummies else 0
-    core_end = total_rows - 1 if add_outer_dummies else total_rows
+    # Connect top plates ONLY across contiguous non-dummy units sharing the SAME top net + planar inter-row wrap bridges!
     for ry in range(core_start, core_end):
         row_u = units[ry * ncols : (ry + 1) * ncols]
         cy = pdk.snap(0.5 * (row_u[0].y0 + row_u[0].y1))
@@ -1214,32 +1302,7 @@ def place_binary_cap_array(
                     role="mim_route",
                 )
             c_idx = end_idx + 1
-
-    # Connect vertical top-plate spine across active rows on the chosen spine column ONLY if every spanned unit shares plus_net!
-    if bit_top_nets is None and core_end - core_start > 1:
-        pref_cols = [ncols - 1, 0] if spine_side == "right" else [0, ncols - 1]
-        pref_cols += [c for c in range(ncols) if c not in pref_cols]
-        for col_spine in pref_cols:
-            col_units = [units[ry * ncols + col_spine] for ry in range(core_start, core_end)]
-            active_col_rows = [ry for ry, u in zip(range(core_start, core_end), col_units) if (not u.is_dummy) and u.nets["TOP"] == plus_net]
-            if len(active_col_rows) >= 2:
-                # Connect contiguous runs of active plus_net cells along this column
-                r_lo, r_hi = active_col_rows[0], active_col_rows[-1]
-                span_ok = all((not units[ry * ncols + col_spine].is_dummy) and units[ry * ncols + col_spine].nets["TOP"] == plus_net for ry in range(r_lo, r_hi + 1))
-                if span_ok:
-                    r_first = units[r_lo * ncols + col_spine]
-                    r_last = units[r_hi * ncols + col_spine]
-                    cx_spine = pdk.snap(0.5 * (r_first.x0 + r_first.x1))
-                    cell.add_rect(
-                        top_lyr,
-                        pdk.snap(cx_spine - 0.5 * w_top_tie),
-                        pdk.snap(r_first.y0 + margin),
-                        pdk.snap(cx_spine + 0.5 * w_top_tie),
-                        pdk.snap(r_last.y1 - margin),
-                        net=plus_net,
-                        role="mim_route",
-                    )
-                    break
+    _connect_row_boundary_wraps(top_lyr, "TOP", w_top_tie, margin, skip_dummies=True)
 
     via_bt = "V5" if (bot_lyr == "M5" and top_lyr == "M6") else ("V4" if bot_lyr == "M4" else "V3")
     for du in dummy_units:
