@@ -26,7 +26,7 @@
 克隆仓库后，在本地直接生成 **2D ABBA 共质心电流镜** 和 **Folded-Cascode OTA（含 3D MIM 叠层与隔离阱）** 的真实二进制 `.gds`、高清可视化图、Cadence Virtuoso `.il` 脚本，并执行完整六重防爆雷门禁验收：
 
 ```bash
-git clone https://github.com/<your-username>/analog-layout-skills.git
+git clone https://github.com/w1213ph/analog-layout-skills.git
 cd analog-layout-skills
 
 # 1. 运行入门案例：SKY130 2D ABBA 共质心电流镜（输出 GDS + PNG + SKILL + 6重门禁报告）
