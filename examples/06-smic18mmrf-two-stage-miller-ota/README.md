@@ -29,7 +29,7 @@ Instantiated with native Virtuoso IC618 PCells + live Stage-2 OA pin readback (`
 | **Mirror `MB0/M5/M7` Source Spread** | — | — | `126.1 µV` | `75.4 µV` | **`75.4 µV` (`-40.2%`)** |
 | **xRC Caps (`VCOMP / VMID / VOUT`)** | `14.63 / 26.35 / 27.13 fF` | `14.51 / 24.81 / 26.12 fF` | `8.13 / 24.74 / 25.97 fF` | `7.58 / 25.68 / 28.52 fF` | **`4.97 / 23.87 / 20.22 fF` (`-39%` `VCOMP`, `-22%` `VOUT`)** |
 | **xRC `VINP / VINN` Cap & Mismatch** | — | — | `16.30 / 14.41 fF` (`12.3%`) | `13.27 / 13.54 fF` (`2.0%`) | **`10.84 / 10.65 fF` (`1.7%`, `-33.5%` lower)** |
-| **xRC `VOUT↔IN` / `VCOMP↔IN` Coupling** | — | — | `0.117 / 0.064 fF` | `0.091 / 0.064 fF` | **`0.0000 / 0.0000 fF` (physically eliminated!)** |
+| **xRC `VOUT↔IN` / `VCOMP↔IN` Coupling** | — | — | `0.117 / 0.064 fF` | `0.091 / 0.064 fF` | **`0.0000 / 0.0000 fF` (below xRC extraction threshold)** |
 | **`TT_27` `Av0 / UGB / PM / GM`** | `81.72 dB / 42.51 MHz / 80.78°` | `81.85 dB / 42.10 MHz / 81.10°` | `81.85 dB / 42.10 MHz / 81.08° / 22.31 dB` | `81.86 dB / 42.14 MHz / 81.15° / 22.47 dB` | **`81.86 dB / 42.20 MHz / 81.35° / 22.47 dB`** |
 | **`TT_27` `PSRR+ / PSRR- / CMRR`** | — | — | `88.65 / 86.07 / 83.35 dB` | `88.98 / 86.09 / 83.52 dB` | **`88.98 / 86.09 / 83.52 dB`** |
 | **Paired `N=1000` MC `Vos` (`seed=2026`, `\|μ\|+3σ`)** | `+0.170 ± 1.800 mV` (`5.569 mV`) | `+0.235 ± 1.745 mV` (`5.470 mV`) | `+0.060 ± 1.768 mV` (`5.363 mV`) | `+0.060 ± 1.723 mV` (`5.228 mV`) | **`+0.060 ± 1.723 mV` (`5.228 mV`, beats schematic `5.460 mV`)** |

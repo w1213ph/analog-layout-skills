@@ -314,6 +314,84 @@ def parse_calibre_lvs_report(
     }
 
 
+def parse_magic_drc_report(
+    report_path: str | Path,
+    expected_top_cell: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Strictly parse a Magic DRC text report; NEVER trust ledger summary booleans!
+
+    Requires an explicit zero-violation count (`count: 0` or `Total DRC errors: 0`) AND
+    forbids failure/violation keywords (`FAILED`, `DRC VIOLATIONS <N>0`, `error`).
+    """
+    p = Path(report_path)
+    text = p.read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        raise ValueError(f"Empty Magic DRC report: {p}")
+
+    # Reject explicit negative/failure lines immediately
+    if re.search(r"\b(?:FAILED|FAIL|ABORTED|SYNTHETIC\s+NEGATIVE)\b", text, re.I):
+        return {
+            "file": p.name, "path": str(p.resolve()), "sha256": sha256_file(p),
+            "executed_rules": 0, "total_violations": -1, "module_clean": False, "full_chip_clean": False,
+        }
+    m_bad_cnt = re.search(r"(?:DRC\s+VIOLATIONS?|total\s+drc\s+(?:errors?|violations?)|count)\s*[:=]?\s*(\d+)", text, re.I)
+    if not m_bad_cnt:
+        raise ValueError(f"Magic DRC report missing explicit total count line: {p.name}")
+    total_v = int(m_bad_cnt.group(1))
+    # Also scan ALL count lines AND actual Magic violation coordinate boxes (`x0 y0 x1 y1`)
+    # so a bogus `COUNT: 0` summary can NEVER mask real violation boxes in the report body!
+    all_cnts = [int(x) for x in re.findall(r"(?:DRC\s+VIOLATIONS?|total\s+drc\s+(?:errors?|violations?)|drc\s+count(?:\s+total)?)\s*[:=]?\s*(\d+)", text, re.I)]
+    bbox_lines = re.findall(r"(?m)^\s*-?\d+\s+-?\d+\s+-?\d+\s+-?\d+\s*$", text)
+    max_v = max([total_v, len(bbox_lines)] + all_cnts)
+    if expected_top_cell and re.search(r"(?im)^\s*(?:cell|top)\s*[:=]\s*(\S+)", text):
+        m_top = re.search(r"(?im)^\s*(?:cell|top)\s*[:=]\s*(\S+)", text)
+        if m_top and m_top.group(1).strip().lower() != expected_top_cell.lower():
+            raise ValueError(f"Magic DRC top cell '{m_top.group(1)}' != expected '{expected_top_cell}'")
+    clean = (max_v == 0)
+    return {
+        "file": p.name,
+        "path": str(p.resolve()),
+        "sha256": sha256_file(p),
+        "executed_rules": 1 if clean else 0,
+        "total_violations": max_v,
+        "module_clean": clean,
+        "full_chip_clean": clean,
+    }
+
+
+def parse_netgen_lvs_report(
+    report_path: str | Path,
+    top_cell: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Strictly parse a Netgen LVS report; NEVER trust ledger summary booleans!
+
+    Requires an explicit Netgen match signature (`Circuits match uniquely.` or
+    `Final result: Circuits match uniquely.`) AND zero mismatch/failure markers.
+    """
+    p = Path(report_path)
+    text = p.read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        raise ValueError(f"Empty Netgen LVS report: {p}")
+
+    has_bad = bool(re.search(
+        r"\b(?:MISMATCH|FAILED|DO\s+NOT\s+MATCH|PIN\s+MISMATCH|NETLISTS\s+DO\s+NOT\s+MATCH|ABORTED|SYNTHETIC\s+NEGATIVE)\b",
+        text, re.I,
+    ))
+    has_match = bool(re.search(r"Circuits\s+match\s+uniquely", text, re.I))
+    clean = has_match and not has_bad
+    if clean and top_cell and re.search(r"(?im)^\s*Subcircuit\s+summary:", text):
+        if top_cell.lower() not in text.lower():
+            clean = False
+    return {
+        "file": p.name,
+        "path": str(p.resolve()),
+        "sha256": sha256_file(p),
+        "top_cell": top_cell or "",
+        "status": "PASS" if clean else "FAIL",
+        "clean": clean,
+    }
+
+
 def parse_calibre_xrc_logs(
     pdb_log: str | Path,
     fmt_log: str | Path,

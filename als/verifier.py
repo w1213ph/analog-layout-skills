@@ -573,9 +573,12 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
     all_known_nets = {r.net for r in cell.rects if r.net} | {p.name for p in cell.pins if p.name}
 
     def _terminal_check_layers(dev: DeviceInstance, tname: str) -> List[str]:
+        tmap = dev.params.get("terminal_layers")
+        if isinstance(tmap, dict) and tmap.get(tname):
+            return [str(tmap[tname])]
         if dev.kind == "mim_cap":
             mspec = pdk.devices["mim_cap"]
-            return [mspec["top_metal"]] if tname == "TOP" else [mspec["bottom_metal"]]
+            return [mspec["top_metal"]] if tname in ("TOP", "PLUS") else [mspec["bottom_metal"]]
         if tname in ("S", "D"):
             return ["M1", "LI1"]
         return ["M1", "LI1", "POLY"]
@@ -2155,7 +2158,13 @@ def _validate_stage_evidence(
     """Require REAL on-disk report file + live SHA-256 verification + independent re-parsing before accepting any external PASS!"""
     if not isinstance(evidence, dict) or not evidence:
         return False, f"Stage '{stage_key}' marked PASS without cryptographic tool evidence"
-    from .virtuoso_runner import parse_calibre_drc_summary, parse_calibre_erc_summary, parse_calibre_lvs_report
+    from .virtuoso_runner import (
+        parse_calibre_drc_summary,
+        parse_calibre_erc_summary,
+        parse_calibre_lvs_report,
+        parse_magic_drc_report,
+        parse_netgen_lvs_report,
+    )
 
     def _check_stage_gds_sha(rec: Dict[str, Any], label: str) -> Optional[str]:
         s_gds = rec.get("gds_sha256")
@@ -2184,9 +2193,15 @@ def _validate_stage_evidence(
                 return False, f"DRC report independent re-parse failed: {exc}"
             if not (parsed["module_clean"] or parsed["full_chip_clean"]):
                 return False, f"Re-parsed DRC report is NOT clean: {parsed['module_violations']}"
+        elif "magic_drc" in evidence:
+            try:
+                parsed_m = parse_magic_drc_report(fp, expected_top_cell=expected_top_cell)
+            except Exception as exc:
+                return False, f"Magic DRC report independent re-parse failed: {exc}"
+            if not (parsed_m["module_clean"] or parsed_m["full_chip_clean"]):
+                return False, f"Re-parsed Magic DRC report is NOT clean (violations={parsed_m['total_violations']})"
         else:
-            if int(rec.get("executed_rules", 0)) <= 0 or not (rec.get("module_clean") is True or rec.get("full_chip_clean") is True):
-                return False, "DRC evidence does not certify clean run with executed_rules > 0"
+            return False, "UNVERIFIED: DRC tool has no independent report-body parser (cannot trust ledger summary booleans)"
         return True, "ok"
 
     if stage_key == "Foundry LVS (Netgen / Calibre)":
@@ -2215,9 +2230,15 @@ def _validate_stage_evidence(
             parsed_lvs = parse_calibre_lvs_report(fp, top_cell=top_check, source_top_cell=src_check)
             if not parsed_lvs["clean"]:
                 return False, f"Re-parsed LVS report for layout='{top_check}' vs source='{src_check}' is NOT clean"
+        elif "netgen_lvs" in evidence:
+            try:
+                parsed_ng = parse_netgen_lvs_report(fp, top_cell=expected_top_cell)
+            except Exception as exc:
+                return False, f"Netgen LVS report independent re-parse failed: {exc}"
+            if not parsed_ng["clean"]:
+                return False, f"Re-parsed Netgen LVS report is NOT clean for {fp.name}"
         else:
-            if not (rec.get("clean") is True or rec.get("status") == "PASS"):
-                return False, "LVS evidence does not certify clean/PASS match"
+            return False, "UNVERIFIED: LVS tool has no independent report-body parser (cannot trust ledger summary booleans)"
         return True, "ok"
 
     if stage_key == "Foundry Antenna":
@@ -2241,8 +2262,8 @@ def _validate_stage_evidence(
                 return False, f"Antenna report independent re-parse failed: {exc}"
             if not parsed_a["full_chip_clean"]:
                 return False, f"Re-parsed Antenna report has violations: {parsed_a['module_violations']}"
-        elif not (rec.get("full_chip_clean") is True or rec.get("status") == "PASS"):
-            return False, "Antenna evidence does not certify clean/PASS"
+        else:
+            return False, "UNVERIFIED: Antenna tool has no independent report-body parser"
         return True, "ok"
 
     if stage_key == "Foundry ERC":
@@ -2266,8 +2287,8 @@ def _validate_stage_evidence(
                 return False, f"ERC report independent re-parse failed: {exc}"
             if not parsed_e["full_chip_clean"]:
                 return False, f"Re-parsed ERC report has violations: {parsed_e['module_violations']}"
-        elif not (rec.get("full_chip_clean") is True or rec.get("status") == "PASS"):
-            return False, "ERC evidence does not certify clean/PASS"
+        else:
+            return False, "UNVERIFIED: ERC tool has no independent report-body parser"
         return True, "ok"
 
     if stage_key == "Foundry CMP Density":
@@ -2291,8 +2312,8 @@ def _validate_stage_evidence(
                 return False, f"CMP Density report independent re-parse failed: {exc}"
             if not parsed_d["full_chip_clean"]:
                 return False, f"Re-parsed CMP Density report has violations: {parsed_d['module_violations']}"
-        elif not (rec.get("full_chip_clean") is True or rec.get("status") == "PASS"):
-            return False, "CMP Density evidence does not certify clean/PASS"
+        else:
+            return False, "UNVERIFIED: CMP Density tool has no independent report-body parser"
         return True, "ok"
 
     if stage_key == "Distributed PEX + Full-PVT/MC Post-Sim":

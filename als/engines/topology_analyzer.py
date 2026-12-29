@@ -29,6 +29,7 @@ from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from ..device_semantics import normalize_mos_params
 from ..plan_checker import FlattenedDevice, ParsedCircuit
 
 
@@ -56,38 +57,10 @@ def _device_flavor(dev: FlattenedDevice) -> str:
     return "other"
 
 
-def _mos_dims(dev: FlattenedDevice) -> Tuple[float, float, int, int, float]:
-    """Return (fw_um, l_um, nf, m, w_eff_um) normalized to micrometers."""
-    raw_w = dev.params.get("w") or dev.params.get("fw") or dev.params.get("wf") or 1e-6
-    raw_l = dev.params.get("l") or 0.5e-6
-    raw_nf = dev.params.get("nf", dev.params.get("fingers"))
-    m_raw = max(1, int(round(dev.params.get("m", dev.params.get("mr", 1.0)))))
-    w_um = raw_w * 1e6 if raw_w < 1e-3 else raw_w
-    l_um = raw_l * 1e6 if raw_l < 1e-3 else raw_l
-
-    # Commercial CDL convention (e.g. w=4.5u l=0.8u m=2 with no explicit nf): m encodes fingers per unit!
-    if raw_nf is None and ("fw" not in dev.params and "wf" not in dev.params) and m_raw in (2, 4, 6, 8):
-        nf = m_raw
-        m = 1
-        fw_um = w_um
-        w_eff = fw_um * nf * m
-        return round(fw_um, 4), round(l_um, 4), nf, m, round(w_eff, 4)
-
-    nf = max(1, int(round(raw_nf if raw_nf is not None else 1.0)))
-    m = m_raw
-    # When 'fw' is explicitly present, w_eff = fw * nf * m; when 'w' is present alongside nf>1,
-    # check if w/nf is tiny (<0.22um -> w was already per-finger!).
-    if "fw" in dev.params or "wf" in dev.params:
-        fw_um = w_um
-        w_eff = fw_um * nf * m
-    else:
-        if nf > 1 and (w_um / nf) >= 0.22:
-            fw_um = w_um / nf
-            w_eff = w_um * m
-        else:
-            fw_um = w_um
-            w_eff = fw_um * nf * m
-    return round(fw_um, 4), round(l_um, 4), nf, m, round(w_eff, 4)
+def _mos_dims(dev: FlattenedDevice, pdk: Optional[Any] = None) -> Tuple[float, float, int, int, float]:
+    """Single canonical MOS dimension normalization delegated to `als.device_semantics`."""
+    flv = _device_flavor(dev)
+    return normalize_mos_params(dev.params, pdk=pdk, flavor=flv if flv in ("nmos", "pmos") else "nmos")
 
 
 def _is_shorted_dummy(dev: FlattenedDevice, flavor: str) -> bool:
@@ -352,6 +325,7 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
         l_um: float
         unit_fw_um: float
         unit_nf: int
+        phys_units: int
         total_w_eff: float
         insts: List[str]
 
@@ -360,6 +334,9 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
         flv, mdl, dn, gn, sn, bn, l_um = key
         dims = [_mos_dims(x) for x in grp]
         tot_w = round(sum(x[4] for x in dims), 4)
+        # Count physical units: if nf==1 and m in (2,4) on single-finger spec, 1 unit folded to nf=m; else m units!
+        phys_u = sum(1 if (x[2] == 1 and x[3] in (2, 4)) else x[3] for x in dims)
+        eff_nf = dims[0][3] if (dims[0][2] == 1 and dims[0][3] in (2, 4)) else dims[0][2]
         logical_mos.append(
             _LogicalMos(
                 lid=f"LMOS_{idx}",
@@ -371,7 +348,8 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                 b_net=bn,
                 l_um=l_um,
                 unit_fw_um=dims[0][0],
-                unit_nf=dims[0][2],
+                unit_nf=eff_nf,
+                phys_units=phys_u,
                 total_w_eff=tot_w,
                 insts=sorted(x.inst_path for x in grp),
             )
@@ -419,8 +397,8 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                         block_type="cross_coupled",
                         flavor=a.flavor,
                         devices=a.insts + b.insts,
-                        ratios={"A": max(2, rats[0]), "B": max(2, rats[1])},
-                        unit_params={"fw_um": a.unit_fw_um, "l_um": a.l_um, "nf": a.unit_nf, "total_w_um": round(a.total_w_eff + b.total_w_eff, 4)},
+                        ratios={"A": max(1, a.phys_units), "B": max(1, b.phys_units)},
+                        unit_params={"fw_um": a.unit_fw_um, "l_um": a.l_um, "nf": a.unit_nf, "physical_unit_count": a.phys_units + b.phys_units, "total_w_um": round(a.total_w_eff + b.total_w_eff, 4)},
                         matching_policy="PAIRED_ZERO_LOD_ABBA",
                         sd_sharing=True,
                         requires_dummies=True,
@@ -462,15 +440,15 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                 claimed_lids.update([a.lid, b.lid])
                 tie = primary_vdd if a.flavor == "pmos" else primary_vss
                 bid = _next_id("DIFF")
-                n_units_each = max(2, len(a.insts), len(b.insts))
+                n_units_each = max(1, a.phys_units, b.phys_units)
                 blocks.append(
                     FunctionalBlock(
                         block_id=bid,
                         block_type="diff_pair",
                         flavor=a.flavor,
                         devices=a.insts + b.insts,
-                        ratios={"P": n_units_each, "N": n_units_each},
-                        unit_params={"fw_um": a.unit_fw_um, "l_um": a.l_um, "nf": a.unit_nf, "total_w_um": round(a.total_w_eff + b.total_w_eff, 4)},
+                        ratios={"P": a.phys_units, "N": b.phys_units},
+                        unit_params={"fw_um": a.unit_fw_um, "l_um": a.l_um, "nf": a.unit_nf, "physical_unit_count": a.phys_units + b.phys_units, "total_w_um": round(a.total_w_eff + b.total_w_eff, 4)},
                         matching_policy="2D_COMMON_CENTROID",
                         sd_sharing=True,
                         requires_dummies=True,
@@ -507,15 +485,15 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                 ):
                     claimed_lids.update([a.lid, b.lid])
                     tie = primary_vdd if a.flavor == "pmos" else primary_vss
-                    n_each = max(2, len(a.insts), len(b.insts))
+                    n_each = max(1, a.phys_units, b.phys_units)
                     blocks.append(
                         FunctionalBlock(
                             block_id=_next_id("LOAD"),
                             block_type="active_load",
                             flavor=a.flavor,
                             devices=a.insts + b.insts,
-                            ratios={"L": n_each, "R": n_each},
-                            unit_params={"fw_um": a.unit_fw_um, "l_um": a.l_um, "nf": a.unit_nf, "total_w_um": round(a.total_w_eff + b.total_w_eff, 4)},
+                            ratios={"L": a.phys_units, "R": b.phys_units},
+                            unit_params={"fw_um": a.unit_fw_um, "l_um": a.l_um, "nf": a.unit_nf, "physical_unit_count": a.phys_units + b.phys_units, "total_w_um": round(a.total_w_eff + b.total_w_eff, 4)},
                             matching_policy="PAIRED_ZERO_LOD_ABBA",
                             sd_sharing=True,
                             requires_dummies=True,
@@ -560,8 +538,8 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                     block_type="cascode_stack",
                     flavor=bot.flavor,
                     devices=bot.insts + top.insts,
-                    ratios={"BOT": max(1, len(bot.insts)), "TOP": max(1, len(top.insts))},
-                    unit_params={"fw_um": max(bot.unit_fw_um, top.unit_fw_um), "l_um": bot.l_um, "nf": bot.unit_nf, "total_w_um": round(bot.total_w_eff + top.total_w_eff, 4)},
+                    ratios={"BOT": max(1, bot.phys_units), "TOP": max(1, top.phys_units)},
+                    unit_params={"fw_um": max(bot.unit_fw_um, top.unit_fw_um), "l_um": bot.l_um, "nf": bot.unit_nf, "physical_unit_count": bot.phys_units + top.phys_units, "total_w_um": round(bot.total_w_eff + top.total_w_eff, 4)},
                     matching_policy="UNCONTACTED_CASCODE_ABUT" if uncontacted_ok else "INTERDIGITATED_ABUTTED",
                     sd_sharing=True,
                     requires_dummies=True,
@@ -592,6 +570,14 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
             tie = primary_vdd if flv == "pmos" else primary_vss
             # Check if any branch drives an output port
             drives_out = any(m.d_net in port_set and m.d_net not in supply_set and m.d_net != m.g_net for m in members)
+            unit_params_cm = {
+                "fw_um": members[0].unit_fw_um,
+                "l_um": l_um,
+                "nf": members[0].unit_nf,
+                "unit_w_um": u_w,
+                "physical_unit_count": sum(m.phys_units for m in members),
+                "total_w_um": round(sum(m.total_w_eff for m in members), 4),
+            }
             blocks.append(
                 FunctionalBlock(
                     block_id=_next_id("CMIR"),
@@ -599,7 +585,7 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                     flavor=flv,
                     devices=[inst for m in members for inst in m.insts],
                     ratios=ratio_map,
-                    unit_params={"fw_um": members[0].unit_fw_um, "l_um": l_um, "nf": members[0].unit_nf, "unit_w_um": u_w, "total_w_um": round(sum(m.total_w_eff for m in members), 4)},
+                    unit_params=unit_params_cm,
                     matching_policy="2D_COMMON_CENTROID" if (len(members) == 2 and max(rats) >= 4) else "INTERDIGITATED_ABUTTED",
                     sd_sharing=True,
                     requires_dummies=True,
@@ -630,7 +616,7 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
         touches_core = any(n in core_nets for n in (m.g_net, m.d_net, m.s_net) if n not in supply_set)
         if drives_port or (is_large and touches_core):
             tie = primary_vdd if m.flavor == "pmos" else primary_vss
-            n_u = max(2, len(m.insts))
+            n_u = max(1, m.phys_units)
             blocks.append(
                 FunctionalBlock(
                     block_id=_next_id("GAIN"),
@@ -638,7 +624,7 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                     flavor=m.flavor,
                     devices=list(m.insts),
                     ratios={"M": n_u},
-                    unit_params={"fw_um": m.unit_fw_um, "l_um": m.l_um, "nf": m.unit_nf, "total_w_um": m.total_w_eff},
+                    unit_params={"fw_um": m.unit_fw_um, "l_um": m.l_um, "nf": m.unit_nf, "physical_unit_count": n_u, "total_w_um": m.total_w_eff},
                     matching_policy="INTERDIGITATED_ABUTTED",
                     sd_sharing=True,
                     requires_dummies=True,
@@ -667,7 +653,7 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                     flavor=flv,
                     devices=[inst for m in mlst for inst in m.insts],
                     ratios={f"U{i}": max(1, len(m.insts)) for i, m in enumerate(mlst)},
-                    unit_params={"fw_um": mlst[0].unit_fw_um, "l_um": mlst[0].l_um, "nf": mlst[0].unit_nf, "total_w_um": round(sum(m.total_w_eff for m in mlst), 4)},
+                    unit_params={"fw_um": mlst[0].unit_fw_um, "l_um": mlst[0].l_um, "nf": mlst[0].unit_nf, "physical_unit_count": sum(m.phys_units for m in mlst), "total_w_um": round(sum(m.total_w_eff for m in mlst), 4)},
                     matching_policy="NONE",
                     sd_sharing=False,
                     requires_dummies=False,
@@ -681,7 +667,7 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
             )
 
     # ------------------------------------------------------------------
-    # 7. Passive & BJT Banks (Resistors, Capacitors, BJTs) — ZERO hardcoding!
+    # 7. Passive & BJT Banks (Resistors, Capacitors, BJTs) — Exact Per-Instance Unit Counts!
     # ------------------------------------------------------------------
     res_devs = [d for d in active_devs if flavors[d.inst_path] == "resistor"]
     if res_devs:
@@ -689,27 +675,53 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
         for d in res_devs:
             by_rmdl[d.model.lower()].append(d)
         for mdl, rlst in sorted(by_rmdl.items()):
-            # Estimate unit strips from R value or length parameter
-            vals = []
-            w_um = 2.0
-            l_um = 10.0
-            for r in rlst:
+            # Preserve EXACT per-instance (w, l, m, s) unit counts — NEVER silently collapse 4:20 -> 1:5!
+            inst_specs: Dict[str, Dict[str, Any]] = {}
+            ratio_map: Dict[str, int] = {}
+            ref_w, ref_l = 2.0, 10.0
+            for idx_r, r in enumerate(rlst):
                 rw = r.params.get("w") or r.params.get("segw") or 2e-6
                 rl = r.params.get("l") or r.params.get("segl") or 10e-6
                 w_um = rw * 1e6 if rw < 1e-3 else rw
                 l_um = rl * 1e6 if rl < 1e-3 else rl
-                rm = max(1, int(round(r.params.get("m", r.params.get("mr", r.params.get("s", 1.0))))))
-                rv = r.params.get("r") or (l_um / max(w_um, 0.2) * rm)
-                vals.append(rv)
-            u_r, rats = _quantize_unit_ratios(vals)
+                if idx_r == 0:
+                    ref_w, ref_l = w_um, l_um
+                rm = max(1, int(round(r.params.get("m", r.params.get("mr", 1.0)))))
+                rs = max(1, int(round(r.params.get("s", r.params.get("seg", 1.0)))))
+                u_cnt = rm * rs
+                ratio_map[r.inst_path] = u_cnt
+                inst_specs[r.inst_path] = {
+                    "w_um": round(w_um, 4),
+                    "l_um": round(l_um, 4),
+                    "m": rm,
+                    "s": rs,
+                    "unit_count": u_cnt,
+                    "plus": r.terminals.get("PLUS", ""),
+                    "minus": r.terminals.get("MINUS", ""),
+                    "model": r.model,
+                }
+            # Order strictly by (unit_count, structural net signature) — ZERO reliance on instance name!
+            ordered_r = sorted(
+                rlst,
+                key=lambda r: (
+                    ratio_map[r.inst_path],
+                    tuple(sorted(r.terminals.values())),
+                    r.inst_path,
+                ),
+            )
             blocks.append(
                 FunctionalBlock(
                     block_id=_next_id("RES"),
                     block_type="resistor_bank",
                     flavor="resistor",
-                    devices=sorted(r.inst_path for r in rlst),
-                    ratios={f"R{i}": rat for i, rat in enumerate(rats)},
-                    unit_params={"unit_w_um": round(w_um, 3), "unit_l_um": round(l_um, 3), "total_units": int(sum(rats))},
+                    devices=[r.inst_path for r in ordered_r],
+                    ratios=ratio_map,
+                    unit_params={
+                        "unit_w_um": round(ref_w, 3),
+                        "unit_l_um": round(ref_l, 3),
+                        "total_units": int(sum(ratio_map.values())),
+                        "instance_specs": inst_specs,
+                    },
                     matching_policy="FOLDED_UNIFORM_ARRAY",
                     sd_sharing=False,
                     requires_dummies=True,
@@ -734,22 +746,43 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
 
         diff_net_flat = {n for pair in diff_net_pairs for n in pair}
         for (na, nb), clst in sorted(cap_by_nets.items()):
-            cw = clst[0].params.get("w") or 8e-6
-            cl = clst[0].params.get("l") or 8e-6
+            cw = clst[0].params.get("w") or clst[0].params.get("wr") or 8e-6
+            cl = clst[0].params.get("l") or clst[0].params.get("lr") or 8e-6
             cw_um = cw * 1e6 if cw < 1e-3 else cw
             cl_um = cl * 1e6 if cl < 1e-3 else cl
-            total_u = sum(max(1, int(round(c.params.get("m", 1.0)))) for c in clst)
+            cap_ratios: Dict[str, int] = {}
+            cap_specs: Dict[str, Dict[str, Any]] = {}
+            for c in clst:
+                cm = max(1, int(round(c.params.get("m", c.params.get("mr", 1.0)))))
+                rw = c.params.get("w") or c.params.get("wr") or 8e-6
+                rl = c.params.get("l") or c.params.get("lr") or 8e-6
+                cap_ratios[c.inst_path] = cm
+                cap_specs[c.inst_path] = {
+                    "w_um": round(rw * 1e6 if rw < 1e-3 else rw, 4),
+                    "l_um": round(rl * 1e6 if rl < 1e-3 else rl, 4),
+                    "unit_count": cm,
+                    "plus": c.terminals.get("PLUS", na),
+                    "minus": c.terminals.get("MINUS", nb),
+                    "model": c.model,
+                }
+            total_u = sum(cap_ratios.values())
             is_diff_cap = (na in diff_net_flat) or (nb in diff_net_flat) or (len(cap_by_nets) >= 2 and any(
                 (na in p or nb in p) for p in diff_net_pairs
             ))
+            ordered_c = sorted(clst, key=lambda c: (cap_ratios[c.inst_path], c.inst_path))
             blocks.append(
                 FunctionalBlock(
                     block_id=_next_id("CAP"),
                     block_type="cap_bank",
                     flavor="capacitor",
-                    devices=sorted(c.inst_path for c in clst),
-                    ratios={"C": total_u},
-                    unit_params={"unit_w_um": round(cw_um, 3), "unit_l_um": round(cl_um, 3), "total_units": int(total_u)},
+                    devices=[c.inst_path for c in ordered_c],
+                    ratios=cap_ratios,
+                    unit_params={
+                        "unit_w_um": round(cw_um, 3),
+                        "unit_l_um": round(cl_um, 3),
+                        "total_units": int(total_u),
+                        "instance_specs": cap_specs,
+                    },
                     matching_policy="MIRRORED_TWIN_WINGS" if is_diff_cap else "CONCENTRATED_SINGLE_SIDE",
                     sd_sharing=False,
                     requires_dummies=is_diff_cap,
@@ -763,15 +796,33 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
 
     bjt_devs = [d for d in active_devs if flavors[d.inst_path] == "bjt"]
     if bjt_devs:
-        bjt_units = [max(1, int(round(q.params.get("m", q.params.get("area", 1.0))))) for q in bjt_devs]
+        bjt_ratios: Dict[str, int] = {}
+        bjt_specs: Dict[str, Dict[str, Any]] = {}
+        for q in bjt_devs:
+            qu = max(1, int(round(q.params.get("m", q.params.get("area", 1.0)))))
+            bjt_ratios[q.inst_path] = qu
+            bjt_specs[q.inst_path] = {
+                "unit_count": qu,
+                "E": q.terminals.get("E", ""),
+                "B": q.terminals.get("B", primary_vss),
+                "C": q.terminals.get("C", primary_vss),
+                "model": q.model,
+            }
+        # Order strictly by ascending unit count (e.g. m=1 reference ALWAYS first, independent of name!)
+        ordered_q = sorted(bjt_devs, key=lambda q: (bjt_ratios[q.inst_path], q.terminals.get("E", ""), q.inst_path))
         blocks.append(
             FunctionalBlock(
                 block_id=_next_id("BJT"),
                 block_type="bjt_array",
                 flavor="bjt",
-                devices=sorted(q.inst_path for q in bjt_devs),
-                ratios={q.inst_path: u for q, u in zip(bjt_devs, bjt_units)},
-                unit_params={"unit_w_um": 8.0, "unit_h_um": 8.0, "total_units": int(sum(bjt_units))},
+                devices=[q.inst_path for q in ordered_q],
+                ratios=bjt_ratios,
+                unit_params={
+                    "unit_w_um": 7.2,
+                    "unit_h_um": 7.2,
+                    "total_units": int(sum(bjt_ratios.values())),
+                    "instance_specs": bjt_specs,
+                },
                 matching_policy="2D_COMMON_CENTROID",
                 sd_sharing=False,
                 requires_dummies=False,

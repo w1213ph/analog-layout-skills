@@ -1,0 +1,361 @@
+"""Unified, PDK-Calibrated Device Semantics & Parameter Normalization Layer.
+
+Single source of truth consumed by Engine 3 (`topology_analyzer`), Engine 4
+(`floorplan_solver`), `auto_synthesizer`, `physical_audit`, and `project_verifier`
+so MOS effective width (`W_eff`), passive polarity/terminals (`PLUS/MINUS`),
+resistor series/parallel expansion (`s` vs `m`), MIM plate layers, and BJT
+terminals (`C/B/E`) NEVER diverge across modules.
+
+Calibrated directly against live Foundry OA CDF semantics:
+  * Commercial MOS PCells (e.g. `n18_ckt`, `p18_ckt`):
+      - `fw` (Finger Width) -> per-finger width; `W_eff = fw * nf * m`
+      - `w`  (Total Width)  -> total width per instance when `nf` is given (`fw = w / nf`,
+        `W_eff = w * m`); when `nf` is omitted (`nf=1`), `fw = w`, `W_eff = w * m`.
+      - `m`  (Multiplier)   -> parallel unit count.
+  * Commercial Resistor PCells (e.g. `rpposab_ckt`):
+      - `m` / `mr`          -> parallel multiplier (`R_tot = R_unit / m`)
+      - `s` / `segments`    -> series segments (`R_tot = R_unit * s`)
+      - `X` subcircuit 2-pin/3-pin terminals (`P0, P1[, P2]`) -> `PLUS`, `MINUS` (and optional `B`).
+  * Commercial MIM Capacitor PCells (e.g. `mim2_ckt`):
+      - `w`/`wr`, `l`/`lr`, `m`/`mr` -> `area_total = w * l * m`
+      - `X` subcircuit 2-pin terminals (`P0, P1`) -> `PLUS`, `MINUS`; physical access
+        layers read from `PDKProfile.devices["mim_cap"]` (never hardcoded!).
+  * Commercial BJT PCells (e.g. `pnp18`, `pnp18_mis_ckt`, `pnp_v`):
+      - 3-pin `(C, B, E)` mapping (supports both `Q` primitive and `X` subcircuit),
+        `m` / `area` -> exact parallel emitter unit count.
+  * Fail-closed on unsupported models or missing required terminals: NEVER fabricate
+    empty nets or silently drop devices!
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .pdk import PDKProfile
+from .plan_checker import FlattenedDevice, ParsedCircuit
+
+
+_PMOS_RE = re.compile(r"^(?:p(?:ch|mos|fet|18|33|25|50|ld|hv)|sky130_fd_pr__pfet)", re.I)
+_NMOS_RE = re.compile(r"^(?:n(?:ch|mos|fet|18|33|25|50|ld|hv)|sky130_fd_pr__nfet)", re.I)
+_RES_RE = re.compile(r"(?:^r(?:pp|np|nd|pd|nw|poly|diff|m1|hi|es)|_res\b|res_|rpoly|rpposab)", re.I)
+_CAP_RE = re.compile(r"(?:mim|mom|cmim|cap_|_cap\b|^c(?:mim|mom|ap))", re.I)
+_BJT_RE = re.compile(r"(?:^pnp|^npn|vpnp|lpnp|bjt)", re.I)
+_DIO_RE = re.compile(r"(?:^dio|ndio|pdio|diode)", re.I)
+
+
+@dataclass
+class NormalizedDevice:
+    inst_path: str
+    kind: str  # nmos | pmos | resistor | mim_cap | bjt | diode
+    model: str
+    terminals: Dict[str, str]
+    is_dummy: bool
+    # Normalized physical parameters (exact per-kind fields)
+    fw_um: float = 0.0
+    l_um: float = 0.0
+    nf: int = 1
+    m_parallel: int = 1
+    s_series: int = 1
+    w_eff_um: float = 0.0       # MOS total effective width = fw_um * nf * m_parallel
+    unit_w_um: float = 0.0      # Passive/BJT unit width
+    unit_l_um: float = 0.0      # Passive/BJT unit length
+    unit_count: int = 1         # Exact physical unit count = m_parallel * s_series
+    area_um2: float = 0.0       # Capacitor / BJT total effective area
+    squares: float = 0.0        # Resistor effective squares (s/m * L/W)
+    terminal_layers: Dict[str, str] = field(default_factory=dict)
+    raw_params: Dict[str, float] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def _to_um(val: float) -> float:
+    return val * 1e6 if (0.0 < val < 1e-3) else val
+
+
+def classify_device_kind(dev: FlattenedDevice, pdk: Optional[PDKProfile] = None) -> Optional[str]:
+    """Determine canonical physical device kind from prefix, model, and optional PDK profile."""
+    pfx = dev.prefix.upper()
+    m = dev.model.lower()
+
+    # 1. Explicit PDK device cell-name match first (highest authority!)
+    if pdk is not None:
+        for k, dspec in pdk.devices.items():
+            vcell = str(dspec.get("virtuoso_cell", "")).lower()
+            aliases = [str(a).lower() for a in dspec.get("model_aliases", [])]
+            if m and (m == vcell or m in aliases):
+                if k.endswith("pmos"):
+                    return "pmos"
+                if k.endswith("nmos"):
+                    return "nmos"
+                if k in ("resistor", "res"):
+                    return "resistor"
+                if k in ("mim_cap", "cap"):
+                    return "mim_cap"
+                if k in ("bjt", "pnp", "npn"):
+                    return "bjt"
+
+    # 2. Standard SPICE prefix & model conventions
+    if pfx == "R" or _RES_RE.search(m):
+        return "resistor"
+    if pfx == "C" or _CAP_RE.search(m):
+        return "mim_cap"
+    if pfx == "Q" or _BJT_RE.search(m):
+        return "bjt"
+    if pfx == "D" or _DIO_RE.search(m):
+        return "diode"
+    if pfx == "M" or (pfx == "X" and len(dev.terminals) == 4 and (_PMOS_RE.search(m) or _NMOS_RE.search(m) or "mos" in m or "fet" in m)):
+        if _PMOS_RE.search(m) or "pmos" in m or "pfet" in m or "pch" in m:
+            return "pmos"
+        if _NMOS_RE.search(m) or "nmos" in m or "nfet" in m or "nch" in m:
+            return "nmos"
+        return "pmos" if m.startswith("p") else "nmos"
+    return None
+
+
+def _extract_mos_terminals(dev: FlattenedDevice) -> Optional[Dict[str, str]]:
+    t = dev.terminals
+    if all(k in t for k in ("D", "G", "S", "B")):
+        return {"D": t["D"], "G": t["G"], "S": t["S"], "B": t["B"]}
+    if all(k in t for k in ("P0", "P1", "P2", "P3")):
+        return {"D": t["P0"], "G": t["P1"], "S": t["P2"], "B": t["P3"]}
+    return None
+
+
+def _extract_two_port_terminals(dev: FlattenedDevice) -> Optional[Dict[str, str]]:
+    t = dev.terminals
+    if "PLUS" in t and "MINUS" in t:
+        out = {"PLUS": t["PLUS"], "MINUS": t["MINUS"]}
+        if "B" in t:
+            out["B"] = t["B"]
+        return out
+    if "P0" in t and "P1" in t:
+        out = {"PLUS": t["P0"], "MINUS": t["P1"]}
+        if "P2" in t:
+            out["B"] = t["P2"]
+        return out
+    return None
+
+
+def _extract_bjt_terminals(dev: FlattenedDevice) -> Optional[Dict[str, str]]:
+    t = dev.terminals
+    if all(k in t for k in ("C", "B", "E")):
+        return {"C": t["C"], "B": t["B"], "E": t["E"]}
+    if all(k in t for k in ("P0", "P1", "P2")):
+        return {"C": t["P0"], "B": t["P1"], "E": t["P2"]}
+    return None
+
+
+def normalize_mos_params(
+    params: Dict[str, float],
+    pdk: Optional[PDKProfile] = None,
+    flavor: str = "nmos",
+) -> Tuple[float, float, int, int, float]:
+    """Single canonical MOS dimension formula -> `(fw_um, l_um, nf, m_parallel, w_eff_um)`.
+
+    Strictly follows PDK CDF convention (`w_is_total_width`, True for SMIC18MMRF & SKY130):
+      * If `fw`/`wf` is present: `fw_um = fw`, `w_eff_um = fw * nf * m`.
+      * Else (`w` is present):
+          - When `nf` is explicitly specified (`nf > 1`) and `w_is_total_width=True`:
+              `w` is Total Width per instance -> `fw_um = w / nf`, `w_eff_um = w * m`.
+          - When `nf` is omitted (`nf == 1`):
+              `fw_um = w`, `w_eff_um = w * m`.
+      * NEVER silently folds `m` into `nf` inside the electrical semantics layer!
+        (Layout generators may optionally refinger while preserving exact `w_eff_um`.)
+    """
+    dspec = pdk.devices.get(flavor, {}) if pdk is not None else {}
+    w_is_total = bool(dspec.get("w_is_total_width", True))
+
+    raw_l = params.get("l") or params.get("lr") or 0.5e-6
+    l_um = round(_to_um(float(raw_l)), 4)
+    raw_nf = params.get("nf", params.get("fingers"))
+    nf = max(1, int(round(float(raw_nf)))) if raw_nf is not None else 1
+    m = max(1, int(round(float(params.get("m", params.get("mr", 1.0))))))
+
+    if "fw" in params or "wf" in params:
+        raw_fw = params.get("fw", params.get("wf", 1e-6))
+        fw_um = _to_um(float(raw_fw))
+        w_eff = fw_um * nf * m
+    else:
+        raw_w = params.get("w", 1e-6)
+        w_um = _to_um(float(raw_w))
+        if raw_nf is not None and nf > 1 and w_is_total:
+            fw_um = w_um / float(nf)
+            w_eff = w_um * m
+        else:
+            fw_um = w_um
+            w_eff = fw_um * nf * m
+
+    return round(fw_um, 4), round(l_um, 4), nf, m, round(w_eff, 4)
+
+
+def normalize_device(dev: FlattenedDevice, pdk: Optional[PDKProfile] = None) -> Tuple[Optional[NormalizedDevice], Optional[str]]:
+    """Normalize one `FlattenedDevice`. Returns `(NormalizedDevice, None)` or `(None, reason)`."""
+    kind = classify_device_kind(dev, pdk)
+    if kind is None:
+        return None, f"UNSUPPORTED_DEVICE_MODEL: '{dev.inst_path}' (prefix={dev.prefix}, model={dev.model})"
+
+    if kind in ("nmos", "pmos"):
+        terms = _extract_mos_terminals(dev)
+        if not terms or any(not v for v in terms.values()):
+            return None, f"MISSING_MOS_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}"
+        fw_um, l_um, nf, m, w_eff = normalize_mos_params(dev.params, pdk=pdk, flavor=kind)
+        is_dum = len(set(terms.values())) == 1
+        return (
+            NormalizedDevice(
+                inst_path=dev.inst_path,
+                kind=kind,
+                model=dev.model,
+                terminals=terms,
+                is_dummy=is_dum,
+                fw_um=fw_um,
+                l_um=l_um,
+                nf=nf,
+                m_parallel=m,
+                s_series=1,
+                w_eff_um=w_eff,
+                unit_count=m,
+                terminal_layers={"D": "M1", "G": "M1", "S": "M1"},
+                raw_params=dict(dev.params),
+            ),
+            None,
+        )
+
+    if kind == "resistor":
+        terms = _extract_two_port_terminals(dev)
+        if not terms or not terms.get("PLUS") or not terms.get("MINUS"):
+            return None, f"MISSING_RESISTOR_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}"
+        rw = dev.params.get("w") or dev.params.get("segw") or 2e-6
+        rl = dev.params.get("l") or dev.params.get("segl") or 10e-6
+        w_um = round(_to_um(float(rw)), 4)
+        l_um = round(_to_um(float(rl)), 4)
+        m_par = max(1, int(round(float(dev.params.get("m", dev.params.get("mr", 1.0))))))
+        s_ser = max(1, int(round(float(dev.params.get("s", dev.params.get("segments", dev.params.get("seg", 1.0)))))))
+        unit_cnt = m_par * s_ser
+        sq_unit = l_um / max(w_um, 1e-4)
+        # Parallel m divides squares, series s multiplies squares!
+        eff_sq = sq_unit * (float(s_ser) / float(m_par))
+        is_dum = (terms["PLUS"] == terms["MINUS"])
+        dspec = pdk.devices.get("resistor", {}) if pdk is not None else {}
+        tlyrs = dict(dspec.get("terminal_layers", {"PLUS": "M1", "MINUS": "M1"}))
+        return (
+            NormalizedDevice(
+                inst_path=dev.inst_path,
+                kind="resistor",
+                model=dev.model,
+                terminals=terms,
+                is_dummy=is_dum,
+                unit_w_um=w_um,
+                unit_l_um=l_um,
+                l_um=l_um,
+                m_parallel=m_par,
+                s_series=s_ser,
+                unit_count=unit_cnt,
+                squares=round(eff_sq, 4),
+                terminal_layers=tlyrs,
+                raw_params=dict(dev.params),
+            ),
+            None,
+        )
+
+    if kind == "mim_cap":
+        terms = _extract_two_port_terminals(dev)
+        if not terms or not terms.get("PLUS") or not terms.get("MINUS"):
+            return None, f"MISSING_CAPACITOR_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}"
+        cw = dev.params.get("w") or dev.params.get("wr") or 8e-6
+        cl = dev.params.get("l") or dev.params.get("lr") or 8e-6
+        w_um = round(_to_um(float(cw)), 4)
+        l_um = round(_to_um(float(cl)), 4)
+        m_par = max(1, int(round(float(dev.params.get("m", dev.params.get("mr", 1.0))))))
+        is_dum = (terms["PLUS"] == terms["MINUS"])
+        dspec = pdk.devices.get("mim_cap", {}) if pdk is not None else {}
+        top_l = str(dspec.get("top_plate_layer", "M6" if (pdk and "M6" in pdk.layers) else "M5"))
+        bot_l = str(dspec.get("bottom_plate_layer", "M5" if (pdk and "M5" in pdk.layers) else "M4"))
+        tlyrs = dict(dspec.get("terminal_layers", {"PLUS": top_l, "MINUS": bot_l}))
+        return (
+            NormalizedDevice(
+                inst_path=dev.inst_path,
+                kind="mim_cap",
+                model=dev.model,
+                terminals=terms,
+                is_dummy=is_dum,
+                unit_w_um=w_um,
+                unit_l_um=l_um,
+                m_parallel=m_par,
+                s_series=1,
+                unit_count=m_par,
+                area_um2=round(w_um * l_um * m_par, 4),
+                terminal_layers=tlyrs,
+                raw_params=dict(dev.params),
+            ),
+            None,
+        )
+
+    if kind == "bjt":
+        terms = _extract_bjt_terminals(dev)
+        if not terms or any(not v for v in terms.values()):
+            return None, f"MISSING_BJT_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}"
+        m_par = max(1, int(round(float(dev.params.get("m", dev.params.get("area", 1.0))))))
+        dspec = pdk.devices.get("bjt", {}) if pdk is not None else {}
+        qw = float(dspec.get("default_unit_w_um", 7.2))
+        qh = float(dspec.get("default_unit_h_um", 7.2))
+        is_dum = len(set(terms.values())) == 1
+        tlyrs = dict(dspec.get("terminal_layers", {"E": "M1", "B": "M1", "C": "M1"}))
+        return (
+            NormalizedDevice(
+                inst_path=dev.inst_path,
+                kind="bjt",
+                model=dev.model,
+                terminals=terms,
+                is_dummy=is_dum,
+                unit_w_um=qw,
+                unit_l_um=qh,
+                m_parallel=m_par,
+                s_series=1,
+                unit_count=m_par,
+                area_um2=round(qw * qh * m_par, 4),
+                terminal_layers=tlyrs,
+                raw_params=dict(dev.params),
+            ),
+            None,
+        )
+
+    if kind == "diode":
+        terms = _extract_two_port_terminals(dev)
+        if not terms or not terms.get("PLUS") or not terms.get("MINUS"):
+            return None, f"MISSING_DIODE_TERMINALS: '{dev.inst_path}' ({dev.model})"
+        m_par = max(1, int(round(float(dev.params.get("m", 1.0)))))
+        return (
+            NormalizedDevice(
+                inst_path=dev.inst_path,
+                kind="diode",
+                model=dev.model,
+                terminals=terms,
+                is_dummy=(terms["PLUS"] == terms["MINUS"]),
+                m_parallel=m_par,
+                unit_count=m_par,
+                terminal_layers={"PLUS": "M1", "MINUS": "M1"},
+                raw_params=dict(dev.params),
+            ),
+            None,
+        )
+
+    return None, f"UNSUPPORTED_DEVICE_KIND: '{dev.inst_path}' ({kind})"
+
+
+def normalize_circuit(
+    circuit: ParsedCircuit,
+    pdk: Optional[PDKProfile] = None,
+) -> Tuple[List[NormalizedDevice], List[str]]:
+    """Normalize ALL devices in `ParsedCircuit`. Returns `(devices, unsupported_errors)`."""
+    out: List[NormalizedDevice] = []
+    errors: List[str] = []
+    for d in circuit.devices:
+        nd, err = normalize_device(d, pdk=pdk)
+        if err:
+            errors.append(err)
+        elif nd is not None:
+            out.append(nd)
+    return out, errors

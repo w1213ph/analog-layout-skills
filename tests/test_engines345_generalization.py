@@ -161,12 +161,19 @@ class TestEngines345Generalization(unittest.TestCase):
         self.assertGreater(ar, 0.50, f"Bandgap still too skinny tall: AR={ar}")
         self.assertLess(ar, 2.00, f"Bandgap too wide flat: AR={ar}")
         self.assertEqual(winner.metrics["overlap_area_um2"], 0.0)
-        # Must search >= 3 genuinely distinct families and populate rejected_reason
+        # Must search >= 3 genuinely distinct families and evaluate ALL candidates physically
         self.assertEqual(len(res.candidates), 3)
+        self.assertEqual(len(res.candidate_evaluations), 3)
         self.assertTrue(all(bool(c.rejected_reason) for c in res.candidates[1:]))
-        # Engine 5 must keep routing overwhelmingly in M1-M3!
-        self.assertGreaterEqual(res.routing.m1_to_m3_share_pct, 80.0)
+        # Strict physical & electrical invariants (no artificial M1-M3 reward hacking!)
+        self.assertEqual(res.routing.grid_status, "GRID_ROUTING_PASS")
+        self.assertEqual(res.physical_audit.physical_routing_status, "PHYSICAL_ROUTING_PASS")
+        self.assertEqual(res.physical_audit.status, "PASS")
         self.assertEqual(res.geometry_audit.status, "PASS")
+        self.assertEqual(res.resistive_audit.status, "PASS")
+        self.assertEqual(res.strict_report.verification_level, "INTERNAL_CHECK_PASS")
+        self.assertEqual(res.summary["bjt_unit_counts"], {"Q_REF": 1, "Q_8X": 8})
+        self.assertEqual(res.summary["resistor_unit_counts"], {"R_PTAT": 4, "R_OUT": 20})
 
     def test_02_unseen_dynamic_comparator_cross_coupled_and_clock_dnw(self) -> None:
         pdk = load_pdk(SKY_PDK)
@@ -217,7 +224,14 @@ class TestEngines345Generalization(unittest.TestCase):
         self.assertIn("INTER_STAGE_SUBSTRATE_TAP", iso_kinds)
         self.assertIn("CAPACITOR_TO_ACTIVE_ISOLATION", iso_kinds)
         self.assertEqual(res.candidates[0].metrics["overlap_area_um2"], 0.0)
+        self.assertEqual(res.routing.grid_status, "GRID_ROUTING_PASS")
+        self.assertEqual(res.physical_audit.physical_routing_status, "PHYSICAL_ROUTING_PASS")
+        self.assertEqual(res.physical_audit.status, "PASS")
         self.assertEqual(res.geometry_audit.status, "PASS")
+        self.assertEqual(res.resistive_audit.status, "PASS")
+        self.assertEqual(res.strict_report.verification_level, "INTERNAL_CHECK_PASS")
+        self.assertEqual(res.summary["resistor_unit_counts"], {"R_FB1": 6, "R_FB2": 4})
+        self.assertEqual(res.summary["capacitor_unit_counts"], {"C_MIL": 2})
 
     def test_05_obfuscated_names_adversarial_zero_hardcoding_proof(self) -> None:
         """Even with 100% nonsense net/instance names (P1..P6, N_X0..N_X3, M_Q1..M_Q8),
@@ -249,8 +263,10 @@ class TestEngines345Generalization(unittest.TestCase):
         """Direct stress test of Engine 5 PathFinder negotiated congestion + exact mirror co-routing + shields."""
         pdk = load_pdk(SMIC_PDK)
         cell = LayoutCell("router_stress", pdk.name)
-        # Place an M2 obstacle right in the middle to force real PathFinder negotiation & detour!
+        # Place an M2 obstacle right in the middle to force real PathFinder negotiation & detour,
+        # plus a real AVSS ground rail at the bottom so companion shields physically ground (zero floating shields!).
         cell.add_rect("M2", -4.0, 4.0, 4.0, 7.0, net="OBS_BLK", role="power")
+        cell.add_rect("M3", -10.0, -1.6, 10.0, -0.4, net="AVSS", role="power")
         cell.add_rect("M1", -10.0, 0.0, 10.0, 14.0, net="", role="boundary")
 
         specs = [
@@ -271,18 +287,17 @@ class TestEngines345Generalization(unittest.TestCase):
             ),
         ]
         rep = route_analog_nets(cell, pdk, specs, symmetry_axis_x=0.0, pitch_um=0.90, max_iters=14)
-        self.assertEqual(rep.status, "PASS")
+        self.assertEqual(rep.grid_status, "GRID_ROUTING_PASS")
         self.assertEqual(rep.overused_voxels, 0)
         self.assertEqual(rep.routed_nets, 3)
-        # Differential pair VIP/VIN MUST have 0.0% length mismatch & identical via count!
+        # Differential pair VIP/VIN MUST have exact mirror co-routing, 0.0% length mismatch & identical via count!
+        self.assertTrue(rep.diff_pair_metrics["VIP/VIN"]["mirror_corouted"])
         lp = rep.per_net["VIP"]["total_length_um"]
         ln = rep.per_net["VIN"]["total_length_um"]
         self.assertAlmostEqual(lp, ln, places=2)
         self.assertEqual(rep.per_net["VIP"]["vias"], rep.per_net["VIN"]["vias"])
-        # Companion shields generated alongside VIP & VIN!
+        # Grounded companion shields generated alongside VIP & VIN!
         self.assertGreater(rep.per_net["VIP"]["shield_length_um"], 0.0)
-        # Strong M1-M3 priority keeps >90% of routing out of M4!
-        self.assertGreaterEqual(rep.m1_to_m3_share_pct, 90.0)
 
     def test_07_real_example06_miller_ota_cdl_first_pass_synthesis(self) -> None:
         """End-to-end zero-hardcoding synthesis directly on Example 06's real 44-device Miller OTA CDL."""
@@ -307,13 +322,15 @@ class TestEngines345Generalization(unittest.TestCase):
         self.assertIn("gain_stage", btypes)
         self.assertIn("resistor_bank", btypes)
         self.assertIn("cap_bank", btypes)
-        # Must extract full 2-finger units + real cross-instance S/D sharing!
+        # Must extract full 2-finger units + real cross-instance S/D sharing + strict 6-Gate + label-blind PASS!
         self.assertGreaterEqual(res.summary["engine1_fingers"], 70)
         self.assertGreater(res.summary["engine1_sd_shares"], 10)
         self.assertEqual(res.geometry_audit.status, "PASS")
         self.assertEqual(res.resistive_audit.status, "PASS")
-        self.assertEqual(res.routing.status, "PASS")
-        self.assertGreaterEqual(res.routing.m1_to_m3_share_pct, 90.0)
+        self.assertEqual(res.routing.grid_status, "GRID_ROUTING_PASS")
+        self.assertEqual(res.physical_audit.physical_routing_status, "PHYSICAL_ROUTING_PASS")
+        self.assertEqual(res.physical_audit.status, "PASS")
+        self.assertEqual(res.strict_report.verification_level, "INTERNAL_CHECK_PASS")
 
 
 if __name__ == "__main__":

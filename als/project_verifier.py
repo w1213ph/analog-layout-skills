@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .gds_diff import diff_gds_files, inspect_gds_integrity
 from .gds_writer import write_gds
+from .device_semantics import normalize_mos_params
 from .ir import LayoutCell
 from .pdk import load_pdk
 from .plan_checker import parse_cdl_subckt, verify_plan_against_cdl
@@ -211,10 +212,15 @@ def verify_project(
         m_low = d.model.lower()
         mapped_m = model_map.get(m_low, m_low)
         flavor = _extract_model_flavor(mapped_m)
-        m_val = float(d.params.get("m", d.params.get("mr", 1.0)))
-        nf_val = float(d.params.get("nf", 1.0))
-        w_um = float(d.params.get("w", d.params.get("wr", 0.0))) * 1e6
-        l_um = float(d.params.get("l", d.params.get("lr", 0.0))) * 1e6
+        if k in ("nmos", "pmos"):
+            _, l_um, _, _, mos_weff = normalize_mos_params(d.params, pdk=pdk, flavor=k)
+            w_um = mos_weff
+            m_val = 1.0
+        else:
+            m_val = float(d.params.get("m", d.params.get("mr", 1.0)))
+            w_um = float(d.params.get("w", d.params.get("wr", 0.0))) * 1e6
+            l_um = float(d.params.get("l", d.params.get("lr", 0.0))) * 1e6
+            mos_weff = 0.0
         l_key = round(l_um, 4) if (k in ("nmos", "pmos") and l_um > 0) else 0.0
         if len(set(d.terminals.values())) <= 1:
             dummy_cdl_count += 1
@@ -224,7 +230,7 @@ def verify_project(
             dg["count"] += 1
             dg["models"].add(mapped_m)
             if k in ("nmos", "pmos"):
-                dg["weff_um"] += w_um * nf_val * m_val
+                dg["weff_um"] += mos_weff
             continue
         active_cdl_count += 1
         asym_sd = (m_low in asym_models) or bool(set(flavor.split("+")) & _ASYM_SD_TOKENS)
@@ -233,11 +239,12 @@ def verify_project(
         g["count"] += 1
         g["models"].add(mapped_m)
         if k in ("nmos", "pmos"):
-            g["weff_um"] += w_um * nf_val * m_val
+            g["weff_um"] += mos_weff
         elif k == "mim_cap":
             g["area_um2"] += w_um * l_um * m_val
         elif k == "resistor" and w_um > 0 and l_um > 0:
-            g["squares"] += (l_um / w_um) * m_val
+            s_val = float(d.params.get("s", d.params.get("segments", 1.0)))
+            g["squares"] += (l_um / w_um) * (s_val / max(m_val, 1e-6))
 
     ir_groups: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
         lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "squares": 0.0, "models": set()}
@@ -346,9 +353,31 @@ def verify_project(
                 )
 
     # 3. Constraint Completeness Lock (prevents clearing matching_groups / net_budgets / diff_pairs!)
-    req_mgs = {mg["name"] for mg in plan.get("match_groups", []) if "name" in mg}
+    # Match each required plan matching group by exact name OR by exact electrical member coverage!
     ir_mgs = {mg.name for mg in cell.matching_groups}
-    missing_mgs = sorted(req_mgs - ir_mgs)
+    ir_mg_member_sets: List[Set[str]] = []
+    dev_by_name = {d.name: d for d in cell.devices}
+    for mg in cell.matching_groups:
+        mset: Set[str] = set()
+        for ulist in mg.members.values():
+            for un in ulist:
+                d_ir = dev_by_name.get(un)
+                if d_ir and d_ir.member:
+                    mset.add(d_ir.member)
+                mset.add(un)
+        ir_mg_member_sets.append(mset)
+    missing_mgs: List[str] = []
+    for mg_p in plan.get("match_groups", []):
+        mname = mg_p.get("name")
+        if not mname:
+            continue
+        if mname in ir_mgs:
+            continue
+        req_mems = set(mg_p.get("members") or [])
+        if req_mems and any(req_mems.issubset(ms) for ms in ir_mg_member_sets):
+            continue
+        missing_mgs.append(mname)
+    missing_mgs.sort()
     if missing_mgs:
         errors.append(f"MISSING_IR_MATCHING_GROUPS: {missing_mgs} required by plan.json but absent from LayoutCell IR")
 

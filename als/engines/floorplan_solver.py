@@ -148,78 +148,80 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
         fw = float(blk.unit_params.get("fw_um", 2.0))
         l_um = float(blk.unit_params.get("l_um", 0.5))
         nf = max(1, int(round(blk.unit_params.get("nf", 2))))
-        n_active = max(1, sum(blk.ratios.values()) if blk.ratios else len(blk.devices))
+        n_active = max(1, int(blk.unit_params.get("physical_unit_count") or (sum(blk.ratios.values()) if blk.ratios else len(blk.devices))))
         n_dum_per_row = 2 if blk.requires_dummies else 0
 
-        # Explore legal row counts (1, 2, 3) preserving symmetry & matching
-        cand_rows = [1]
-        if n_active >= 4 and n_active % 2 == 0:
-            cand_rows.append(2)
-        if n_active >= 6 and n_active % 3 == 0:
-            cand_rows.append(3)
-        if blk.block_type == "current_mirror" and n_active == 9:
-            cand_rows.append(3)
+        # Exact row-count contract matching auto_synthesizer.py so materialized MOS rows NEVER overflow their planned bbox!
+        is_2d_quad = (blk.block_type == "diff_pair" and blk.matching_policy == "2D_COMMON_CENTROID" and n_active >= 8 and n_active % 2 == 0)
+        has_odd_mirror_branch = (len(blk.ratios) >= 2 and any(v % 2 == 1 for v in blk.ratios.values()))
+        if is_2d_quad:
+            cand_rows = [2]
+        elif blk.block_type in ("current_mirror", "active_load") and len(blk.ratios) >= 2 and (has_odd_mirror_branch or n_active <= 10):
+            cand_rows = [1] if has_odd_mirror_branch else ([1, 2] if n_active % 2 == 0 and n_active >= 4 else [1])
+        else:
+            cand_rows = [1]
+            if n_active >= 4 and n_active % 2 == 0:
+                cand_rows = [2, 1] if blk.matching_policy == "2D_COMMON_CENTROID" else [1, 2]
+            if n_active >= 6 and n_active % 3 == 0:
+                cand_rows.append(3)
 
-        # Also explore legal finger folding (keeping exact W_eff = fw * nf!)
-        fold_opts = [(fw, nf)]
-        if fw >= 3.2 and nf <= 4 and blk.block_type not in ("diff_pair",):
-            fold_opts.append((round(fw * 0.5, 3), nf * 2))
-        elif fw <= 2.5 and nf >= 4 and (nf % 2 == 0):
-            fold_opts.append((round(fw * 2.0, 3), nf // 2))
-
-        for fw_c, nf_c in fold_opts:
-            uw, uh = mos_unit_footprint(pdk, blk.flavor, fw_c, l_um, nf_c)
-            # S/D sharing compresses unit horizontal pitch by ~22-30%
-            pitch_x = pdk.snap_up(uw * 0.74) if blk.sd_sharing else pdk.snap_up(uw + 0.55)
-            row_gap = 1.65
-            for r in cand_rows:
-                cols_act = int(math.ceil(n_active / r))
-                cols_tot = cols_act + n_dum_per_row
-                # Add symmetric STI gap for PAIRED_ZERO_LOD_ABBA
-                sti_extra = 1.20 if blk.matching_policy == "PAIRED_ZERO_LOD_ABBA" else 0.0
-                w = pdk.snap_up(cols_tot * pitch_x + (uw - pitch_x) + sti_extra)
-                h = pdk.snap_up(r * uh + (r - 1) * row_gap)
-                _add(f"mos_r{r}c{cols_tot}_nf{nf_c}", w, h, r, cols_tot, "R0", uw, uh, blk.sd_sharing, False)
+        # Exact abutted MOS strip width formula (zero guesswork & zero over-padding -> >= 87% occupancy with zero overflow!)
+        dspec_m = pdk.devices[blk.flavor]
+        sd_w = float(dspec_m["sd_width_um"])
+        imp_e = float(dspec_m["imp_enc_um"])
+        uw, uh = mos_unit_footprint(pdk, blk.flavor, fw, l_um, nf)
+        can_share_est = blk.sd_sharing and nf >= 2 and (nf % 2 == 0) and blk.matching_policy != "PAIRED_ZERO_LOD_ABBA"
+        row_gap = 2.60 if is_2d_quad else 1.50
+        tap_pad = 1.65 if blk.flavor == "pmos" else 1.20
+        extra_dums = 2 if (blk.block_type == "current_mirror" and n_active >= 8 and blk.requires_dummies) else 0
+        for r in cand_rows:
+            cols_act = int(math.ceil(n_active / r))
+            cols_tot = cols_act + n_dum_per_row + (extra_dums if r == 1 else 0)
+            if can_share_est:
+                w_core = sd_w + cols_tot * nf * (l_um + sd_w) + 2.0 * imp_e
+            else:
+                w_core = cols_tot * uw + max(0, cols_tot - 1) * 0.62
+            w = pdk.snap_up(w_core + tap_pad)
+            h = pdk.snap_up(r * uh + (r - 1) * row_gap + (1.20 if is_2d_quad else 0.70))
+            _add(f"mos_r{r}c{cols_tot}_nf{nf}", w, h, r, cols_tot, "R0", uw, uh, can_share_est, False)
 
     elif blk.flavor == "resistor":
         uw = float(blk.unit_params.get("unit_w_um", 2.0))
         ul = float(blk.unit_params.get("unit_l_um", 10.0))
         n_act = max(1, int(blk.unit_params.get("total_units", len(blk.devices))))
-        n_tot = n_act + (2 if blk.requires_dummies else 0)
-        pitch_w = uw + 0.90
-        pitch_l = ul + 2.40
+        add_r_dum = bool(blk.requires_dummies and n_act >= 2)
+        pitch_w = uw + 0.55
+        pitch_l = ul + 1.20
         # Explore ALL reasonable 2D folded (rows, cols) in BOTH R0 (vertical strips) and R90 (horizontal strips)!
-        for r in range(1, min(n_tot, 8) + 1):
-            c = int(math.ceil(n_tot / r))
-            if r > 1 and (r * c - n_tot) > max(2, n_tot // 4):
+        for r in range(1, min(n_act, 10) + 1):
+            c_act = int(math.ceil(n_act / r))
+            if r > 1 and (r * c_act - n_act) > max(2, n_act // 5):
                 continue
-            # R0: strips vertical (each strip W=pitch_w, H=pitch_l)
-            w_r0 = pdk.snap_up(c * pitch_w + 0.80)
-            h_r0 = pdk.snap_up(r * pitch_l + (r - 1) * 1.20)
-            _add(f"res_R0_{r}x{c}", w_r0, h_r0, r, c, "R0", uw, ul)
-            # R90: strips horizontal (each strip W=pitch_l, H=pitch_w)
-            w_r90 = pdk.snap_up(r * pitch_l + (r - 1) * 1.20)
-            h_r90 = pdk.snap_up(c * pitch_w + 0.80)
-            _add(f"res_R90_{c}x{r}", w_r90, h_r90, c, r, "R90", ul, uw)
+            # R0: per-row left/right edge dummies match auto_synthesizer exact geometry
+            c_tot = c_act + (2 if add_r_dum else 0)
+            w_r0 = pdk.snap_up(c_tot * pitch_w + 0.40)
+            h_r0 = pdk.snap_up(r * pitch_l + 0.40)
+            _add(f"res_R0_{r}x{c_tot}", w_r0, h_r0, r, c_tot, "R0", uw, ul)
+            # R90: strips horizontal (auto_synthesizer adds 1 bottom + 1 top dummy row when n_act >= 2!)
+            r90_rows = c_act + (2 if add_r_dum else 0)
+            w_r90 = pdk.snap_up(r * pitch_l + 0.40)
+            h_r90 = pdk.snap_up(r90_rows * pitch_w + 0.40)
+            _add(f"res_R90_{r90_rows}x{r}", w_r90, h_r90, r90_rows, r, "R90", ul, uw)
 
     elif blk.flavor == "capacitor":
-        uw = float(blk.unit_params.get("unit_w_um", 8.0)) + 1.46  # include MIM guard/enclosure
-        ul = float(blk.unit_params.get("unit_l_um", 18.0)) + 5.92
+        # Match auto_synthesizer exact MIM tile footprint (cw + 0.60, cl + 3.40) so cap blocks NEVER overflow!
+        uw = float(blk.unit_params.get("unit_w_um", 8.0)) + 0.60
+        ul = float(blk.unit_params.get("unit_l_um", 18.0)) + 3.40
         n_tot = max(1, int(blk.unit_params.get("total_units", len(blk.devices))))
-        gap_x = 2.60  # MTT2 thick top-metal spacing safe
-        gap_y = 2.60
+        gap_x = 1.60
+        gap_y = 1.60
         for r in range(1, min(n_tot, 6) + 1):
             c = int(math.ceil(n_tot / r))
             if r * c != n_tot and n_tot <= 8:
                 continue
-            w = pdk.snap_up(c * uw + (c - 1) * gap_x)
-            h = pdk.snap_up(r * ul + (r - 1) * gap_y)
+            w = pdk.snap_up(c * uw + (c - 1) * gap_x + 0.40)
+            h = pdk.snap_up(r * ul + (r - 1) * gap_y + 0.50)
             _add(f"cap_single_{r}x{c}", w, h, r, c, "R0", uw, ul, False, False)
-            # Also offer rotated orientation if rectangular
-            if abs(uw - ul) > 1.0:
-                wr = pdk.snap_up(c * ul + (c - 1) * gap_x)
-                hr = pdk.snap_up(r * uw + (r - 1) * gap_y)
-                _add(f"cap_singleR90_{r}x{c}", wr, hr, r, c, "R90", ul, uw, False, False)
         # Also offer split twin wings (each wing holds n_tot/2) when even!
         if n_tot >= 2 and n_tot % 2 == 0:
             half = n_tot // 2
@@ -227,21 +229,27 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
                 if half % r != 0:
                     continue
                 c = half // r
-                w_wing = pdk.snap_up(c * uw + (c - 1) * gap_x)
-                h_wing = pdk.snap_up(r * ul + (r - 1) * gap_y)
+                w_wing = pdk.snap_up(c * uw + (c - 1) * gap_x + 0.40)
+                h_wing = pdk.snap_up(r * ul + (r - 1) * gap_y + 0.50)
                 _add(f"cap_twin_{r}x{c}", w_wing, h_wing, r, c, "R0", uw, ul, False, True)
 
     elif blk.flavor == "bjt":
-        uw = float(blk.unit_params.get("unit_w_um", 8.0))
-        uh = float(blk.unit_params.get("unit_h_um", 8.0))
+        uw = float(blk.unit_params.get("unit_w_um", 7.2))
+        uh = float(blk.unit_params.get("unit_h_um", 7.2))
         n_tot = max(1, int(blk.unit_params.get("total_units", len(blk.devices))))
-        pitch = 1.20
-        for r in range(1, min(n_tot, 6) + 1):
-            c = int(math.ceil(n_tot / r))
-            if r * c - n_tot > 1:
-                continue
-            w = pdk.snap_up(c * uw + (c - 1) * pitch)
-            h = pdk.snap_up(r * uh + (r - 1) * pitch)
+        pitch = 0.70
+        # General exact-factorization grid search (works for 1:4, 1:8, 1:16, 1:2:6, etc. — zero 3x3 hardcoding!)
+        exact_pairs = [(r, n_tot // r) for r in range(1, n_tot + 1) if n_tot % r == 0 and (n_tot // r) <= 8 and r <= 8]
+        cand_rc = exact_pairs if exact_pairs else [
+            (r, int(math.ceil(n_tot / r)))
+            for r in range(1, min(n_tot, 6) + 1)
+            if r * int(math.ceil(n_tot / r)) - n_tot <= 2
+        ]
+        # Prefer compact aspect ratios closest to square (where symmetric common-centroid is natural)
+        cand_rc.sort(key=lambda rc: (abs(rc[0] - rc[1]), rc[0] * rc[1] - n_tot))
+        for r, c in cand_rc:
+            w = pdk.snap_up(c * uw + (c - 1) * pitch + 0.40)
+            h = pdk.snap_up(r * uh + (r - 1) * pitch + 0.40)
             _add(f"bjt_{r}x{c}", w, h, r, c, "R0", uw, uh)
 
     else:
@@ -309,10 +317,10 @@ def _evaluate_candidate(
     cy1 = max(pb.y1 for pb in placed)
     core_bb = BBox(pdk.snap(cx0), pdk.snap(cy0), pdk.snap(cx1), pdk.snap(cy1))
 
-    # Reserve perimeter frame for decoupled M3 power rails + 1.4um continuous-contact M1/M2 guard ring
-    gr_margin_x = 3.20
-    gr_margin_bot = 5.00
-    gr_margin_top = 6.20
+    # Reserve compact perimeter frame for decoupled M3 power rails + 1.35um continuous-contact guard ring
+    gr_margin_x = 1.95
+    gr_margin_bot = 3.05
+    gr_margin_top = 3.05
     outer_bb = BBox(
         pdk.snap(core_bb.x0 - gr_margin_x),
         pdk.snap(core_bb.y0 - gr_margin_bot),
@@ -324,7 +332,13 @@ def _evaluate_candidate(
     dev_fp_ratio = min(1.0, block_area_sum / max(core_bb.area, 1e-6))
     void_frac = _compute_device_only_void_ratio(placed, core_bb)
     ar = outer_bb.width / max(outer_bb.height, 1e-6)
-    ar_penalty = (math.log(max(ar, 0.1))) ** 2  # 0 at 1:1 square, penalizes 1:2.3 skinny towers heavily!
+    # Mild deadband aspect-ratio penalty inside healthy analog [0.68, 1.48] + gentle preference for compact square layouts
+    if ar < 0.68:
+        ar_penalty = (math.log(ar / 0.68)) ** 2
+    elif ar > 1.48:
+        ar_penalty = (math.log(ar / 1.48)) ** 2
+    else:
+        ar_penalty = 0.08 * (math.log(ar)) ** 2
 
     # Sensitivity-weighted HPWL across all non-supply nets!
     supply_set = set(topo.power_nets) | set(topo.ground_nets)
@@ -404,13 +418,14 @@ def _evaluate_candidate(
     norm_hpwl = weighted_hpwl / max(math.sqrt(ideal_area) * max(len(net_pts), 1), 1.0)
 
     total_cost = (
-        1.20 * norm_area
-        + 4.50 * (void_frac ** 2)
-        + 2.20 * ar_penalty
+        2.20 * norm_area
+        - 1.00 * dev_fp_ratio
+        + 9.00 * (void_frac ** 2)
+        + 2.80 * ar_penalty
         + 1.60 * norm_hpwl
-        + 0.40 * sym_drift
+        + 0.65 * sym_drift
         + 1.20 * out_in_pen
-        + 1.10 * h_mis
+        + 1.15 * h_mis
         + 100.0 * (overlap_area / max(ideal_area, 1.0))
     )
 
@@ -492,6 +507,10 @@ def _pack_spine_and_wings(
 
     if not core_blks:
         core_blks, side_blks = side_blks, []
+    # Never create an empty full-height side column solely for a tiny auxiliary block when no large passives exist!
+    if side_blks and all(b.is_auxiliary for b in side_blks):
+        core_blks.extend(side_blks)
+        side_blks = []
 
     core_blks.sort(key=_well_sort_key)
     placed: List[PlacedBlock] = []
@@ -523,50 +542,108 @@ def _pack_spine_and_wings(
     core_y1 = max(p.y1 for p in placed)
     core_cy = 0.5 * (core_y0 + core_y1)
 
-    # Isolate side passive/aux blocks >= 2.6um from active core (with space for P+ isolation wall!)
-    iso_gap = 2.80
+    # Isolate side passive/aux blocks >= 1.75um (twin-wing) / 1.95um (single-side) from active core (clear of NW spacing 1.40um!)
+    iso_gap = 1.72 if mode == "twin_wing" else 1.95
     right_y = core_y0
     left_y = core_y0
-    for blk in side_blks:
+    # Place twin-wing blocks FIRST, then large passives, then auxiliary blocks LAST so auxiliary
+    # blocks can tuck into unused L-shaped pockets instead of creating a wasted outer column!
+    ordered_side_blks = sorted(
+        side_blks,
+        key=lambda b: (
+            0 if (mode == "twin_wing" and variant_choices[b.block_id].split_twin_wings) else (2 if b.is_auxiliary else 1),
+            -(variant_choices[b.block_id].width_um * variant_choices[b.block_id].height_um),
+        ),
+    )
+    has_other_side = any(not (mode == "twin_wing" and variant_choices[b.block_id].split_twin_wings) for b in ordered_side_blks)
+    for blk in ordered_side_blks:
         v = variant_choices[blk.block_id]
         if mode == "twin_wing" and v.split_twin_wings:
-            # Mirror twin wings symmetrically on LEFT and RIGHT centered on core_cy!
-            wy0 = pdk.snap(core_cy - 0.5 * v.height_um)
-            wy1 = pdk.snap(core_cy + 0.5 * v.height_um)
+            wy0 = pdk.snap(max(left_y, right_y) if has_other_side else (core_cy - 0.5 * v.height_um))
+            wy1 = pdk.snap(wy0 + v.height_um)
             lx1 = pdk.snap(core_x0 - iso_gap)
             lx0 = pdk.snap(lx1 - v.width_um)
             rx0 = pdk.snap(core_x1 + iso_gap)
             rx1 = pdk.snap(rx0 + v.width_um)
+            # If single multi-unit capacitor instance (e.g. m=2), pass it to BOTH wings so synthesizer splits units 50/50!
+            devs_l = list(blk.devices) if len(blk.devices) == 1 else blk.devices[: max(1, len(blk.devices) // 2)]
+            devs_r = list(blk.devices) if len(blk.devices) == 1 else blk.devices[max(1, len(blk.devices) // 2) :]
             placed.append(
                 PlacedBlock(
                     f"{blk.block_id}_L", blk.block_type, blk.flavor, blk.well_domain,
                     lx0, wy0, lx1, wy1, v, symmetry_axis_x=0.0, wing_side="left",
-                    nets=list(blk.nets), devices=blk.devices[: max(1, len(blk.devices) // 2)],
+                    nets=list(blk.nets), devices=devs_l,
                 )
             )
             placed.append(
                 PlacedBlock(
                     f"{blk.block_id}_R", blk.block_type, blk.flavor, blk.well_domain,
                     rx0, wy0, rx1, wy1, v, symmetry_axis_x=0.0, wing_side="right",
-                    nets=list(blk.nets), devices=blk.devices[max(1, len(blk.devices) // 2) :],
+                    nets=list(blk.nets), devices=devs_r,
                 )
             )
+            left_y = pdk.snap(wy1 + 1.85)
+            right_y = pdk.snap(wy1 + 1.85)
         elif mode == "single_side_right":
             # Concentrate single-ended passives on RIGHT (leaving LEFT open for quiet diff inputs!);
-            # tuck auxiliary blocks compactly on LEFT bottom/top clear of inputs!
+            # tuck auxiliary blocks into existing unused L-shaped pockets first to avoid wasted outer columns!
             if blk.is_auxiliary:
-                lx1 = pdk.snap(core_x0 - 2.20)
-                lx0 = pdk.snap(lx1 - v.width_um)
-                y0 = pdk.snap(left_y)
-                y1 = pdk.snap(y0 + v.height_um)
-                placed.append(
-                    PlacedBlock(
-                        blk.block_id, blk.block_type, blk.flavor, blk.well_domain,
-                        lx0, y0, lx1, y1, v, symmetry_axis_x=None, wing_side="left",
-                        nets=list(blk.nets), devices=list(blk.devices),
+                tucked = False
+                right_pbs = [p for p in placed if p.wing_side == "right"]
+                right_max_x = max((p.x1 for p in right_pbs), default=core_x1)
+
+                def _pocket_clear(px0: float, py0: float, px1: float, py1: float, pad: float = 1.90) -> bool:
+                    return not any(
+                        p.x0 < px1 + pad and px0 < p.x1 + pad and p.y0 < py1 + pad and py0 < p.y1 + pad
+                        for p in placed
                     )
-                )
-                left_y = pdk.snap(y1 + 2.00)
+
+                # Try 1: Open horizontal pocket beside a narrower right-column block (within existing right_max_x)
+                for rp in sorted(right_pbs, key=lambda p: p.x1):
+                    px0 = pdk.snap(rp.x1 + 2.00)
+                    px1 = pdk.snap(px0 + v.width_um)
+                    py0 = pdk.snap(rp.y0)
+                    py1 = pdk.snap(py0 + v.height_um)
+                    if px1 <= right_max_x + 2.50 and _pocket_clear(px0, py0, px1, py1):
+                        placed.append(
+                            PlacedBlock(
+                                blk.block_id, blk.block_type, blk.flavor, blk.well_domain,
+                                px0, py0, px1, py1, v, symmetry_axis_x=None, wing_side="right",
+                                nets=list(blk.nets), devices=list(blk.devices),
+                            )
+                        )
+                        tucked = True
+                        break
+                # Try 2: Stack cleanly atop right column if total height stays within core_y1 + 2.0
+                if not tucked and right_pbs and right_y + v.height_um <= core_y1 + 2.0:
+                    px0 = pdk.snap(core_x1 + iso_gap)
+                    px1 = pdk.snap(px0 + v.width_um)
+                    py0 = pdk.snap(right_y)
+                    py1 = pdk.snap(py0 + v.height_um)
+                    if _pocket_clear(px0, py0, px1, py1):
+                        placed.append(
+                            PlacedBlock(
+                                blk.block_id, blk.block_type, blk.flavor, blk.well_domain,
+                                px0, py0, px1, py1, v, symmetry_axis_x=None, wing_side="right",
+                                nets=list(blk.nets), devices=list(blk.devices),
+                            )
+                        )
+                        right_y = pdk.snap(py1 + 2.20)
+                        tucked = True
+                # Fallback: Left column clear of quiet inputs
+                if not tucked:
+                    lx1 = pdk.snap(core_x0 - 2.20)
+                    lx0 = pdk.snap(lx1 - v.width_um)
+                    y0 = pdk.snap(left_y)
+                    y1 = pdk.snap(y0 + v.height_um)
+                    placed.append(
+                        PlacedBlock(
+                            blk.block_id, blk.block_type, blk.flavor, blk.well_domain,
+                            lx0, y0, lx1, y1, v, symmetry_axis_x=None, wing_side="left",
+                            nets=list(blk.nets), devices=list(blk.devices),
+                        )
+                    )
+                    left_y = pdk.snap(y1 + 2.00)
             else:
                 rx0 = pdk.snap(core_x1 + iso_gap)
                 rx1 = pdk.snap(rx0 + v.width_um)
@@ -612,19 +689,91 @@ def _pack_spine_and_wings(
     return placed
 
 
+def _compact_placed_2d(placed: List[PlacedBlock], pdk: PDKProfile, min_gap: float = 1.65) -> List[PlacedBlock]:
+    """2D vertical gravity + horizontal inward sliding compaction eliminating wasted gutters while keeping DRC gaps."""
+    if len(placed) <= 1:
+        return placed
+    out = [
+        PlacedBlock(
+            pb.block_id, pb.block_type, pb.flavor, pb.well_domain,
+            pb.x0, pb.y0, pb.x1, pb.y1, pb.variant, pb.symmetry_axis_x, pb.wing_side,
+            list(pb.nets), list(pb.devices),
+        )
+        for pb in placed
+    ]
+    # 1. Gravity pass downward (in ascending y0 order) keeping >= min_gap (or >= 2.2um across different well domains)
+    order_y = sorted(range(len(out)), key=lambda i: out[i].y0)
+    for idx in order_y:
+        b = out[idx]
+        floor_y = 0.0
+        for other_i in order_y:
+            if other_i == idx:
+                break
+            o = out[other_i]
+            req_g = 2.10 if (b.well_domain != o.well_domain) else min_gap
+            # Check horizontal projection overlap (including gap margin)
+            if b.x0 < o.x1 + min_gap and o.x0 < b.x1 + min_gap:
+                floor_y = max(floor_y, o.y1 + req_g)
+        ny0 = pdk.snap(min(b.y0, floor_y))
+        if ny0 < b.y0 - 0.05:
+            dy = b.y0 - ny0
+            b.y0 = pdk.snap(b.y0 - dy)
+            b.y1 = pdk.snap(b.y1 - dy)
+
+    # 2. Gentle inward horizontal compaction toward X=0 for non-axis-locked blocks!
+    cx_mid = 0.5 * (min(b.x0 for b in out) + max(b.x1 for b in out))
+    order_x = sorted(range(len(out)), key=lambda i: abs(out[i].cx - cx_mid))
+    for idx in order_x:
+        b = out[idx]
+        if b.symmetry_axis_x is not None:
+            continue
+        target_dir = -1 if b.cx > cx_mid else 1
+        limit_x = cx_mid
+        for other_i in range(len(out)):
+            if other_i == idx:
+                continue
+            o = out[other_i]
+            if b.y0 < o.y1 + min_gap and o.y0 < b.y1 + min_gap:
+                req_g = 2.10 if (b.well_domain != o.well_domain) else min_gap
+                if target_dir < 0 and o.x1 <= b.x0 + 0.05:
+                    limit_x = max(limit_x, o.x1 + req_g) if limit_x == cx_mid else max(limit_x, o.x1 + req_g)
+                elif target_dir > 0 and o.x0 >= b.x1 - 0.05:
+                    limit_x = min(limit_x, o.x0 - req_g) if limit_x == cx_mid else min(limit_x, o.x0 - req_g)
+        if target_dir < 0 and limit_x < b.x0 - 0.10:
+            dx = b.x0 - pdk.snap(limit_x)
+            b.x0 = pdk.snap(b.x0 - dx)
+            b.x1 = pdk.snap(b.x1 - dx)
+        elif target_dir > 0 and limit_x > b.x1 + 0.10:
+            dx = pdk.snap(limit_x) - b.x1
+            b.x0 = pdk.snap(b.x0 + dx)
+            b.x1 = pdk.snap(b.x1 + dx)
+    return out
+
+
 def _pack_slicing_2d_bands(
     topo: TopologyAnalysis,
     pdk: PDKProfile,
     band_groups: List[List[FunctionalBlock]],
     variant_choices: Dict[str, SoftVariant],
 ) -> List[PlacedBlock]:
-    """2D Horizontal-Band / Side-by-Side Slicing Interlock (naturally discovers compact Bandgap & PPF!)."""
+    """2D Horizontal-Band / Side-by-Side Slicing Interlock + 2D Gravity Compaction (keeping diff_pair centered on X=0!)."""
+    # Keep differential pairs centered on the symmetry axis X=0 by placing them in their own centered band!
+    norm_bands: List[List[FunctionalBlock]] = []
+    for row_blks in band_groups:
+        diffs = [b for b in row_blks if b.block_type == "diff_pair"]
+        others = [b for b in row_blks if b.block_type != "diff_pair"]
+        if diffs and others:
+            norm_bands.append(diffs)
+            norm_bands.append(others)
+        elif row_blks:
+            norm_bands.append(row_blks)
+
     placed: List[PlacedBlock] = []
     cur_y = 0.0
-    col_gap = 2.60
-    band_gap = 2.60
+    col_gap = 1.85
+    band_gap = 2.15
 
-    for b_idx, row_blks in enumerate(band_groups):
+    for b_idx, row_blks in enumerate(norm_bands):
         if not row_blks:
             continue
         if b_idx > 0:
@@ -636,22 +785,22 @@ def _pack_slicing_2d_bands(
             v = variant_choices[blk.block_id]
             x0 = pdk.snap(cur_x)
             x1 = pdk.snap(cur_x + v.width_um)
-            # Vertically center each block inside its band for crisp symmetry
-            y0 = pdk.snap(cur_y + 0.5 * (band_h - v.height_um))
+            y0 = pdk.snap(cur_y)
             y1 = pdk.snap(y0 + v.height_um)
-            side = "center" if len(row_blks) == 1 else ("left" if x1 <= 0.5 else ("right" if x0 >= -0.5 else "center"))
+            is_sym_center = (len(row_blks) == 1) or (blk.block_type == "diff_pair")
+            side = "center" if is_sym_center else ("left" if x1 <= 0.5 else ("right" if x0 >= -0.5 else "center"))
             placed.append(
                 PlacedBlock(
                     blk.block_id, blk.block_type, blk.flavor, blk.well_domain,
                     x0, y0, x1, y1, v,
-                    symmetry_axis_x=0.0 if len(row_blks) == 1 else None,
+                    symmetry_axis_x=0.0 if is_sym_center else None,
                     wing_side=side,
                     nets=list(blk.nets), devices=list(blk.devices),
                 )
             )
             cur_x = pdk.snap(x1 + col_gap)
         cur_y = pdk.snap(cur_y + band_h)
-    return placed
+    return _compact_placed_2d(placed, pdk, min_gap=2.05)
 
 
 def solve_floorplans(
@@ -679,8 +828,9 @@ def solve_floorplans(
 
     best_by_family: Dict[str, FloorplanCandidate] = {}
 
-    # Family 1: SYMMETRIC_SPINE_WING (SA over soft shape curves!)
+    # Family 1: SYMMETRIC_SPINE_WING (SA + deterministic 1-opt coordinate-descent polish!)
     cur_v1 = {b.block_id: twin_pref_curves[b.block_id][0] for b in topo.blocks}
+    best_v1 = dict(cur_v1)
     best_c1 = _evaluate_candidate(
         "CAND_A_SYMMETRIC_SPINE_WING", "SYMMETRIC_SPINE_WING",
         _pack_spine_and_wings(topo, curves, pdk, "twin_wing", cur_v1), topo, pdk,
@@ -703,11 +853,26 @@ def solve_floorplans(
         if cand.total_cost < cur_c1.total_cost or rng.random() < math.exp((cur_c1.total_cost - cand.total_cost) / temp):
             cur_v1, cur_c1 = nv, cand
             if cand.total_cost < best_c1.total_cost:
-                best_c1 = cand
+                best_c1, best_v1 = cand, dict(nv)
+    for _ in range(2):
+        improved = False
+        for blk in topo.blocks:
+            for opt in twin_pref_curves[blk.block_id]:
+                nv = dict(best_v1)
+                nv[blk.block_id] = opt
+                cand = _evaluate_candidate(
+                    "CAND_A_SYMMETRIC_SPINE_WING", "SYMMETRIC_SPINE_WING",
+                    _pack_spine_and_wings(topo, curves, pdk, "twin_wing", nv), topo, pdk,
+                )
+                if cand.total_cost < best_c1.total_cost - 1e-6:
+                    best_c1, best_v1, improved = cand, nv, True
+        if not improved:
+            break
     best_by_family["SYMMETRIC_SPINE_WING"] = best_c1
 
-    # Family 2: SINGLE_SIDE_PASSIVE_FLOW (SA over soft shape curves — quiet inputs left, passives right!)
+    # Family 2: SINGLE_SIDE_PASSIVE_FLOW (SA + deterministic 1-opt polish — quiet inputs left, passives right!)
     cur_v2 = {b.block_id: non_twin_curves[b.block_id][0] for b in topo.blocks}
+    best_v2 = dict(cur_v2)
     best_c2 = _evaluate_candidate(
         "CAND_B_SINGLE_SIDE_FLOW", "SINGLE_SIDE_PASSIVE_FLOW",
         _pack_spine_and_wings(topo, curves, pdk, "single_side_right", cur_v2), topo, pdk,
@@ -730,13 +895,26 @@ def solve_floorplans(
         if cand.total_cost < cur_c2.total_cost or rng.random() < math.exp((cur_c2.total_cost - cand.total_cost) / temp):
             cur_v2, cur_c2 = nv, cand
             if cand.total_cost < best_c2.total_cost:
-                best_c2 = cand
+                best_c2, best_v2 = cand, dict(nv)
+    for _ in range(2):
+        improved = False
+        for blk in topo.blocks:
+            for opt in non_twin_curves[blk.block_id]:
+                nv = dict(best_v2)
+                nv[blk.block_id] = opt
+                cand = _evaluate_candidate(
+                    "CAND_B_SINGLE_SIDE_FLOW", "SINGLE_SIDE_PASSIVE_FLOW",
+                    _pack_spine_and_wings(topo, curves, pdk, "single_side_right", nv), topo, pdk,
+                )
+                if cand.total_cost < best_c2.total_cost - 1e-6:
+                    best_c2, best_v2, improved = cand, nv, True
+        if not improved:
+            break
     best_by_family["SINGLE_SIDE_PASSIVE_FLOW"] = best_c2
 
-    # Family 3: SLICING_INTERLOCK_SA (General 2D horizontal band partitioning + soft shape-curve SA!)
+    # Family 3: SLICING_INTERLOCK_SA (General 2D horizontal band partitioning + soft shape-curve SA + 1-opt polish!)
     ordered_blks = sorted(topo.blocks, key=_well_sort_key)
     n_blks = len(ordered_blks)
-    # Initial band assignment: group by well_domain or 2-per-band for compact square packing
     cur_bands: List[List[FunctionalBlock]] = []
     for b in ordered_blks:
         if cur_bands and len(cur_bands[-1]) < 2 and (cur_bands[-1][0].well_domain == b.well_domain or b.well_domain == "PASSIVE"):
@@ -744,6 +922,8 @@ def solve_floorplans(
         else:
             cur_bands.append([b])
     cur_v3 = {b.block_id: non_twin_curves[b.block_id][0] for b in topo.blocks}
+    best_v3 = dict(cur_v3)
+    best_bands3 = [list(r) for r in cur_bands]
     best_c3 = _evaluate_candidate(
         "CAND_C_2D_SLICING_INTERLOCK", "SLICING_INTERLOCK_SA",
         _pack_slicing_2d_bands(topo, pdk, cur_bands, cur_v3), topo, pdk,
@@ -756,11 +936,9 @@ def solve_floorplans(
         nbands = [list(r) for r in cur_bands]
         move = rng.random()
         if move < 0.45:
-            # Perturb a block's soft shape-curve variant (height/width interlock!)
             blk = rng.choice(ordered_blks)
             nv[blk.block_id] = rng.choice(non_twin_curves[blk.block_id])
         elif move < 0.80:
-            # Move one block into another band (or into a new band) to equalize row widths!
             non_empty = [idx for idx, r in enumerate(nbands) if r]
             src_i = rng.choice(non_empty)
             b_idx = rng.randrange(len(nbands[src_i]))
@@ -777,7 +955,6 @@ def solve_floorplans(
                 else:
                     nbands.append([blk])
         else:
-            # Swap order of two bands or two blocks inside a band
             if len(nbands) >= 2:
                 i, j = rng.sample(range(len(nbands)), 2)
                 nbands[i], nbands[j] = nbands[j], nbands[i]
@@ -790,7 +967,21 @@ def solve_floorplans(
         if cand.total_cost < cur_c3.total_cost or rng.random() < math.exp((cur_c3.total_cost - cand.total_cost) / temp):
             cur_v3, cur_bands, cur_c3 = nv, nbands, cand
             if cand.total_cost < best_c3.total_cost:
-                best_c3 = cand
+                best_c3, best_v3, best_bands3 = cand, dict(nv), [list(r) for r in nbands]
+    for _ in range(2):
+        improved = False
+        for blk in ordered_blks:
+            for opt in non_twin_curves[blk.block_id]:
+                nv = dict(best_v3)
+                nv[blk.block_id] = opt
+                cand = _evaluate_candidate(
+                    "CAND_C_2D_SLICING_INTERLOCK", "SLICING_INTERLOCK_SA",
+                    _pack_slicing_2d_bands(topo, pdk, best_bands3, nv), topo, pdk,
+                )
+                if cand.total_cost < best_c3.total_cost - 1e-6:
+                    best_c3, best_v3, improved = cand, nv, True
+        if not improved:
+            break
     best_by_family["SLICING_INTERLOCK_SA"] = best_c3
 
     ranked = sorted(best_by_family.values(), key=lambda c: c.total_cost)

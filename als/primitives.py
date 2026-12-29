@@ -1652,12 +1652,14 @@ def add_well_tap_strip(
         eff_enc = max(float(v_licon.get("enclosure_bottom_um", 0.08)), float(v_licon.get("enclosure_top_um", 0.08)))
     margin = max(0.14, eff_enc + 0.05)
     w, h = x1 - x0, y1 - y0
+    fp_12 = pdk.via_footprint("LICON", 1, 2)
+    fp_21 = pdk.via_footprint("LICON", 2, 1)
     if w >= h:
         cols = max(2, int((max(0.20, w - 2.0 * margin) + eff_sp) / eff_pitch))
-        rows = 1 if h < 0.72 else 2
+        rows = 2 if (h >= max(fp_21[1], fp_21[3]) + 0.02) else 1
     else:
         rows = max(2, int((max(0.20, h - 2.0 * margin) + eff_sp) / eff_pitch))
-        cols = 1 if w < 0.72 else 2
+        cols = 2 if (w >= max(fp_12[0], fp_12[2]) + 0.02) else 1
     cx, cy = pdk.snap(0.5 * (x0 + x1)), pdk.snap(0.5 * (y0 + y1))
     add_via_array(cell, pdk, "LICON", cx, cy, rows=rows, cols=cols, net=net, role=role, add_metal_pads=False)
     if has_li1:

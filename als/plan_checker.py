@@ -159,9 +159,23 @@ def parse_cdl_subckt(cdl_path: str | Path, top_cell: str, x_mos_models: Sequence
                         raise ValueError(f"Port count mismatch on '{full_name}' ({model}): {len(conns)} vs {len(sub_ports)}")
                     child_map = {sp: _resolve(cn) for sp, cn in zip(sub_ports, conns)}
                     _flatten(model, full_name, child_map, stack | {cell_name})
-                elif (model in x_mos_set or "mos" in model.lower() or "n18" in model.lower() or "p18" in model.lower()) and len(conns) == 4:
+                elif (model in x_mos_set or "mos" in model.lower() or "n18" in model.lower() or "p18" in model.lower() or "n33" in model.lower() or "p33" in model.lower()) and len(conns) == 4:
                     flat_devs.append(
                         FlattenedDevice(full_name, "M", model, {"D": _resolve(conns[0]), "G": _resolve(conns[1]), "S": _resolve(conns[2]), "B": _resolve(conns[3])}, params)
+                    )
+                elif any(k in model.lower() for k in ("rpposab", "rhrpo", "rpoly", "res", "rpp", "rnp", "rnd", "rpd")) and len(conns) in (2, 3):
+                    r_terms = {"PLUS": _resolve(conns[0]), "MINUS": _resolve(conns[1])}
+                    if len(conns) == 3:
+                        r_terms["B"] = _resolve(conns[2])
+                    flat_devs.append(FlattenedDevice(full_name, "R", model, r_terms, params))
+                elif any(k in model.lower() for k in ("mim", "mom", "cmim", "cap")) and len(conns) in (2, 3):
+                    c_terms = {"PLUS": _resolve(conns[0]), "MINUS": _resolve(conns[1])}
+                    if len(conns) == 3:
+                        c_terms["B"] = _resolve(conns[2])
+                    flat_devs.append(FlattenedDevice(full_name, "C", model, c_terms, params))
+                elif any(k in model.lower() for k in ("pnp", "npn", "bjt")) and len(conns) == 3:
+                    flat_devs.append(
+                        FlattenedDevice(full_name, "Q", model, {"C": _resolve(conns[0]), "B": _resolve(conns[1]), "E": _resolve(conns[2])}, params)
                     )
                 else:
                     terms = {f"P{i}": _resolve(cn) for i, cn in enumerate(conns)}

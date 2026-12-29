@@ -54,6 +54,7 @@
     "nmos": {
       "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "n18_ckt",
+      "w_is_total_width": true,
       "min_l_um": 0.18,
       "min_fw_um": 0.42,
       "sd_width_um": 0.50,
@@ -76,6 +77,7 @@
     "pmos": {
       "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "p18_ckt",
+      "w_is_total_width": true,
       "min_l_um": 0.18,
       "min_fw_um": 0.42,
       "sd_width_um": 0.50,
@@ -140,6 +142,7 @@
     "resistor": {
       "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "rpposab_ckt",
+      "terminal_layers": { "PLUS": "M1", "MINUS": "M1" },
       "r_sheet_ohm_sq": 316.9,
       "min_w_um": 0.50,
       "max_seg_l_um": 100.0,
@@ -178,12 +181,28 @@
       "virtuoso_cell": "mim2_ckt",
       "bottom_metal": "M5",
       "top_metal": "M6",
+      "bottom_plate_layer": "M5",
+      "top_plate_layer": "M6",
+      "terminal_layers": { "PLUS": "M6", "MINUS": "M5" },
+      "pcell_pin_layers": { "PLUS": "M6", "MINUS": "M6" },
       "cap_density_fF_um2": 2.0,
       "margin_um": 1.20,
       "legal_over_active": true,
       "pcell_param_map": {
         "w_um": ["w", "m_float"],
         "l_um": ["l", "m_float"]
+      }
+    },
+    "bjt": {
+      "virtuoso_lib": "smic18mmrf",
+      "virtuoso_cell": "pnp18",
+      "model_aliases": ["pnp18", "pnp18a4", "pnp18a25", "pnp18a100", "pnp18_mis_ckt", "pnp18a4_mis_ckt", "pnp18_W2L2", "pnp18_W5L5", "pnp18_W10L10", "pnp_v"],
+      "lvs_area_model_map": { "4": "pnp18a4", "25": "pnp18a25", "100": "pnp18a100" },
+      "terminal_layers": { "E": "M1", "B": "M1", "C": "M1" },
+      "default_unit_w_um": 7.2,
+      "default_unit_h_um": 7.2,
+      "pcell_param_map": {
+        "m": ["m", "int_str"]
       }
     }
   },

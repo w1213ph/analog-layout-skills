@@ -29,13 +29,17 @@ Engine 5 (`analog_router`):
 """
 
 from .analog_router import (
-    RoutedNetResult,
     RoutingReport,
     RoutingSpec,
     TerminalPin,
     route_analog_nets,
 )
-from .auto_synthesizer import SynthesisResult, synthesize_from_cdl
+from .auto_synthesizer import CandidateEvaluation, SynthesisResult, synthesize_from_cdl
+from .physical_audit import (
+    PhysicalAuditReport,
+    PhysicalAuditViolation,
+    audit_physical_equivalence,
+)
 from .floorplan_solver import (
     FloorplanCandidate,
     PlacedBlock,
@@ -88,9 +92,12 @@ __all__ = [
     "solve_floorplans",
     "TerminalPin",
     "RoutingSpec",
-    "RoutedNetResult",
     "RoutingReport",
     "route_analog_nets",
+    "PhysicalAuditReport",
+    "PhysicalAuditViolation",
+    "audit_physical_equivalence",
+    "CandidateEvaluation",
     "SynthesisResult",
     "synthesize_from_cdl",
 ]

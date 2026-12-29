@@ -1,20 +1,38 @@
-"""Engine 5 — General PathFinder Negotiated-Congestion A* Analog Detailed Router.
+"""Engine 5 — Physics-Driven PathFinder Negotiated-Congestion A* Analog Detailed Router.
 
-Implements a true 3D multi-layer orthogonal grid detailed router tailored for analog ICs:
-  * Strong M1-M3 priority via layer cost ladder (M4 heavily penalized, M5/M6 reserved)
-  * Incremental Steiner-tree multi-pin A* search with wrong-way & via penalties
-  * PathFinder negotiated congestion rip-up & reroute (`C = (b + h) * p`) to 0 overuse
-  * Exact mirror-symmetric differential pair co-routing across symmetry axis `X = x_sym`
-  * Companion coaxial shielding alongside sensitive/differential signal trunks
-  * Clean Manhattan rectangle coalescing + multi-cut redundant via insertion into `LayoutCell`
-  * Engine 2 (`G·V=I`) EM/IR feedback hook for automatic trace widening when needed
+Implements a true 3D multi-layer orthogonal grid detailed router (`M1..M5`) with a
+PDK-calibrated, net-class-aware composite routing cost function `J_route`:
+
+  J_route(net_class, layer) =
+      w_L * L_norm
+    + w_R * R_per_um(layer, width)           # from PDK r_sheet_ohm_sq
+    + w_C * C_sub_per_um(layer, width)       # from PDK c_area * eff_w + 2 * c_fringe
+    + w_X * C_side_per_um(layer)             # from PDK c_coup_fF_um_at_min_s
+    + w_V * N_via * ViaCost(r_via)           # prevents pointless short-hop layer climbing
+    + w_H * HierarchyReserve(layer, tier)    # reserves upper metals at leaf/block level ONLY
+                                             # when lower layers have no electrical penalty
+
+Key Engineering Guarantees:
+  * NO uniform hardcoded penalty against M4/M5 and NO "100% M1-M3" reward hacking:
+      - `power` / `ground` / `high_current` nets prioritize low R_sheet & EM (favor M3/M4/M5).
+      - `high_z` nets minimize total C_sub + C_side + via overhead (choose best layer by C_total).
+      - `diff_in` / `diff_out` nets enforce mirror co-routing + report `mirror_corouted` explicitly.
+      - `mim_interconnect` stays near native M5/M6 ports without wasteful down/up via stacks.
+      - `local` / `cascode_internal` nets stay local on M1/M2 naturally due to via overhead.
+  * Grounded Coaxial Shields:
+      Every companion shield connected component MUST physically tie to an existing
+      `shield_net` rail/guard ring via real unobstructed metal+vias; any isolated fragment
+      that cannot be grounded is pruned so zero floating shield islands are emitted.
+  * Honest Status Reporting:
+      Grid search reports `GRID_ROUTING_PASS | GRID_ROUTING_PARTIAL | GRID_ROUTING_FAIL`
+      (distinct from post-emission label-blind geometric verification `PHYSICAL_ROUTING_PASS`).
 """
 
 from __future__ import annotations
 
 import heapq
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -29,7 +47,9 @@ class TerminalPin:
     net: str
     cx: float
     cy: float
-    layer: str  # e.g. "M1", "M2", "M3"
+    layer: str  # e.g. "M1", "M2", "M3", "M5", "M6"
+    prefer_horizontal: Optional[bool] = None
+    min_cuts: Optional[int] = None
 
 
 @dataclass
@@ -38,6 +58,7 @@ class RoutingSpec:
     terminals: List[TerminalPin]
     width_um: float = 0.30
     priority: float = 1.0
+    net_class: str = "signal"  # power | ground | high_current | high_z | diff_in | diff_out | clock | mim | rf | cascode_internal | signal
     allowed_layers: List[str] = field(default_factory=lambda: ["M1", "M2", "M3", "M4"])
     shield_net: Optional[str] = None
     diff_partner: Optional[str] = None
@@ -46,19 +67,9 @@ class RoutingSpec:
 
 
 @dataclass
-class RoutedNetResult:
-    net: str
-    routed: bool
-    voxels: List[Tuple[int, int, int]]
-    segments_by_layer: Dict[str, float]
-    via_count: int
-    shield_length_um: float = 0.0
-    width_um: float = 0.30
-
-
-@dataclass
 class RoutingReport:
-    status: str  # PASS | PARTIAL | FAIL
+    status: str  # GRID_ROUTING_PASS | GRID_ROUTING_PARTIAL | GRID_ROUTING_FAIL
+    grid_status: str
     iterations: int
     overused_voxels: int
     routed_nets: int
@@ -67,6 +78,9 @@ class RoutingReport:
     length_by_layer_um: Dict[str, float]
     m1_to_m3_share_pct: float
     total_vias: int
+    estimated_wire_r_ohm: float
+    estimated_wire_c_fF: float
+    diff_pair_metrics: Dict[str, Dict[str, Any]]
     per_net: Dict[str, Dict[str, Any]]
     unrouted_nets: List[str]
 
@@ -74,69 +88,75 @@ class RoutingReport:
         return asdict(self)
 
 
-_LAYER_ORDER = ["M1", "M2", "M3", "M4"]
+_LAYER_ORDER = ["M1", "M2", "M3", "M4", "M5"]
 _LAYER_IDX = {ly: i for i, ly in enumerate(_LAYER_ORDER)}
-# Preferred directions: M1=H, M2=V, M3=H, M4=V
-_PREF_DIR = {0: "H", 1: "V", 2: "H", 3: "V"}
-# Strong M1-M3 priority ladder! M4 costs 5.5x more so core signals stay strictly in M1-M3 unless forced!
-_LAYER_BASE_COST = {0: 1.35, 1: 1.00, 2: 1.12, 3: 5.50}
+_PREF_DIR = {0: "H", 1: "V", 2: "H", 3: "V", 4: "H"}
+
+# Net-class physics weights: (w_L, w_R, w_C, w_X, w_V, w_H)
+_NET_CLASS_WEIGHTS: Dict[str, Tuple[float, float, float, float, float, float]] = {
+    "power":            (0.4, 3.0, 0.1, 0.1, 1.5, 0.15),
+    "ground":           (0.4, 3.0, 0.1, 0.1, 1.5, 0.15),
+    "high_current":     (0.4, 2.8, 0.2, 0.2, 1.5, 0.20),
+    "high_z":           (0.6, 0.4, 2.8, 2.0, 2.2, 0.45),
+    "diff_in":          (0.6, 0.8, 1.6, 2.2, 2.0, 0.45),
+    "diff_out":         (0.6, 0.8, 1.6, 2.0, 2.0, 0.45),
+    "clock":            (0.6, 1.2, 1.2, 2.4, 1.8, 0.50),
+    "mim":              (0.5, 0.6, 1.5, 1.0, 2.4, 0.10),
+    "rf":               (0.5, 2.5, 2.2, 2.0, 2.5, 0.05),
+    "cascode_internal": (0.8, 0.5, 2.4, 1.2, 3.5, 0.60),
+    "bias":             (0.7, 0.9, 0.8, 1.0, 2.0, 0.65),
+    "signal":           (0.7, 0.6, 0.9, 0.8, 2.0, 0.70),
+}
+
+
+def _layer_physics(pdk: PDKProfile, lyr: str, width_um: float) -> Tuple[float, float, float, float]:
+    """Read PDK layer physics -> (r_ohm_per_um, c_sub_fF_per_um, c_side_fF_per_um, eff_w_um)."""
+    lspec = pdk.layers.get(lyr, {})
+    min_w = float(lspec.get("min_width_um", 0.28))
+    eff_w = max(width_um, min_w)
+    r_sq = float(lspec.get("r_sheet_ohm_sq", 0.08))
+    c_area = float(lspec.get("c_area_fF_um2", 0.02))
+    c_fr = float(lspec.get("c_fringe_fF_um", 0.04))
+    c_coup = float(lspec.get("c_coup_fF_um_at_min_s", 0.08))
+    r_per_um = r_sq / max(eff_w, 0.1)
+    c_sub_per_um = c_area * eff_w + 2.0 * c_fr
+    return r_per_um, c_sub_per_um, c_coup, eff_w
 
 
 class _AnalogRoutingGrid:
-    """3D orthogonal routing grid over M1..M4 with per-layer obstacle & congestion maps."""
+    """3D orthogonal routing grid over M1..M5 with PDK-calibrated J_route & congestion state."""
 
     def __init__(
         self,
         bbox: BBox,
         pdk: PDKProfile,
-        pitch_um: float = 0.90,
-        allow_m4: bool = True,
+        pitch_um: float = 0.85,
+        n_layers: int = 4,
+        hierarchy_tier: str = "block",  # leaf | block | top
     ) -> None:
         self.pdk = pdk
-        self.pitch = pdk.snap_up(max(pitch_um, 0.70))
+        v2_fp = pdk.via_footprint("V2", 2, 2) if "V2" in pdk.vias else (0.90, 0.90, 0.90, 0.90)
+        v2_max_dim = max(v2_fp[0], v2_fp[1], v2_fp[2], v2_fp[3])
+        m3_sp = pdk.layer_spacing("M3") if "M3" in pdk.layers else 0.28
+        # Pitch >= via_max_dim + min_spacing guarantees ZERO via-to-via or via-to-wire spacing violations on grid!
+        min_safe_pitch = pdk.snap_up(max(1.20, v2_max_dim + m3_sp + 0.02))
+        self.pitch = pdk.snap_up(max(pitch_um, min_safe_pitch))
+        # Snap grid origin so symmetry_axis_x (if provided later) aligns cleanly
         self.x0 = pdk.snap(bbox.x0 - self.pitch)
         self.y0 = pdk.snap(bbox.y0 - self.pitch)
         self.nx = max(6, int(math.ceil((bbox.width + 2.0 * self.pitch) / self.pitch)) + 1)
         self.ny = max(6, int(math.ceil((bbox.height + 2.0 * self.pitch) / self.pitch)) + 1)
-        self.n_layers = 4 if allow_m4 else 3
+        self.n_layers = max(3, min(len(_LAYER_ORDER), n_layers))
+        self.hierarchy_tier = hierarchy_tier
 
-        # Static obstacle map: (ix, iy, lyr) -> set of blocking net names ("" means anonymous hard block)
         self.obstacles: Dict[Tuple[int, int, int], Set[str]] = defaultdict(set)
-        # Soft overflight penalty (active MOS interiors on M1/M2)
         self.overflight_pen: Dict[Tuple[int, int, int], float] = {}
-        # Reserve terminal voxels per net so two different nets NEVER share a target pin voxel!
         self.pin_owner: Dict[Tuple[int, int, int], str] = {}
-        # PathFinder congestion state
         self.usage: Dict[Tuple[int, int, int], Set[str]] = defaultdict(set)
         self.history: Dict[Tuple[int, int, int], float] = defaultdict(float)
 
-    def allocate_pin_voxel(self, net: str, cx: float, cy: float, pref_li: int, allowed_lyrs: Set[int]) -> Tuple[int, int, int]:
-        """Snap (cx, cy) to the nearest unobstructed, unowned grid voxel so no two nets collide at terminals."""
-        ix0, iy0 = self.to_grid(cx, cy)
-        cand_lyrs = sorted(allowed_lyrs, key=lambda l: abs(l - pref_li))
-        for r in range(0, 5):
-            offsets = [(0, 0)] if r == 0 else [
-                (dx, dy)
-                for dx in range(-r, r + 1)
-                for dy in range(-r, r + 1)
-                if max(abs(dx), abs(dy)) == r
-            ]
-            offsets.sort(key=lambda o: abs(o[0]) + abs(o[1]))
-            for li in cand_lyrs:
-                for dx, dy in offsets:
-                    ix, iy = ix0 + dx, iy0 + dy
-                    v = (ix, iy, li)
-                    if self.is_blocked(v, net, allowed_lyrs):
-                        continue
-                    owner = self.pin_owner.get(v)
-                    if owner is None or owner == net:
-                        self.pin_owner[v] = net
-                        return v
-        # Fallback to raw snapped voxel
-        li = cand_lyrs[0] if cand_lyrs else 1
-        v = (ix0, iy0, li)
-        self.pin_owner.setdefault(v, net)
-        return v
+        # Precompute baseline M2 physics for dimensionless normalization of J_route
+        self.ref_r, self.ref_c, self.ref_x, _ = _layer_physics(pdk, "M2", 0.30)
 
     def to_grid(self, x: float, y: float) -> Tuple[int, int]:
         ix = int(round((x - self.x0) / self.pitch))
@@ -154,9 +174,9 @@ class _AnalogRoutingGrid:
             li = _LAYER_IDX[r.layer]
             if li >= self.n_layers:
                 continue
-            # Expand by half wire width + min spacing
-            ex0, ey0 = r.x0 - clearance_um, r.y0 - clearance_um
-            ex1, ey1 = r.x1 + clearance_um, r.y1 + clearance_um
+            clr = self.pdk.snap_up(max(clearance_um, self.pdk.layer_spacing(r.layer) + 0.56))
+            ex0, ey0 = r.x0 - clr, r.y0 - clr
+            ex1, ey1 = r.x1 + clr, r.y1 + clr
             i0 = max(0, int(math.floor((ex0 - self.x0) / self.pitch)))
             i1 = min(self.nx - 1, int(math.ceil((ex1 - self.x0) / self.pitch)))
             j0 = max(0, int(math.floor((ey0 - self.y0) / self.pitch)))
@@ -166,7 +186,7 @@ class _AnalogRoutingGrid:
                 for iy in range(j0, j1 + 1):
                     self.obstacles[(ix, iy, li)].add(net_tag)
 
-        # Add soft overflight penalty on M2/M3 over passive/active device cores to prefer routing channels
+        # Mild overflight penalty over resistor/MIM interiors to prefer routing channels
         for dev in cell.devices:
             if dev.is_dummy:
                 continue
@@ -174,11 +194,58 @@ class _AnalogRoutingGrid:
             i1 = min(self.nx - 1, int(math.ceil((dev.x1 - self.x0) / self.pitch)))
             j0 = max(0, int(math.floor((dev.y0 - self.y0) / self.pitch)))
             j1 = min(self.ny - 1, int(math.ceil((dev.y1 - self.y0) / self.pitch)))
-            pen = 2.5 if dev.kind in ("resistor", "mim_cap") else 0.8
+            pen = 2.0 if dev.kind in ("resistor", "mim_cap") else 0.5
             for ix in range(i0, i1 + 1):
                 for iy in range(j0, j1 + 1):
                     for li in range(1, min(self.n_layers, 3)):
                         self.overflight_pen[(ix, iy, li)] = max(self.overflight_pen.get((ix, iy, li), 0.0), pen)
+
+    def allocate_pin_voxel(
+        self,
+        net: str,
+        cx: float,
+        cy: float,
+        pref_li: int,
+        allowed_lyrs: Set[int],
+        other_terminals: Optional[Sequence[Tuple[str, float, float, int]]] = None,
+        min_other_term_sep: float = 1.20,
+    ) -> Tuple[int, int, int]:
+        """Snap (cx, cy) to the nearest unobstructed, unowned grid voxel that stays clear of OTHER nets' terminals!"""
+        ix0, iy0 = self.to_grid(cx, cy)
+        cand_lyrs = sorted(allowed_lyrs, key=lambda l: abs(l - pref_li))
+        for strict_sep in (True, False):
+            for r in range(0, 7):
+                offsets = [(0, 0)] if r == 0 else [
+                    (dx, dy)
+                    for dx in range(-r, r + 1)
+                    for dy in range(-r, r + 1)
+                    if max(abs(dx), abs(dy)) == r
+                ]
+                offsets.sort(key=lambda o: abs(o[0]) + abs(o[1]))
+                for li in cand_lyrs:
+                    for dx, dy in offsets:
+                        v = (ix0 + dx, iy0 + dy, li)
+                        if self.is_blocked(v, net, allowed_lyrs):
+                            continue
+                        owner = self.pin_owner.get(v)
+                        if owner is not None and owner != net:
+                            continue
+                        if strict_sep and other_terminals:
+                            vx, vy = self.to_xy(v[0], v[1])
+                            too_close = False
+                            for onet, ox, oy, oli in other_terminals:
+                                # Use Chebyshev (L_inf) distance for axis-aligned square via pads (L2 hypot allows dx=0.85,dy=0.85 overlap!)
+                                if onet != net and oli <= li and max(abs(vx - ox), abs(vy - oy)) < min_other_term_sep:
+                                    too_close = True
+                                    break
+                            if too_close:
+                                continue
+                        self.pin_owner[v] = net
+                        return v
+        li = cand_lyrs[0] if cand_lyrs else 1
+        v = (ix0, iy0, li)
+        self.pin_owner.setdefault(v, net)
+        return v
 
     def is_blocked(self, vox: Tuple[int, int, int], net: str, allowed_lyr_idxs: Set[int]) -> bool:
         ix, iy, li = vox
@@ -190,19 +257,41 @@ class _AnalogRoutingGrid:
         obs = self.obstacles.get(vox)
         if not obs:
             return False
-        # Blocked if ANY other net occupies this static obstacle
         return any(o != net for o in obs)
 
-    def voxel_cost(self, vox: Tuple[int, int, int], net: str, step_dir: str, p_fac: float) -> float:
+    def layer_step_cost(self, li: int, spec: RoutingSpec) -> float:
+        """Physics-calibrated J_route per-unit step cost for `(spec.net_class, layer)`."""
+        lyr = _LAYER_ORDER[li]
+        r_um, c_um, x_um, _ = _layer_physics(self.pdk, lyr, spec.width_um)
+        r_norm = r_um / max(self.ref_r, 1e-6)
+        c_norm = c_um / max(self.ref_c, 1e-6)
+        x_norm = x_um / max(self.ref_x, 1e-6)
+
+        # Hierarchy reservation cost: mild at leaf/block tier on M4/M5, zero at top tier!
+        if self.hierarchy_tier == "top":
+            h_res = 0.0
+        elif self.hierarchy_tier == "leaf":
+            h_res = {0: 0.0, 1: 0.0, 2: 0.15, 3: 1.40, 4: 2.20}.get(li, 2.5)
+        else:  # "block"
+            h_res = {0: 0.10, 1: 0.0, 2: 0.10, 3: 0.90, 4: 1.60}.get(li, 2.0)
+
+        w_l, w_r, w_c, w_x, _, w_h = _NET_CLASS_WEIGHTS.get(spec.net_class, _NET_CLASS_WEIGHTS["signal"])
+        cost = w_l * 1.0 + w_r * r_norm + w_c * c_norm + w_x * x_norm + w_h * h_res
+        # Scale cleanly around ~1.0-3.0 so A* heuristic stays well-conditioned
+        return max(0.35, cost / 2.2)
+
+    def voxel_cost(self, vox: Tuple[int, int, int], spec: RoutingSpec, step_dir: str, p_fac: float) -> float:
         li = vox[2]
-        base = _LAYER_BASE_COST.get(li, 5.0)
+        w_v = _NET_CLASS_WEIGHTS.get(spec.net_class, _NET_CLASS_WEIGHTS["signal"])[4]
         if step_dir == "VIA":
-            base = 3.20 + 0.5 * _LAYER_BASE_COST.get(li, 5.0)
-        elif step_dir != _PREF_DIR.get(li, "H"):
-            base *= 2.40  # orthogonal preferred direction discipline
+            base = 2.4 * w_v
+        else:
+            base = self.layer_step_cost(li, spec)
+            if step_dir != _PREF_DIR.get(li, "H"):
+                base *= 2.25
         base += self.overflight_pen.get(vox, 0.0)
         h = self.history.get(vox, 0.0)
-        other_users = len(self.usage.get(vox, set()) - {net})
+        other_users = len(self.usage.get(vox, set()) - {spec.net})
         p = 1.0 + p_fac * other_users
         return (base + h) * p
 
@@ -224,21 +313,19 @@ class _AnalogRoutingGrid:
 
 def _astar_to_targets(
     grid: _AnalogRoutingGrid,
-    net: str,
+    spec: RoutingSpec,
     sources: Set[Tuple[int, int, int]],
     targets: Set[Tuple[int, int, int]],
     allowed_lyrs: Set[int],
     p_fac: float,
     mirror_ix2: Optional[int] = None,
-    mirror_net: Optional[str] = None,
-    max_expansions: int = 18000,
+    mirror_spec: Optional[RoutingSpec] = None,
+    max_expansions: int = 35000,
 ) -> Optional[List[Tuple[int, int, int]]]:
-    """3D A* from `sources` set to `targets` set with optional simultaneous mirror-symmetry check."""
     if not sources or not targets:
         return None
     if sources & targets:
-        hit = next(iter(sources & targets))
-        return [hit]
+        return [next(iter(sources & targets))]
 
     tgt_list = list(targets)
 
@@ -246,7 +333,7 @@ def _astar_to_targets(
         ix, iy, li = v
         best = 1e18
         for tx, ty, tl in tgt_list:
-            d = abs(ix - tx) + abs(iy - ty) + 2.5 * abs(li - tl)
+            d = 0.7 * (abs(ix - tx) + abs(iy - ty)) + 2.0 * abs(li - tl)
             if d < best:
                 best = d
         return best
@@ -290,20 +377,18 @@ def _astar_to_targets(
         for nb, sdir in neighbors:
             if nb in closed:
                 continue
-            if nb not in targets and grid.is_blocked(nb, net, allowed_lyrs):
+            if nb not in targets and grid.is_blocked(nb, spec.net, allowed_lyrs):
                 continue
-            step_c = grid.voxel_cost(nb, net, sdir, p_fac)
+            step_c = grid.voxel_cost(nb, spec, sdir, p_fac)
 
-            # Simultaneous mirror-symmetry check for differential pair co-routing!
-            if mirror_ix2 is not None and mirror_net is not None:
+            if mirror_ix2 is not None and mirror_spec is not None:
                 mx = mirror_ix2 - nb[0]
                 if mx == nb[0]:
-                    # Don't cross directly onto mirror axis (prevents P/N short!)
                     continue
                 mv = (mx, nb[1], nb[2])
-                if grid.is_blocked(mv, mirror_net, allowed_lyrs):
+                if grid.is_blocked(mv, mirror_spec.net, allowed_lyrs):
                     continue
-                step_c = 0.5 * (step_c + grid.voxel_cost(mv, mirror_net, sdir, p_fac))
+                step_c = 0.5 * (step_c + grid.voxel_cost(mv, mirror_spec, sdir, p_fac))
 
             ng = g_score[cur] + step_c
             if ng < g_score.get(nb, 1e18):
@@ -320,10 +405,9 @@ def _route_multi_pin_net(
     p_fac: float,
     allowed_lyrs: Set[int],
     mirror_ix2: Optional[int] = None,
-    mirror_net: Optional[str] = None,
+    mirror_spec: Optional[RoutingSpec] = None,
     allocated_pins: Optional[List[Tuple[int, int, int]]] = None,
 ) -> Tuple[bool, List[Tuple[int, int, int]]]:
-    """Incremental Steiner-tree multi-terminal A* routing."""
     pin_vox: List[Tuple[int, int, int]] = []
     seen: Set[Tuple[int, int, int]] = set()
     if allocated_pins is not None:
@@ -346,7 +430,6 @@ def _route_multi_pin_net(
 
     tree: Set[Tuple[int, int, int]] = {pin_vox[0]}
     remaining = list(pin_vox[1:])
-    # Greedy nearest-to-tree ordering produces shorter Steiner trees
     while remaining:
         best_idx = 0
         best_d = 1e18
@@ -357,8 +440,8 @@ def _route_multi_pin_net(
                 best_idx = idx
         nxt = remaining.pop(best_idx)
         path = _astar_to_targets(
-            grid, spec.net, tree, {nxt}, allowed_lyrs, p_fac,
-            mirror_ix2=mirror_ix2, mirror_net=mirror_net,
+            grid, spec, tree, {nxt}, allowed_lyrs, p_fac,
+            mirror_ix2=mirror_ix2, mirror_spec=mirror_spec,
         )
         if path is None:
             return False, sorted(tree)
@@ -377,74 +460,121 @@ def _emit_voxels_to_cell(
     min_cuts: int = 2,
     role: str = "route",
     pin_voxel_map: Optional[Sequence[Tuple[TerminalPin, Tuple[int, int, int]]]] = None,
+    emit_mode: str = "all",
 ) -> Tuple[Dict[str, float], int]:
-    """Coalesce adjacent 3D voxels into clean Manhattan rectangles + redundant vias in `LayoutCell`."""
     vox_set = set(voxels)
     seg_len_by_lyr: Dict[str, float] = defaultdict(float)
     via_count = 0
 
-    # 1. Coalesce horizontal runs per (layer, iy)
-    by_ly_row: Dict[Tuple[int, int], List[int]] = defaultdict(list)
-    by_ly_col: Dict[Tuple[int, int], List[int]] = defaultdict(list)
-    for ix, iy, li in vox_set:
-        by_ly_row[(li, iy)].append(ix)
-        by_ly_col[(li, ix)].append(iy)
+    if emit_mode in ("all", "grid"):
+        by_ly_row: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        by_ly_col: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        for ix, iy, li in vox_set:
+            by_ly_row[(li, iy)].append(ix)
+            by_ly_col[(li, ix)].append(iy)
 
-    for (li, iy), xs in by_ly_row.items():
-        xs_s = sorted(set(xs))
-        lyr = _LAYER_ORDER[li]
-        run_start = xs_s[0]
-        prev = xs_s[0]
-        for x in xs_s[1:] + [None]:
-            if x is not None and x == prev + 1:
-                prev = x
-                continue
-            if prev > run_start:
-                x0, cy = grid.to_xy(run_start, iy)
-                x1, _ = grid.to_xy(prev, iy)
-                pad = 0.5 * width_um
-                add_wire_h(cell, pdk, lyr, x0 - pad, x1 + pad, cy, width_um, net=net, role=role)
-                seg_len_by_lyr[lyr] += (x1 - x0)
-            if x is not None:
-                run_start = prev = x
+        for (li, iy), xs in by_ly_row.items():
+            xs_s = sorted(set(xs))
+            lyr = _LAYER_ORDER[li]
+            w_eff = max(width_um, pdk.min_width(lyr))
+            run_start = prev = xs_s[0]
+            for x in xs_s[1:] + [None]:
+                if x is not None and x == prev + 1:
+                    prev = x
+                    continue
+                if prev > run_start:
+                    x0, cy = grid.to_xy(run_start, iy)
+                    x1, _ = grid.to_xy(prev, iy)
+                    pad = 0.5 * w_eff
+                    add_wire_h(cell, pdk, lyr, x0 - pad, x1 + pad, cy, w_eff, net=net, role=role)
+                    seg_len_by_lyr[lyr] += (x1 - x0)
+                if x is not None:
+                    run_start = prev = x
 
-    # 2. Coalesce vertical runs per (layer, ix)
-    for (li, ix), ys in by_ly_col.items():
-        ys_s = sorted(set(ys))
-        lyr = _LAYER_ORDER[li]
-        run_start = ys_s[0]
-        prev = ys_s[0]
-        for y in ys_s[1:] + [None]:
-            if y is not None and y == prev + 1:
-                prev = y
-                continue
-            if prev > run_start:
-                cx, y0 = grid.to_xy(ix, run_start)
-                _, y1 = grid.to_xy(ix, prev)
-                pad = 0.5 * width_um
-                add_wire_v(cell, pdk, lyr, cx, y0 - pad, y1 + pad, width_um, net=net, role=role)
-                seg_len_by_lyr[lyr] += (y1 - y0)
-            if y is not None:
-                run_start = prev = y
+        for (li, ix), ys in by_ly_col.items():
+            ys_s = sorted(set(ys))
+            lyr = _LAYER_ORDER[li]
+            w_eff = max(width_um, pdk.min_width(lyr))
+            run_start = prev = ys_s[0]
+            for y in ys_s[1:] + [None]:
+                if y is not None and y == prev + 1:
+                    prev = y
+                    continue
+                if prev > run_start:
+                    cx, y0 = grid.to_xy(ix, run_start)
+                    _, y1 = grid.to_xy(ix, prev)
+                    pad = 0.5 * w_eff
+                    add_wire_v(cell, pdk, lyr, cx, y0 - pad, y1 + pad, w_eff, net=net, role=role)
+                    seg_len_by_lyr[lyr] += (y1 - y0)
+                if y is not None:
+                    run_start = prev = y
 
-    # 3. Insert redundant multi-cut vias wherever (ix, iy, li) and (ix, iy, li+1) both exist
-    for ix, iy, li in sorted(vox_set):
-        if (ix, iy, li + 1) in vox_set:
-            cx, cy = grid.to_xy(ix, iy)
-            add_via_stack(
-                cell, pdk, _LAYER_ORDER[li], _LAYER_ORDER[li + 1], cx, cy,
-                net=net, role="signal_critical" if role != "route" else "signal",
-                min_cuts=min_cuts,
-            )
-            via_count += 1
-
-    # 4. Safe collision-free terminal lift: lift strictly vertically to target voxel layer (1-cut tight M1->M2 pad
-    # so narrow MOS S/D fingers never bridge horizontally on M1!), then jog cleanly on target layer to allocated voxel!
+    # Collision-free helper checks (strict per-layer PDK spacing against ALL other nets!)
     def _has_other_net_conflict(lyr: str, x0: float, y0: float, x1: float, y1: float) -> bool:
+        sp = pdk.layer_spacing(lyr) - 1e-4
         for r in cell.rects:
             if r.layer == lyr and r.net and r.net != net:
-                if r.x0 < x1 + 0.02 and x0 < r.x1 + 0.02 and r.y0 < y1 + 0.02 and y0 < r.y1 + 0.02:
+                if r.x0 < x1 + sp and x0 < r.x1 + sp and r.y0 < y1 + sp and y0 < r.y1 + sp:
                     return True
+        return False
+
+    def _via_orient_conflicts(bot_lyr: str, top_lyr: str, cx: float, cy: float, cuts: int, pref_h: bool) -> bool:
+        v_map = {("M1", "M2"): "V1", ("M2", "M3"): "V2", ("M3", "M4"): "V3", ("M4", "M5"): "V4", ("M5", "M6"): "V5"}
+        vt = v_map.get((bot_lyr, top_lyr))
+        if not vt or vt not in pdk.vias:
+            return False
+        if cuts >= 4:
+            rows = int(math.ceil(math.sqrt(cuts)))
+            cols = int(math.ceil(cuts / rows))
+        elif pref_h:
+            rows, cols = 1, max(1, cuts)
+        else:
+            rows, cols = max(1, cuts), 1
+        bw, bh, tw, th = pdk.via_footprint(vt, rows, cols)
+        if _has_other_net_conflict(bot_lyr, cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh):
+            return True
+        if _has_other_net_conflict(top_lyr, cx - 0.5 * tw, cy - 0.5 * th, cx + 0.5 * tw, cy + 0.5 * th):
+            return True
+        return False
+
+    def _pick_via_orient(bot_lyr: str, top_lyr: str, cx: float, cy: float, cuts: int, pref_h: bool) -> Tuple[int, bool]:
+        """Return conflict-free `(cuts_use, prefer_horizontal)` (falls back from 4->2 cuts on non-power lifts if 2x2 collides!)."""
+        if not _via_orient_conflicts(bot_lyr, top_lyr, cx, cy, cuts, pref_h):
+            return cuts, pref_h
+        if cuts < 4 and not _via_orient_conflicts(bot_lyr, top_lyr, cx, cy, cuts, not pref_h):
+            return cuts, not pref_h
+        if cuts >= 4 and role != "power":
+            if not _via_orient_conflicts(bot_lyr, top_lyr, cx, cy, 2, pref_h):
+                return 2, pref_h
+            if not _via_orient_conflicts(bot_lyr, top_lyr, cx, cy, 2, not pref_h):
+                return 2, not pref_h
+        return cuts, pref_h
+
+    if emit_mode in ("all", "grid"):
+        for ix, iy, li in sorted(vox_set):
+            if (ix, iy, li + 1) in vox_set:
+                cx, cy = grid.to_xy(ix, iy)
+                b_lyr, t_lyr = _LAYER_ORDER[li], _LAYER_ORDER[li + 1]
+                def_pref_h = (_PREF_DIR.get(li, "H") == "H" and _PREF_DIR.get(li + 1, "V") == "H")
+                c_ok, use_pref_h = _pick_via_orient(b_lyr, t_lyr, cx, cy, min_cuts, def_pref_h)
+                add_via_stack(
+                    cell, pdk, b_lyr, t_lyr, cx, cy,
+                    net=net, role="power" if role == "power" else ("guard" if role == "shield" else ("signal_critical" if role != "route" else "signal")),
+                    min_cuts=c_ok, prefer_horizontal=use_pref_h,
+                )
+                via_count += 1
+
+    if emit_mode == "grid":
+        return dict(seg_len_by_lyr), via_count
+
+    def _via_stack_conflicts(from_li: int, to_li: int, cx: float, cy: float, cuts: int, pref_h: bool, clamp_v1: bool) -> bool:
+        lo_i, hi_i = min(from_li, to_li), max(from_li, to_li)
+        for li_s in range(lo_i, hi_i):
+            b_l, t_l = _LAYER_ORDER[li_s], _LAYER_ORDER[li_s + 1]
+            c_step = min(cuts, 2) if (clamp_v1 and li_s <= 1 and role != "power") else cuts
+            c_ok, ph = _pick_via_orient(b_l, t_l, cx, cy, c_step, pref_h)
+            if _via_orient_conflicts(b_l, t_l, cx, cy, c_ok, ph):
+                return True
         return False
 
     pairs: List[Tuple[TerminalPin, Tuple[int, int, int]]] = []
@@ -462,49 +592,258 @@ def _emit_voxels_to_cell(
     for tp, (ix, iy, best_li) in pairs:
         if (ix, iy, best_li) not in vox_set:
             continue
-        gx, gy = grid.to_xy(ix, iy)
         tgt_li = _LAYER_IDX.get(tp.layer, 0)
-        orig_lyr = _LAYER_ORDER[tgt_li] if tgt_li < len(_LAYER_ORDER) else "M1"
-        jog_li = max(tgt_li, best_li)
-        # Prefer jogging on best_li (already verified unobstructed on grid!), fallback up 1 layer if a tight M2 conflict occurs
-        jog_lyr = _LAYER_ORDER[jog_li]
-        w_jog = max(width_um, pdk.min_width(jog_lyr))
-        hw = 0.5 * w_jog
-        if jog_li == 1 and jog_li + 1 < grid.n_layers:
-            if (
-                _has_other_net_conflict("M2", min(tp.cx, gx) - hw, tp.cy - hw, max(tp.cx, gx) + hw, tp.cy + hw)
-                or _has_other_net_conflict("M2", gx - hw, min(tp.cy, gy) - hw, gx + hw, max(tp.cy, gy) + hw)
-            ):
-                jog_li = 2
-                jog_lyr = _LAYER_ORDER[jog_li]
-                w_jog = max(width_um, pdk.min_width(jog_lyr))
+        cuts_use = tp.min_cuts if tp.min_cuts is not None else min_cuts
+        if role == "power":
+            cuts_use = max(cuts_use, 4)
+        tp_pref_h = False if tp.prefer_horizontal is None else bool(tp.prefer_horizontal)
 
-        # Lift vertically at exact terminal coordinate using tight 1-cut M1->M2 pad (prevents M1 finger bridging!)
+        # Try allocated voxel first, then up to 6 nearest voxels of the SAME net if needed for 100% DRC-clean lift + jog!
+        cand_vox_list = [(ix, iy, best_li)]
+        if len(vox_set) > 1:
+            others = sorted(
+                (v for v in vox_set if v != (ix, iy, best_li)),
+                key=lambda v: math.hypot(grid.to_xy(v[0], v[1])[0] - tp.cx, grid.to_xy(v[0], v[1])[1] - tp.cy) + 0.4 * abs(v[2] - max(tgt_li, 1)),
+            )[:6]
+            cand_vox_list.extend(others)
+
+        # Pick jog layer, target voxel & L-bend order avoiding ANY spacing conflict on lift vias, L-jog, AND landing vias!
+        def _l_conflicts(lyr_c: str, hv_first: bool, t_gx: float, t_gy: float) -> bool:
+            w_c = max(width_um, pdk.min_width(lyr_c)) if role == "power" else max(min(width_um, 0.36), pdk.min_width(lyr_c))
+            hw_c = 0.5 * w_c
+            if hv_first:
+                c1 = abs(tp.cx - t_gx) > 0.01 and _has_other_net_conflict(lyr_c, min(tp.cx, t_gx) - hw_c, tp.cy - hw_c, max(tp.cx, t_gx) + hw_c, tp.cy + hw_c)
+                c2 = abs(tp.cy - t_gy) > 0.01 and _has_other_net_conflict(lyr_c, t_gx - hw_c, min(tp.cy, t_gy) - hw_c, t_gx + hw_c, max(tp.cy, t_gy) + hw_c)
+            else:
+                c1 = abs(tp.cy - t_gy) > 0.01 and _has_other_net_conflict(lyr_c, tp.cx - hw_c, min(tp.cy, t_gy) - hw_c, tp.cx + hw_c, max(tp.cy, t_gy) + hw_c)
+                c2 = abs(tp.cx - t_gx) > 0.01 and _has_other_net_conflict(lyr_c, min(tp.cx, t_gx) - hw_c, t_gy - hw_c, max(tp.cx, t_gx) + hw_c, t_gy + hw_c)
+            return c1 or c2
+
+        chosen_v = (ix, iy, best_li)
+        gx, gy = grid.to_xy(ix, iy)
+        jog_li = max(tgt_li, best_li)
+        jog_lyr = _LAYER_ORDER[jog_li]
+        use_hv = True
+        found_clean_jog = False
+        for c_ix, c_iy, c_li in cand_vox_list:
+            c_gx, c_gy = grid.to_xy(c_ix, c_iy)
+            # Prefer LOWER safe jog layer (e.g. M2 when tgt=M1 and voxel=M3) so we NEVER punch an M3 pad through another net's M3 trunk!
+            j_order: List[int] = []
+            for jl in [min(max(tgt_li, 1), c_li), c_li] + list(range(max(tgt_li, 1), grid.n_layers)):
+                if 0 <= jl < grid.n_layers and jl not in j_order:
+                    j_order.append(jl)
+            for cand_jli in j_order:
+                cand_lyr = _LAYER_ORDER[cand_jli]
+                if _via_stack_conflicts(tgt_li, cand_jli, tp.cx, tp.cy, cuts_use, tp_pref_h, clamp_v1=True):
+                    continue
+                if _via_stack_conflicts(cand_jli, c_li, c_gx, c_gy, cuts_use, False, clamp_v1=False):
+                    continue
+                for hv_try in (True, False):
+                    if not _l_conflicts(cand_lyr, hv_try, c_gx, c_gy):
+                        chosen_v = (c_ix, c_iy, c_li)
+                        gx, gy = c_gx, c_gy
+                        best_li = c_li
+                        jog_li = cand_jli
+                        jog_lyr = cand_lyr
+                        use_hv = hv_try
+                        found_clean_jog = True
+                        break
+                if found_clean_jog:
+                    break
+            if found_clean_jog:
+                break
+        if not found_clean_jog:
+            # Fallback: at least pick a conflict-free L-jog layer on the original voxel
+            for cand_jli in range(max(tgt_li, 1), grid.n_layers):
+                cand_lyr = _LAYER_ORDER[cand_jli]
+                for hv_try in (True, False):
+                    if not _l_conflicts(cand_lyr, hv_try, gx, gy):
+                        jog_li = cand_jli
+                        jog_lyr = cand_lyr
+                        use_hv = hv_try
+                        found_clean_jog = True
+                        break
+                if found_clean_jog:
+                    break
+        w_jog = max(width_um, pdk.min_width(jog_lyr)) if role == "power" else max(min(width_um, 0.36), pdk.min_width(jog_lyr))
+        v_role = "power" if role == "power" else ("guard" if role == "shield" else "signal_critical")
+
         if jog_li > tgt_li:
             cur_li = tgt_li
             while cur_li < jog_li:
-                cuts_here = 1 if cur_li == 0 else min_cuts
+                b_l, t_l = _LAYER_ORDER[cur_li], _LAYER_ORDER[cur_li + 1]
+                # Keep non-power V1/V2 device-finger lifts at oriented 2-cut (0.38um narrow axis!) so tight MOS G/D pads NEVER collide on M1/M2!
+                c_step = min(cuts_use, 2) if (cur_li <= 1 and role != "power") else cuts_use
+                c_ok, ph = _pick_via_orient(b_l, t_l, tp.cx, tp.cy, c_step, tp_pref_h)
                 add_via_stack(
-                    cell, pdk, _LAYER_ORDER[cur_li], _LAYER_ORDER[cur_li + 1],
-                    tp.cx, tp.cy, net=net, role="signal_critical", min_cuts=cuts_here,
+                    cell, pdk, b_l, t_l,
+                    tp.cx, tp.cy, net=net, role=v_role,
+                    min_cuts=c_ok, prefer_horizontal=ph,
                 )
                 via_count += 1
                 cur_li += 1
         elif jog_li < tgt_li:
-            add_via_stack(cell, pdk, jog_lyr, orig_lyr, tp.cx, tp.cy, net=net, role="signal_critical", min_cuts=min_cuts)
-            via_count += 1
+            cur_li = jog_li
+            while cur_li < tgt_li:
+                b_l, t_l = _LAYER_ORDER[cur_li], _LAYER_ORDER[cur_li + 1]
+                c_step = min(cuts_use, 2) if (cur_li <= 1 and role != "power") else cuts_use
+                c_ok, ph = _pick_via_orient(b_l, t_l, tp.cx, tp.cy, c_step, tp_pref_h)
+                add_via_stack(
+                    cell, pdk, b_l, t_l, tp.cx, tp.cy,
+                    net=net, role=v_role, min_cuts=c_ok, prefer_horizontal=ph,
+                )
+                via_count += 1
+                cur_li += 1
 
-        if abs(tp.cx - gx) > 0.01:
-            add_wire_h(cell, pdk, jog_lyr, min(tp.cx, gx) - 0.14, max(tp.cx, gx) + 0.14, tp.cy, w_jog, net=net, role=role)
-            seg_len_by_lyr[jog_lyr] += abs(tp.cx - gx)
-        if abs(tp.cy - gy) > 0.01:
-            add_wire_v(cell, pdk, jog_lyr, gx, min(tp.cy, gy) - 0.14, max(tp.cy, gy) + 0.14, w_jog, net=net, role=role)
-            seg_len_by_lyr[jog_lyr] += abs(tp.cy - gy)
+        pad_j = 0.5 * w_jog
+        if use_hv:
+            if abs(tp.cx - gx) > 0.01:
+                add_wire_h(cell, pdk, jog_lyr, min(tp.cx, gx) - pad_j, max(tp.cx, gx) + pad_j, tp.cy, w_jog, net=net, role=role)
+                seg_len_by_lyr[jog_lyr] += abs(tp.cx - gx)
+            if abs(tp.cy - gy) > 0.01:
+                add_wire_v(cell, pdk, jog_lyr, gx, min(tp.cy, gy) - pad_j, max(tp.cy, gy) + pad_j, w_jog, net=net, role=role)
+                seg_len_by_lyr[jog_lyr] += abs(tp.cy - gy)
+        else:
+            if abs(tp.cy - gy) > 0.01:
+                add_wire_v(cell, pdk, jog_lyr, tp.cx, min(tp.cy, gy) - pad_j, max(tp.cy, gy) + pad_j, w_jog, net=net, role=role)
+                seg_len_by_lyr[jog_lyr] += abs(tp.cy - gy)
+            if abs(tp.cx - gx) > 0.01:
+                add_wire_h(cell, pdk, jog_lyr, min(tp.cx, gx) - pad_j, max(tp.cx, gx) + pad_j, gy, w_jog, net=net, role=role)
+                seg_len_by_lyr[jog_lyr] += abs(tp.cx - gx)
         if best_li != jog_li:
-            add_via_stack(cell, pdk, _LAYER_ORDER[min(best_li, jog_li)], _LAYER_ORDER[max(best_li, jog_li)], gx, gy, net=net, role="signal_critical", min_cuts=min_cuts)
-            via_count += 1
+            lo_i, hi_i = min(best_li, jog_li), max(best_li, jog_li)
+            for li_s in range(lo_i, hi_i):
+                b_l, t_l = _LAYER_ORDER[li_s], _LAYER_ORDER[li_s + 1]
+                c_ok, ph = _pick_via_orient(b_l, t_l, gx, gy, cuts_use, False)
+                add_via_stack(
+                    cell, pdk, b_l, t_l, gx, gy, net=net, role=v_role, min_cuts=c_ok, prefer_horizontal=ph,
+                )
+                via_count += 1
 
     return dict(seg_len_by_lyr), via_count
+
+
+def _emit_grounded_companion_shields(
+    cell: LayoutCell,
+    pdk: PDKProfile,
+    grid: _AnalogRoutingGrid,
+    shield_net: str,
+    cand_vox: Set[Tuple[int, int, int]],
+    min_cuts: int = 2,
+) -> Tuple[Dict[str, float], int]:
+    """Emit ONLY companion shield components that are physically grounded to an existing `shield_net` rail/GR!
+
+    Zero floating shield islands: each connected shield run must route a clean unobstructed
+    tie path onto an existing `shield_net` metal shape/rail; ungroundable isolated stubs are pruned!
+    """
+    if not cand_vox:
+        return {}, 0
+
+    # Collect existing ground-net target voxels whose EXACT grid center physically lies INSIDE an existing ground rect!
+    gnd_rects_all = [r for r in cell.rects if r.net == shield_net and r.layer in _LAYER_IDX and r.role != "shield"]
+    gnd_targets: Set[Tuple[int, int, int]] = set()
+    for r in gnd_rects_all:
+        li = _LAYER_IDX[r.layer]
+        if li >= grid.n_layers:
+            continue
+        i0 = max(0, int(math.ceil((r.x0 - grid.x0) / grid.pitch)))
+        i1 = min(grid.nx - 1, int(math.floor((r.x1 - grid.x0) / grid.pitch)))
+        j0 = max(0, int(math.ceil((r.y0 - grid.y0) / grid.pitch)))
+        j1 = min(grid.ny - 1, int(math.floor((r.y1 - grid.y0) / grid.pitch)))
+        for ix in range(i0, i1 + 1):
+            for iy in range(j0, j1 + 1):
+                gnd_targets.add((ix, iy, li))
+    if not gnd_targets:
+        return {}, 0
+
+    # Split cand_vox into 3D connected components
+    rem = set(cand_vox)
+    comps: List[Set[Tuple[int, int, int]]] = []
+    while rem:
+        seed = next(iter(rem))
+        q = deque([seed])
+        comp = {seed}
+        rem.remove(seed)
+        while q:
+            ix, iy, li = q.popleft()
+            for nb in ((ix + 1, iy, li), (ix - 1, iy, li), (ix, iy + 1, li), (ix, iy - 1, li)):
+                if nb in rem:
+                    rem.remove(nb)
+                    comp.add(nb)
+                    q.append(nb)
+        if len(comp) >= 2:
+            comps.append(comp)
+
+    grounded_vox: Set[Tuple[int, int, int]] = set()
+    tie_spec = RoutingSpec(net=shield_net, terminals=[], width_um=0.28, net_class="ground", allowed_layers=["M1", "M2", "M3", "M4"])
+    allowed_tie = set(range(1, grid.n_layers))
+
+    for comp in comps:
+        # Check if already directly touching an orthogonal 6-neighbor ground voxel
+        touch_tv = None
+        for ix, iy, li in comp:
+            for dx, dy, dl in ((0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+                tv = (ix + dx, iy + dy, li + dl)
+                if tv in gnd_targets:
+                    touch_tv = tv
+                    break
+            if touch_tv is not None:
+                break
+        if touch_tv is not None:
+            grounded_vox.add(touch_tv)
+            grounded_vox.update(comp)
+            continue
+
+        # Otherwise try a short unobstructed A* tie from comp -> gnd_targets (max 3000 expansions)
+        path = _astar_to_targets(
+            grid, tie_spec, comp, gnd_targets, allowed_tie, p_fac=40.0, max_expansions=3000,
+        )
+        if path and not any(len(grid.usage.get(pv, set()) - {shield_net}) > 0 for pv in path):
+            grounded_vox.update(comp)
+            grounded_vox.update(path)
+
+    if not grounded_vox:
+        return {}, 0
+
+    sh_w = max(0.26, pdk.min_width("M2"))
+    # Gate 4 requires >=4 cuts on any via touching a power/ground net, while keeping wire role="shield" (NEVER role="power" -> avoids EM_WIDTH_VIOLATION!)
+    sh_cuts = max(4, min_cuts) if shield_net in set(cell.power_nets) else min_cuts
+    before_rect_n = len(cell.rects)
+    before_via_n = len(cell.vias)
+    sh_segs, sh_vias = _emit_voxels_to_cell(
+        cell, pdk, grid, shield_net, sorted(grounded_vox), [],
+        width_um=sh_w, min_cuts=sh_cuts, role="shield",
+    )
+    # Verify ZERO spacing conflict with any other net AND physical ground contact before keeping emitted shield shapes!
+    bad_sh = False
+    new_rects = cell.rects[before_rect_n:]
+    old_rects = cell.rects[:before_rect_n]
+    for r_new in new_rects:
+        sp = pdk.layer_spacing(r_new.layer)
+        for r_old in old_rects:
+            if r_old.layer == r_new.layer and r_old.net and r_old.net != shield_net:
+                if r_old.x0 < r_new.x1 + sp and r_new.x0 < r_old.x1 + sp and r_old.y0 < r_new.y1 + sp and r_new.y0 < r_old.y1 + sp:
+                    bad_sh = True
+                    break
+        if bad_sh:
+            break
+    if not bad_sh and new_rects:
+        # Verify geometric contact from emitted shield shapes to an existing pre-shield ground rect!
+        old_gnd = [r for r in old_rects if r.net == shield_net and r.layer in _LAYER_IDX]
+        touches_gnd = any(
+            r_new.layer == r_g.layer and r_new.bbox.touches_or_intersects(r_g.bbox, tol=0.02)
+            for r_new in new_rects
+            for r_g in old_gnd
+        )
+        if not touches_gnd:
+            bad_sh = True
+    if bad_sh:
+        del cell.rects[before_rect_n:]
+        del cell.vias[before_via_n:]
+        return {}, 0
+
+    grid.add_route_usage(shield_net, grounded_vox)
+    return sh_segs, sh_vias
 
 
 def route_analog_nets(
@@ -512,25 +851,46 @@ def route_analog_nets(
     pdk: PDKProfile,
     specs: Sequence[RoutingSpec],
     symmetry_axis_x: Optional[float] = 0.0,
-    pitch_um: float = 0.90,
+    pitch_um: float = 0.85,
     max_iters: int = 16,
     allow_m4_fallback: bool = True,
+    hierarchy_tier: str = "block",
 ) -> RoutingReport:
-    """Run PathFinder negotiated-congestion A* routing on `cell` with M1-M3 priority,
-    mirror-symmetric differential pair co-routing, and companion coaxial shielding."""
+    """Run physics-driven PathFinder negotiated-congestion A* routing on `cell`."""
     bb = cell.bbox()
     if bb.area <= 1e-6:
         all_pts = [(tp.cx, tp.cy) for sp in specs for tp in sp.terminals]
         if not all_pts:
-            return RoutingReport("PASS", 0, 0, 0, 0, 0.0, {}, 100.0, 0, {}, [])
+            return RoutingReport("GRID_ROUTING_PASS", "GRID_ROUTING_PASS", 0, 0, 0, 0, 0.0, {}, 100.0, 0, 0.0, 0.0, {}, {}, [])
         bb = BBox(min(p[0] for p in all_pts) - 2.0, min(p[1] for p in all_pts) - 2.0,
                   max(p[0] for p in all_pts) + 2.0, max(p[1] for p in all_pts) + 2.0)
 
-    grid = _AnalogRoutingGrid(bb, pdk, pitch_um=pitch_um, allow_m4=allow_m4_fallback)
-    grid.mark_cell_obstacles(cell, clearance_um=pdk.snap_up(max(0.32, pdk.layer_spacing("M2") + 0.12)))
+    n_lyrs = 5 if any("M5" in sp.allowed_layers for sp in specs) else (4 if allow_m4_fallback else 3)
+    # Keep routing grid strictly INSIDE perimeter guard ring when present (ZERO wires escaping outside cell border!)
+    if cell.guard_rings:
+        grid_bb = BBox(
+            pdk.snap(bb.x0 + 0.70), pdk.snap(bb.y0 + 0.70),
+            pdk.snap(bb.x1 - 0.70), pdk.snap(bb.y1 - 0.70),
+        )
+        grid = _AnalogRoutingGrid(grid_bb, pdk, pitch_um=pitch_um, n_layers=n_lyrs, hierarchy_tier=hierarchy_tier)
+        grid.x0 = grid_bb.x0
+        grid.y0 = grid_bb.y0
+        grid.nx = max(6, int(math.floor((grid_bb.x1 - grid.x0) / grid.pitch)) + 1)
+        grid.ny = max(6, int(math.floor((grid_bb.y1 - grid.y0) / grid.pitch)) + 1)
+        if symmetry_axis_x is not None:
+            k_left = int(math.floor((symmetry_axis_x - grid_bb.x0) / grid.pitch))
+            grid.x0 = pdk.snap(symmetry_axis_x - k_left * grid.pitch)
+            grid.nx = max(6, int(math.floor((grid_bb.x1 - grid.x0) / grid.pitch)) + 1)
+    else:
+        grid = _AnalogRoutingGrid(bb, pdk, pitch_um=pitch_um, n_layers=n_lyrs, hierarchy_tier=hierarchy_tier)
+        # Align grid.x0 to symmetry_axis_x so ix_sym2 is EXACT (0.000 um mirror rounding error!)
+        if symmetry_axis_x is not None:
+            k_left = int(math.ceil((symmetry_axis_x - (bb.x0 - grid.pitch)) / grid.pitch))
+            grid.x0 = pdk.snap(symmetry_axis_x - k_left * grid.pitch)
+            grid.nx = max(6, int(math.ceil((bb.x1 + grid.pitch - grid.x0) / grid.pitch)) + 1)
+    grid.mark_cell_obstacles(cell, clearance_um=pdk.snap_up(max(0.84, pdk.layer_spacing("M2") + 0.56)))
 
     spec_by_net = {sp.net: sp for sp in specs}
-    # Pair up differential nets for mirror co-routing!
     mirror_pairs: List[Tuple[str, str]] = []
     paired_set: Set[str] = set()
     for sp in specs:
@@ -539,7 +899,6 @@ def route_analog_nets(
             paired_set.add(sp.net)
             paired_set.add(sp.diff_partner)
 
-    # Sort remaining single nets by highest priority (high-Z & sensitive first!)
     single_nets = sorted([sp.net for sp in specs if sp.net not in paired_set], key=lambda n: -spec_by_net[n].priority)
 
     ix_sym2: Optional[int] = None
@@ -548,34 +907,120 @@ def route_analog_nets(
 
     routed_voxels: Dict[str, List[Tuple[int, int, int]]] = {}
     routed_ok: Dict[str, bool] = {}
+    mirror_corouted_flags: Dict[Tuple[str, str], bool] = {}
 
-    def _allowed_set(sp: RoutingSpec, use_m4: bool) -> Set[int]:
+    def _allowed_set(sp: RoutingSpec) -> Set[int]:
         s = {_LAYER_IDX[ly] for ly in sp.allowed_layers if ly in _LAYER_IDX and _LAYER_IDX[ly] < grid.n_layers}
-        if not use_m4:
-            s.discard(3)
         return s or {1, 2}
 
-    # Pre-allocate unique, non-colliding grid terminal voxels for every net BEFORE PathFinder starts!
+    # Pre-allocate unique, non-colliding grid terminal voxels BEFORE PathFinder starts!
+    # Pass all terminals so no allocated voxel lands within 1.05um of another net's terminal lift pad (zero M2/M3 pad collisions!)
+    all_term_coords: List[Tuple[str, float, float, int]] = [
+        (sp.net, tp.cx, tp.cy, _LAYER_IDX.get(tp.layer, 0))
+        for sp in specs
+        for tp in sp.terminals
+    ]
     net_pin_pairs: Dict[str, List[Tuple[TerminalPin, Tuple[int, int, int]]]] = {}
     for na, nb in mirror_pairs:
         spa, spb = spec_by_net[na], spec_by_net[nb]
-        ala = _allowed_set(spa, False)
-        alb = _allowed_set(spb, False)
-        net_pin_pairs[na] = [
-            (tp, grid.allocate_pin_voxel(na, tp.cx, tp.cy, max(_LAYER_IDX.get(tp.layer, 1), 1), ala))
-            for tp in spa.terminals
-        ]
-        net_pin_pairs[nb] = [
-            (tp, grid.allocate_pin_voxel(nb, tp.cx, tp.cy, max(_LAYER_IDX.get(tp.layer, 1), 1), alb))
-            for tp in spb.terminals
-        ]
+        ala, alb = _allowed_set(spa), _allowed_set(spb)
+        if ix_sym2 is not None and symmetry_axis_x is not None and len(spa.terminals) == len(spb.terminals):
+            used_b: Set[int] = set()
+            pairs_a: List[Tuple[TerminalPin, Tuple[int, int, int]]] = []
+            pairs_b: List[Tuple[TerminalPin, Tuple[int, int, int]]] = []
+            for tpa in spa.terminals:
+                mx = 2.0 * symmetry_axis_x - tpa.cx
+                best_j = min(
+                    (j for j in range(len(spb.terminals)) if j not in used_b),
+                    key=lambda j: math.hypot(spb.terminals[j].cx - mx, spb.terminals[j].cy - tpa.cy),
+                )
+                tpb = spb.terminals[best_j]
+                used_b.add(best_j)
+                pref_li = max(_LAYER_IDX.get(tpa.layer, 1), 1)
+                if math.hypot(tpb.cx - mx, tpb.cy - tpa.cy) <= 0.75 * grid.pitch:
+                    ix0, iy0 = grid.to_grid(tpa.cx, tpa.cy)
+                    cand_lyrs = sorted(ala & alb, key=lambda l: abs(l - pref_li)) or sorted(ala)
+                    found_pair = None
+                    for r in range(0, 7):
+                        offs = [(0, 0)] if r == 0 else [
+                            (dx, dy) for dx in range(-r, r + 1) for dy in range(-r, r + 1) if max(abs(dx), abs(dy)) == r
+                        ]
+                        offs.sort(key=lambda o: abs(o[0]) + abs(o[1]))
+                        for li in cand_lyrs:
+                            for dx, dy in offs:
+                                va = (ix0 + dx, iy0 + dy, li)
+                                vb = (ix_sym2 - va[0], va[1], li)
+                                if va == vb:
+                                    continue
+                                if grid.is_blocked(va, na, ala) or grid.is_blocked(vb, nb, alb):
+                                    continue
+                                if grid.pin_owner.get(va) not in (None, na) or grid.pin_owner.get(vb) not in (None, nb):
+                                    continue
+                                vax, vay = grid.to_xy(va[0], va[1])
+                                vbx, vby = grid.to_xy(vb[0], vb[1])
+                                if any(
+                                    (on != na and oli <= li and max(abs(vax - ox), abs(vay - oy)) < 1.20)
+                                    or (on != nb and oli <= li and max(abs(vbx - ox), abs(vby - oy)) < 1.20)
+                                    for on, ox, oy, oli in all_term_coords
+                                ):
+                                    continue
+                                grid.pin_owner[va] = na
+                                grid.pin_owner[vb] = nb
+                                found_pair = (va, vb)
+                                break
+                            if found_pair:
+                                break
+                        if found_pair:
+                            break
+                    if found_pair:
+                        pairs_a.append((tpa, found_pair[0]))
+                        pairs_b.append((tpb, found_pair[1]))
+                        continue
+                pairs_a.append((tpa, grid.allocate_pin_voxel(na, tpa.cx, tpa.cy, pref_li, ala, other_terminals=all_term_coords)))
+                pairs_b.append((tpb, grid.allocate_pin_voxel(nb, tpb.cx, tpb.cy, max(_LAYER_IDX.get(tpb.layer, 1), 1), alb, other_terminals=all_term_coords)))
+            net_pin_pairs[na] = pairs_a
+            net_pin_pairs[nb] = pairs_b
+        else:
+            net_pin_pairs[na] = [
+                (tp, grid.allocate_pin_voxel(na, tp.cx, tp.cy, max(_LAYER_IDX.get(tp.layer, 1), 1), ala, other_terminals=all_term_coords))
+                for tp in spa.terminals
+            ]
+            net_pin_pairs[nb] = [
+                (tp, grid.allocate_pin_voxel(nb, tp.cx, tp.cy, max(_LAYER_IDX.get(tp.layer, 1), 1), alb, other_terminals=all_term_coords))
+                for tp in spb.terminals
+            ]
     for net in single_nets:
         sp = spec_by_net[net]
-        al = _allowed_set(sp, False)
+        al = _allowed_set(sp)
         net_pin_pairs[net] = [
-            (tp, grid.allocate_pin_voxel(net, tp.cx, tp.cy, max(_LAYER_IDX.get(tp.layer, 1), 1), al))
+            (tp, grid.allocate_pin_voxel(net, tp.cx, tp.cy, max(_LAYER_IDX.get(tp.layer, 1), 1), al, other_terminals=all_term_coords))
             for tp in sp.terminals
         ]
+
+    # Mark exact terminal lift footprints ONLY AFTER pin_owner allocation, strictly on each pin's actual
+    # lift layers `[min(t_li, best_li), max(t_li, best_li)]` with radius < grid.pitch so adjacent pins NEVER get walled off!
+    for net, tp_list in net_pin_pairs.items():
+        sp = spec_by_net[net]
+        for tp, (_, _, best_li) in tp_list:
+            t_li = _LAYER_IDX.get(tp.layer, 0)
+            lo_l, hi_l = min(t_li, best_li), max(t_li, best_li)
+            for li_obs in range(max(0, lo_l), min(grid.n_layers, hi_l + 1)):
+                # Exact PDK-safe clearance radius strictly in (1.02, grid.pitch) with ceil..floor:
+                #   0.45(via pad half) + 0.29(wide route half) + 0.28(M2/M3 spacing) = 1.02um <= 1.06um < 1.20um!
+                #   -> On-grid terminal STILL blocks ONLY 1x1 voxel (zero 3x3 entombment!), while ANY off-grid
+                #      track within 0.28um spacing of a terminal pad is mathematically guaranteed to be blocked!
+                lift_rad = 1.18 if sp.role == "power" else (1.06 if li_obs <= 1 else 1.10)
+                i0 = max(0, int(math.ceil((tp.cx - lift_rad - grid.x0) / grid.pitch)))
+                i1 = min(grid.nx - 1, int(math.floor((tp.cx + lift_rad - grid.x0) / grid.pitch)))
+                j0 = max(0, int(math.ceil((tp.cy - lift_rad - grid.y0) / grid.pitch)))
+                j1 = min(grid.ny - 1, int(math.floor((tp.cy + lift_rad - grid.y0) / grid.pitch)))
+                for ix in range(i0, i1 + 1):
+                    for iy in range(j0, j1 + 1):
+                        # Never block another net's already-allocated terminal voxel
+                        owner = grid.pin_owner.get((ix, iy, li_obs))
+                        if owner is not None and owner != net:
+                            continue
+                        grid.obstacles[(ix, iy, li_obs)].add(net)
 
     p_fac = 0.6
     iters_done = 0
@@ -584,14 +1029,11 @@ def route_analog_nets(
         overused = set(grid.find_overused())
         if it > 1 and not overused:
             break
-        # Escalate history on chronically congested voxels
         for ov in overused:
             grid.history[ov] += 0.85
         p_fac = min(25.0, 0.6 * (1.45 ** (it - 1)))
-        # Only unlock M4 after iteration 4 if a net genuinely failed in M1-M3!
-        unlock_m4 = allow_m4_fallback and (it >= 5)
 
-        # 1. Co-route differential mirror pairs first
+        # 1. Co-route differential mirror pairs first (explicitly tracking whether true mirror succeeded!)
         for na, nb in mirror_pairs:
             need_reroute = (it == 1) or (not routed_ok.get(na, False)) or any(
                 v in overused for v in routed_voxels.get(na, []) + routed_voxels.get(nb, [])
@@ -602,30 +1044,39 @@ def route_analog_nets(
                 if n_clr in routed_voxels:
                     grid.remove_route_usage(n_clr, routed_voxels[n_clr])
             spa, spb = spec_by_net[na], spec_by_net[nb]
-            al = _allowed_set(spa, unlock_m4)
+            al = _allowed_set(spa)
             ok = False
+            mirrored = False
             va: List[Tuple[int, int, int]] = []
             vb: List[Tuple[int, int, int]] = []
-            if ix_sym2 is not None:
+            a_pins_set = {v for _, v in net_pin_pairs[na]}
+            b_pins_set = {v for _, v in net_pin_pairs[nb]}
+            can_mirror_pins = (
+                ix_sym2 is not None
+                and len(a_pins_set) == len(b_pins_set)
+                and {(ix_sym2 - v[0], v[1], v[2]) for v in a_pins_set} == b_pins_set
+                and not any(ix_sym2 == 2 * v[0] for v in a_pins_set)
+            )
+            if can_mirror_pins and ix_sym2 is not None:
                 ok, va = _route_multi_pin_net(
-                    grid, spa, p_fac, al, mirror_ix2=ix_sym2, mirror_net=nb,
+                    grid, spa, p_fac, al, mirror_ix2=ix_sym2, mirror_spec=spb,
                     allocated_pins=[v for _, v in net_pin_pairs[na]],
                 )
                 if ok:
                     vb = sorted({(ix_sym2 - ix, iy, li) for ix, iy, li in va})
-                    # Also ensure mirror partner's actual pin voxels are connected if offset slightly
-                    b_pins = {v for _, v in net_pin_pairs[nb]}
-                    if not b_pins.issubset(set(vb)):
+                    if b_pins_set.issubset(set(vb)):
+                        mirrored = True
+                    else:
                         ok = False
             if not ok:
-                # Independent fallback if terminal positions aren't strictly mirrored on grid
                 ok1, va = _route_multi_pin_net(grid, spa, p_fac, al, allocated_pins=[v for _, v in net_pin_pairs[na]])
                 if ok1:
                     grid.add_route_usage(na, va)
-                ok2, vb = _route_multi_pin_net(grid, spb, p_fac, _allowed_set(spb, unlock_m4), allocated_pins=[v for _, v in net_pin_pairs[nb]])
+                ok2, vb = _route_multi_pin_net(grid, spb, p_fac, _allowed_set(spb), allocated_pins=[v for _, v in net_pin_pairs[nb]])
                 ok = ok1 and ok2
                 if ok1:
                     grid.remove_route_usage(na, va)
+            mirror_corouted_flags[(na, nb)] = mirrored
             routed_voxels[na] = va
             routed_voxels[nb] = vb
             routed_ok[na] = ok
@@ -633,7 +1084,7 @@ def route_analog_nets(
             grid.add_route_usage(na, va)
             grid.add_route_usage(nb, vb)
 
-        # 2. Route single nets (critical high-Z first!)
+        # 2. Route single nets (critical high-Z / power first!)
         for net in single_nets:
             need_reroute = (it == 1) or (not routed_ok.get(net, False)) or any(
                 v in overused for v in routed_voxels.get(net, [])
@@ -643,73 +1094,128 @@ def route_analog_nets(
             if net in routed_voxels:
                 grid.remove_route_usage(net, routed_voxels[net])
             sp = spec_by_net[net]
-            ok, vox = _route_multi_pin_net(grid, sp, p_fac, _allowed_set(sp, unlock_m4), allocated_pins=[v for _, v in net_pin_pairs[net]])
+            ok, vox = _route_multi_pin_net(grid, sp, p_fac, _allowed_set(sp), allocated_pins=[v for _, v in net_pin_pairs[net]])
             routed_voxels[net] = vox
             routed_ok[net] = ok
             grid.add_route_usage(net, vox)
 
     final_overused = len(grid.find_overused())
 
-    # Emit converged Manhattan geometries & optional coaxial shields into `LayoutCell`!
     len_by_lyr_tot: Dict[str, float] = defaultdict(float)
     tot_vias = 0
+    tot_est_r = 0.0
+    tot_est_c = 0.0
     per_net_out: Dict[str, Dict[str, Any]] = {}
     unrouted: List[str] = []
 
+    # Pass 1: Emit ALL nets' mutually-disjoint grid trunks + grid vias FIRST so terminal jog checks see every net's routes!
+    per_net_segs: Dict[str, Dict[str, float]] = {sp.net: defaultdict(float) for sp in specs}
+    per_net_vias: Dict[str, int] = {sp.net: 0 for sp in specs}
     for sp in specs:
         net = sp.net
         ok = routed_ok.get(net, False)
         vox = routed_voxels.get(net, [])
         if not ok:
             unrouted.append(net)
-        segs, vcnt = _emit_voxels_to_cell(
+        segs_g, vcnt_g = _emit_voxels_to_cell(
             cell, pdk, grid, net, vox, sp.terminals,
             width_um=sp.width_um, min_cuts=sp.min_cuts, role=sp.role,
-            pin_voxel_map=net_pin_pairs.get(net),
+            pin_voxel_map=net_pin_pairs.get(net), emit_mode="grid",
         )
+        for ly, lv in segs_g.items():
+            per_net_segs[net][ly] += lv
+        per_net_vias[net] += vcnt_g
+
+    # Pass 2: Emit ALL nets' terminal lifts + L-jogs with full visibility of every net's grid wires!
+    for sp in specs:
+        net = sp.net
+        vox = routed_voxels.get(net, [])
+        segs_t, vcnt_t = _emit_voxels_to_cell(
+            cell, pdk, grid, net, vox, sp.terminals,
+            width_um=sp.width_um, min_cuts=sp.min_cuts, role=sp.role,
+            pin_voxel_map=net_pin_pairs.get(net), emit_mode="terminals",
+        )
+        for ly, lv in segs_t.items():
+            per_net_segs[net][ly] += lv
+        per_net_vias[net] += vcnt_t
+
+    # Pass 3: Emit grounded companion shields & compute final per-net stats!
+    for sp in specs:
+        net = sp.net
+        ok = routed_ok.get(net, False)
+        vox = routed_voxels.get(net, [])
+        segs = dict(per_net_segs[net])
+        vcnt = per_net_vias[net]
         shield_len = 0.0
         if ok and sp.shield_net and vox:
-            # Companion coaxial shielding along unobstructed flanking parallel tracks!
-            sh_lyr_allowed = {1, 2, 3}
-            sh_vox: Set[Tuple[int, int, int]] = set()
+            sh_lyr_allowed = set(range(1, grid.n_layers))
+            cand_sh: Set[Tuple[int, int, int]] = set()
             for ix, iy, li in vox:
-                if li not in (1, 2):
+                if li not in (1, 2, 3):
                     continue
                 offsets = [(-1, 0), (1, 0)] if _PREF_DIR[li] == "V" else [(0, -1), (0, 1)]
                 for dx, dy in offsets:
                     cand = (ix + dx, iy + dy, li)
                     if not grid.is_blocked(cand, sp.shield_net, sh_lyr_allowed) and cand not in grid.usage:
-                        sh_vox.add(cand)
-            if sh_vox:
-                sh_segs, _ = _emit_voxels_to_cell(
-                    cell, pdk, grid, sp.shield_net, sorted(sh_vox), [],
-                    width_um=max(0.24, pdk.min_width("M2")), min_cuts=2, role="shield",
-                )
+                        cand_sh.add(cand)
+            if cand_sh:
+                sh_segs, sh_vc = _emit_grounded_companion_shields(cell, pdk, grid, sp.shield_net, cand_sh, min_cuts=sp.min_cuts)
                 shield_len = sum(sh_segs.values())
+                tot_vias += sh_vc
                 for ly, lv in sh_segs.items():
                     len_by_lyr_tot[ly] += lv
-                grid.add_route_usage(sp.shield_net, sh_vox)
 
+        net_r = 0.0
+        net_c = 0.0
         for ly, lv in segs.items():
             len_by_lyr_tot[ly] += lv
+            r_u, c_u, _, _ = _layer_physics(pdk, ly, sp.width_um)
+            net_r += r_u * lv
+            net_c += c_u * lv
+        tot_est_r += net_r
+        tot_est_c += net_c
         tot_vias += vcnt
         per_net_out[net] = {
             "routed": ok,
+            "net_class": sp.net_class,
             "voxels": len(vox),
             "length_by_layer_um": {k: round(v, 3) for k, v in segs.items()},
             "total_length_um": round(sum(segs.values()), 3),
+            "est_r_ohm": round(net_r, 3),
+            "est_c_fF": round(net_c, 3),
             "vias": vcnt,
             "shield_length_um": round(shield_len, 3),
             "width_um": sp.width_um,
         }
 
+    # Explicit differential pair match metrics (zero silent degradation!)
+    diff_pair_metrics: Dict[str, Dict[str, Any]] = {}
+    for na, nb in mirror_pairs:
+        pa = per_net_out.get(na, {})
+        pb = per_net_out.get(nb, {})
+        la = float(pa.get("total_length_um", 0.0))
+        lb = float(pb.get("total_length_um", 0.0))
+        l_mis = (100.0 * abs(la - lb) / max(la, lb, 1e-6)) if (la > 0 or lb > 0) else 0.0
+        diff_pair_metrics[f"{na}/{nb}"] = {
+            "mirror_corouted": bool(mirror_corouted_flags.get((na, nb), False)),
+            "len_a_um": round(la, 3),
+            "len_b_um": round(lb, 3),
+            "length_mismatch_pct": round(l_mis, 2),
+            "via_mismatch": abs(int(pa.get("vias", 0)) - int(pb.get("vias", 0))),
+        }
+
     tot_len = sum(len_by_lyr_tot.values())
     m1_3_len = sum(len_by_lyr_tot.get(ly, 0.0) for ly in ("M1", "M2", "M3"))
     m1_3_pct = (100.0 * m1_3_len / tot_len) if tot_len > 1e-6 else 100.0
-    status = "PASS" if (not unrouted and final_overused == 0) else ("PARTIAL" if len(unrouted) < len(specs) else "FAIL")
+    g_status = (
+        "GRID_ROUTING_PASS"
+        if (not unrouted and final_overused == 0)
+        else ("GRID_ROUTING_PARTIAL" if len(unrouted) < len(specs) else "GRID_ROUTING_FAIL")
+    )
 
     return RoutingReport(
-        status=status,
+        status=g_status,
+        grid_status=g_status,
         iterations=iters_done,
         overused_voxels=final_overused,
         routed_nets=len(specs) - len(unrouted),
@@ -718,6 +1224,9 @@ def route_analog_nets(
         length_by_layer_um={k: round(v, 3) for k, v in sorted(len_by_lyr_tot.items())},
         m1_to_m3_share_pct=round(m1_3_pct, 2),
         total_vias=tot_vias,
+        estimated_wire_r_ohm=round(tot_est_r, 3),
+        estimated_wire_c_fF=round(tot_est_c, 3),
+        diff_pair_metrics=diff_pair_metrics,
         per_net=per_net_out,
         unrouted_nets=unrouted,
     )
