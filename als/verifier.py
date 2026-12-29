@@ -72,6 +72,8 @@ class SignoffReport:
     artifact_hashes: Dict[str, str] = field(default_factory=dict)
     visual_artifacts: Dict[str, str] = field(default_factory=dict)
     review_signoff: Dict[str, Any] = field(default_factory=dict)
+    quality_score: float = 0.0
+    quality_breakdown: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -81,6 +83,8 @@ class SignoffReport:
             "verification_level": self.verification_level,
             "overall_status": self.overall_status,
             "beyond_drc_score": self.beyond_drc_score,
+            "quality_score": self.quality_score,
+            "quality_breakdown": self.quality_breakdown,
             "gates": {k: asdict(v) for k, v in self.gates.items()},
             "external_signoff": self.external_signoff,
             "artifact_hashes": self.artifact_hashes,
@@ -105,9 +109,19 @@ class SignoffReport:
         if self.artifact_hashes.get("preview_sha256"):
             lines.append(f"- **Preview SHA-256**: `{self.artifact_hashes['preview_sha256']}`")
         lines.append(f"- **Verification Level**: **`{self.verification_level}`**")
-        lines.append(f"- **Internal Physical Risk Score (7-Item Pre-Screen)**: **{self.beyond_drc_score:.1f} / 100**")
+        lines.append(f"- **Internal Engineering Quality Score (7-Dim Continuous)**: **{self.quality_score:.1f} / 100** *(Internal Risk Pre-Screen binary pass: {self.beyond_drc_score:.1f}/100)*")
         lines.append("")
-        lines.append("> **Verification Level Legend**: `FAIL` < `INTERNAL_CHECK_PASS` (internal geometry/connectivity/risk screening only) < `PHYSICAL_VERIFICATION_PASS` (external Foundry DRC + LVS verified) < `TAPEOUT_READY` (all foundry signoff, PEX post-sim, and human review closed).")
+        lines.append("> **Verification Level Legend**: `FAIL` < `INTERNAL_CHECK_PASS` (internal geometry/connectivity/risk screening only) < `PHYSICAL_VERIFICATION_PASS` (external Foundry DRC + LVS verified) < `TAPEOUT_READY` (all foundry signoff, PEX post-sim, and human review closed). Hard pass/fail verification gates are strictly separated from the continuous 7-dimension engineering quality score.")
+        if self.quality_breakdown:
+            lines.append("")
+            lines.append("## 0. Continuous 7-Dimension Analog Quality Breakdown")
+            lines.append("")
+            lines.append("| Dimension | Score / Max | Weight | Diagnostic Summary |")
+            lines.append("|---|---:|---:|---|")
+            for dim_k, dim_v in self.quality_breakdown.items():
+                lines.append(
+                    f"| `{dim_k}` | **{dim_v['score']:.1f} / {dim_v['max_score']:.0f}** | {dim_v['weight_pct']:.0f}% | {dim_v['detail']} |"
+                )
         lines.append("")
         lines.append("## 1. Internal 6-Gate Pre-Signoff Summary")
         lines.append("")
@@ -2395,6 +2409,370 @@ def _validate_review_evidence(
     return True, "ok"
 
 
+def _compute_engineering_quality_score(
+    cell: LayoutCell,
+    pdk: PDKProfile,
+    gates: Dict[str, GateResult],
+    external_signoff: Dict[str, str],
+) -> Tuple[float, Dict[str, Dict[str, Any]]]:
+    """Compute a continuous, discriminative 7-dimension analog layout engineering quality score (0-100).
+
+    Hard verification gates (DRC/LVS/CDL equivalence/Foundry signoff) remain strict binary pass/fail
+    gates; this score differentiates engineering quality even among INTERNAL_CHECK_PASS layouts so
+    suboptimal routing, skinny aspect ratios, asymmetric coupling, or excessive M4 climbs NEVER get 100/100!
+
+    Weights:
+      1. Critical Net Parasitic Control        : 25%
+      2. Matching & Diff Parasitic Consistency : 20%
+      3. Sensitive Net Isolation & Coupling    : 15%
+      4. Routing Quality & Complexity          : 15%
+      5. Power & Substrate Integrity           : 10%
+      6. Area & Density Efficiency             : 10%
+      7. Engineering Polish & Port Ergonomics  :  5%
+    """
+    import re
+    g1 = gates["gate1_drc"]
+    g2 = gates["gate2_lvs_lite"]
+    g3 = gates["gate3_density"]
+    g4 = gates["gate4_beyond_drc"]
+    g5 = gates["gate5_parasitics"]
+    supply_set = set(cell.power_nets)
+    dev_map = {d.name: d for d in cell.devices}
+    active_devs = [d for d in cell.devices if not d.is_dummy]
+
+    # ------------------------------------------------------------------
+    # 1. Critical Net Parasitic Control (25 pts)
+    # ------------------------------------------------------------------
+    max_p1 = 25.0
+    p1 = max_p1
+    net_ests = [ne for ne in g5.metrics.get("net_estimates", []) if ne["net"] not in supply_set]
+    bmap = {nb.net: nb for nb in cell.net_budgets}
+    crit_m4_fracs: List[float] = []
+    if net_ests:
+        util_vals: List[float] = []
+        len_vals: List[float] = []
+        for ne in net_ests:
+            nb = bmap.get(ne["net"])
+            if nb:
+                u_c = (float(ne["c_total_fF"]) / max(float(nb.max_c_total_fF), 1e-6)) if nb.max_c_total_fF is not None else 0.0
+                u_r = (float(ne["r_ohm"]) / max(float(nb.max_r_ohm), 1e-6)) if nb.max_r_ohm is not None else 0.0
+                if nb.max_c_total_fF is not None or nb.max_r_ohm is not None:
+                    util_vals.append(max(u_c, u_r))
+            len_vals.append(float(ne["length_um"]))
+            # Inspect actual M4+ share on this critical net
+            n_rects = [r for r in cell.rects if r.net == ne["net"] and r.layer in ROUTING_METAL_LAYERS and r.role == "route"]
+            if n_rects:
+                tot_l = sum(r.max_dim for r in n_rects)
+                hi_l = sum(r.max_dim for r in n_rects if r.layer in ("M4", "M5", "M6"))
+                if tot_l > 2.0:
+                    crit_m4_fracs.append(hi_l / tot_l)
+        worst_u = max(util_vals) if util_vals else 0.0
+        avg_u = (sum(util_vals) / len(util_vals)) if util_vals else 0.0
+        avg_len = (sum(len_vals) / len(len_vals)) if len_vals else 0.0
+        max_len = max(len_vals) if len_vals else 0.0
+        # Smooth deduction for budget utilization above 30% headroom
+        p1 -= min(10.0, max(0.0, worst_u - 0.30) * 14.0)
+        p1 -= min(4.0, max(0.0, avg_u - 0.25) * 8.0)
+        # Smooth deduction for long critical wires
+        p1 -= min(5.0, max(0.0, avg_len - 22.0) * 0.12 + max(0.0, max_len - 50.0) * 0.06)
+        # Smooth deduction for M4+ climbs on critical nets
+        avg_cm4 = (sum(crit_m4_fracs) / len(crit_m4_fracs)) if crit_m4_fracs else 0.0
+        p1 -= min(5.0, max(0.0, avg_cm4 - 0.15) * 12.0)
+        p1 -= min(8.0, 4.0 * len(g5.violations))
+        d1 = f"nets={len(net_ests)}, worst_util={worst_u*100:.0f}%, avg_L={avg_len:.1f}um, crit_M4={avg_cm4*100:.0f}%"
+    else:
+        if len(active_devs) >= 4:
+            p1 = 17.5
+            d1 = "no explicit critical net budgets declared (capped at 17.5/25)"
+        else:
+            p1 = 22.5
+            d1 = "small cell without explicit net budgets"
+    p1 = round(max(0.0, min(max_p1, p1)), 2)
+
+    # ------------------------------------------------------------------
+    # 2. Matching & Differential Parasitic Consistency (20 pts)
+    # ------------------------------------------------------------------
+    max_p2 = 20.0
+    p2 = max_p2
+    max_cent_err = 0.0
+    for mg in cell.matching_groups:
+        cxs, cys = [], []
+        for mname, dnames in mg.members.items():
+            insts = [dev_map[dn] for dn in dnames if dn in dev_map]
+            if insts:
+                cxs.append(sum(d.cx for d in insts) / len(insts))
+                cys.append(sum(d.cy for d in insts) / len(insts))
+        if len(cxs) >= 2:
+            max_cent_err = max(max_cent_err, max(cxs) - min(cxs), max(cys) - min(cys))
+    p2 -= min(6.0, max(0.0, max_cent_err - 0.05) * 10.0)
+
+    worst_dl, worst_dc, worst_dvia = 0.0, 0.0, 0
+    for dp in cell.diff_pairs:
+        ep = _estimate_net_rc(cell, pdk, dp.net_p)
+        en = _estimate_net_rc(cell, pdk, dp.net_n)
+        dl = 100.0 * abs(ep["length_um"] - en["length_um"]) / max(ep["length_um"], en["length_um"], 1e-6)
+        dc = 100.0 * abs(ep["c_total_fF"] - en["c_total_fF"]) / max(ep["c_total_fF"], en["c_total_fF"], 1e-6)
+        dv = abs(ep["via_cuts"] - en["via_cuts"])
+        worst_dl = max(worst_dl, dl)
+        worst_dc = max(worst_dc, dc)
+        worst_dvia = max(worst_dvia, dv)
+    p2 -= min(6.0, max(0.0, worst_dl - 1.0) * 0.45 + max(0.0, worst_dc - 1.5) * 0.45 + 1.5 * worst_dvia)
+
+    # Upper-metal (M2-M6) coverage symmetry over matched members
+    up_rects = [r for r in cell.rects if r.layer in ("M2", "M3", "M4", "M5", "M6")]
+    worst_cov_spread = 0.0
+    for mg in cell.matching_groups:
+        if len(mg.members) < 2:
+            continue
+        covs = []
+        for mname, dnames in mg.members.items():
+            insts = [dev_map[dn] for dn in dnames if dn in dev_map and not dev_map[dn].is_dummy]
+            tot_a = sum(d.bbox.area for d in insts)
+            if tot_a <= 1e-6:
+                continue
+            ov_a = sum(d.bbox.overlap_area(r.bbox) for d in insts for r in up_rects)
+            covs.append(min(100.0, 100.0 * ov_a / tot_a))
+        if len(covs) >= 2:
+            worst_cov_spread = max(worst_cov_spread, max(covs) - min(covs))
+    p2 -= min(5.0, max(0.0, worst_cov_spread - 5.0) * 0.25)
+
+    match_viols = [
+        v for v in g4.violations
+        if any(k in v.code for k in ("MATCH", "CENTROID", "DUMMY", "WPE", "DIFF_", "LOD", "DIFFUSION_BREAK"))
+    ]
+    p2 -= min(10.0, 4.0 * len(match_viols))
+    if len(active_devs) >= 4 and not cell.matching_groups and not cell.diff_pairs:
+        p2 = min(p2, 13.0)
+    p2 = round(max(0.0, min(max_p2, p2)), 2)
+    d2 = f"cent_err={max_cent_err:.2f}um, diff_dL={worst_dl:.1f}%, diff_dC={worst_dc:.1f}%, up_cov_spread={worst_cov_spread:.1f}%"
+
+    # ------------------------------------------------------------------
+    # 3. Sensitive Net Isolation & Coupling (15 pts)
+    # ------------------------------------------------------------------
+    max_p3 = 15.0
+    p3 = max_p3
+    clk_pat = re.compile(r"(?:^|_)(?:CLK|PHI\d*|RST|CK|LO[IQPN]?)(?:$|_)", re.I)
+    pin_by_name = {pn.name: pn for pn in cell.pins}
+    clk_agg_nets = set()
+    out_agg_nets = set()
+    diff_in_victims = set()
+    all_victims = set()
+    for pn in cell.pins:
+        if clk_pat.search(pn.name):
+            clk_agg_nets.add(pn.name)
+        elif pn.direction == "output":
+            if not any(pn.name in (dp.net_p, dp.net_n) for dp in cell.diff_pairs):
+                out_agg_nets.add(pn.name)
+    for nb in cell.net_budgets:
+        if nb.role == "DIFF":
+            diff_in_victims.add(nb.net)
+            all_victims.add(nb.net)
+        elif nb.role in ("HIGH_Z", "REGEN"):
+            all_victims.add(nb.net)
+        elif nb.role == "OUTPUT":
+            if not any(nb.net in (dp.net_p, dp.net_n) for dp in cell.diff_pairs):
+                out_agg_nets.add(nb.net)
+    for dp in cell.diff_pairs:
+        all_victims.add(dp.net_p)
+        all_victims.add(dp.net_n)
+        if not any(pin_by_name.get(n) and pin_by_name[n].direction == "output" for n in (dp.net_p, dp.net_n)):
+            diff_in_victims.add(dp.net_p)
+            diff_in_victims.add(dp.net_n)
+
+    net_metal_bbs: Dict[str, List[BBox]] = {}
+    for r in cell.rects:
+        if r.net and r.layer in ("M1", "M2", "M3", "M4", "M5"):
+            net_metal_bbs.setdefault(r.net, []).append(r.bbox)
+
+    min_av_gap = 99.0
+    max_av_asym = 0.0
+    for an, vic_pool in [(n, all_victims) for n in clk_agg_nets] + [(n, diff_in_victims) for n in out_agg_nets]:
+        ra = net_metal_bbs.get(an, [])
+        if not ra:
+            continue
+        for vn in vic_pool:
+            if vn == an:
+                continue
+            rv = net_metal_bbs.get(vn, [])
+            if rv:
+                min_av_gap = min(min_av_gap, min(a.gap_to(b) for a in ra for b in rv))
+        # Check differential coupling asymmetry: |gap(agg, P) - gap(agg, N)| on pin AND metal!
+        for dp in cell.diff_pairs:
+            if an in (dp.net_p, dp.net_n):
+                continue
+            rp = net_metal_bbs.get(dp.net_p, [])
+            rn = net_metal_bbs.get(dp.net_n, [])
+            if rp and rn:
+                gp = min(a.gap_to(b) for a in ra for b in rp)
+                gn = min(a.gap_to(b) for a in ra for b in rn)
+                if min(gp, gn) < 12.0:
+                    max_av_asym = max(max_av_asym, abs(gp - gn))
+            if an in pin_by_name and dp.net_p in pin_by_name and dp.net_n in pin_by_name:
+                pa, pp, pn_o = pin_by_name[an], pin_by_name[dp.net_p], pin_by_name[dp.net_n]
+                dp_dist = math.hypot(pa.cx - pp.cx, pa.cy - pp.cy)
+                dn_dist = math.hypot(pa.cx - pn_o.cx, pa.cy - pn_o.cy)
+                if min(dp_dist, dn_dist) < 18.0:
+                    max_av_asym = max(max_av_asym, abs(dp_dist - dn_dist))
+
+    if min_av_gap < 3.5:
+        p3 -= min(5.0, (3.5 - min_av_gap) * 1.8)
+    if max_av_asym > 1.5:
+        p3 -= min(5.0, (max_av_asym - 1.5) * 0.65)
+
+    # Non-owned M3/M4 overflight over matched passive arrays (resistor / BJT / MIM)
+    passive_devs = [d for d in active_devs if d.kind in ("resistor", "bjt", "mim_cap")]
+    overflight_ratio = 0.0
+    if passive_devs:
+        p_area = sum(d.bbox.area for d in passive_devs)
+        ov_area = 0.0
+        hi_route = [r for r in cell.rects if r.layer in ("M3", "M4") and r.role == "route" and r.net not in supply_set]
+        for d in passive_devs:
+            d_nets = set(d.nets.values())
+            for r in hi_route:
+                if r.net not in d_nets:
+                    ov_area += d.bbox.overlap_area(r.bbox)
+        overflight_ratio = 100.0 * ov_area / max(p_area, 1e-6)
+        p3 -= min(4.0, max(0.0, overflight_ratio - 3.0) * 0.35)
+
+    # Local BJT guard-ring check
+    bjt_devs = [d for d in active_devs if d.kind == "bjt"]
+    has_local_bjt_gr = True
+    if bjt_devs:
+        bjt_bb = BBox(min(d.x0 for d in bjt_devs), min(d.y0 for d in bjt_devs), max(d.x1 for d in bjt_devs), max(d.y1 for d in bjt_devs))
+        cell_bb_full = cell.bbox()
+        has_local_bjt_gr = any(
+            (gr.outer_bbox[2] - gr.outer_bbox[0]) < 0.85 * cell_bb_full.width
+            and gr.outer_bbox[0] <= bjt_bb.x0 + 0.5 and gr.outer_bbox[2] >= bjt_bb.x1 - 0.5
+            and gr.outer_bbox[1] <= bjt_bb.y0 + 0.5 and gr.outer_bbox[3] >= bjt_bb.y1 - 0.5
+            for gr in cell.guard_rings
+        )
+        if not has_local_bjt_gr:
+            p3 -= 3.5
+
+    p3 = round(max(0.0, min(max_p3, p3)), 2)
+    d3 = f"av_gap={min_av_gap if min_av_gap < 90 else -1:.1f}um, av_asym={max_av_asym:.1f}um, passive_ov={overflight_ratio:.1f}%, bjt_lgr={has_local_bjt_gr}"
+
+    # ------------------------------------------------------------------
+    # 4. Routing Quality & Complexity (15 pts)
+    # ------------------------------------------------------------------
+    max_p4 = 15.0
+    p4 = max_p4
+    sig_routes = [r for r in cell.rects if r.role in ("route", "diff") and r.layer in ROUTING_METAL_LAYERS and r.net not in supply_set]
+    sig_tot_len = sum(r.max_dim for r in sig_routes)
+    sig_m4p_len = sum(r.max_dim for r in sig_routes if r.layer in ("M4", "M5", "M6"))
+    m4p_pct = (100.0 * sig_m4p_len / sig_tot_len) if sig_tot_len > 1e-6 else 0.0
+    p4 -= min(6.5, max(0.0, m4p_pct - 12.0) * 0.22)
+
+    sig_vias = [v for v in cell.vias if v.net and v.net not in supply_set and v.via_type not in ("LICON", "MCON")]
+    n_sig_nets = max(1, len({r.net for r in sig_routes if r.net}))
+    vias_per_net = len(sig_vias) / float(n_sig_nets)
+    p4 -= min(4.0, max(0.0, vias_per_net - 4.5) * 0.70)
+
+    # Check if any signal route escapes outside the outermost guard ring
+    escaped_routes = 0
+    if cell.guard_rings:
+        gr_x0 = min(g.outer_bbox[0] for g in cell.guard_rings)
+        gr_y0 = min(g.outer_bbox[1] for g in cell.guard_rings)
+        gr_x1 = max(g.outer_bbox[2] for g in cell.guard_rings)
+        gr_y1 = max(g.outer_bbox[3] for g in cell.guard_rings)
+        for r in sig_routes:
+            if r.x0 < gr_x0 - 0.05 or r.x1 > gr_x1 + 0.05 or r.y0 < gr_y0 - 0.05 or r.y1 > gr_y1 + 0.05:
+                escaped_routes += 1
+        p4 -= min(5.0, 2.5 * escaped_routes)
+
+    p4 = round(max(0.0, min(max_p4, p4)), 2)
+    d4 = f"sig_M4+={m4p_pct:.1f}%, vias/net={vias_per_net:.1f}, escaped={escaped_routes}"
+
+    # ------------------------------------------------------------------
+    # 5. Power & Substrate Integrity (10 pts)
+    # ------------------------------------------------------------------
+    max_p5 = 10.0
+    p5 = max_p5
+    e2m = g4.metrics.get("engine2_resistive", {})
+    worst_ir = float(e2m.get("worst_ir_drop_mV", 0.0))
+    worst_em = float(e2m.get("worst_seg_em_ratio", 0.0))
+    cur_src = str(e2m.get("current_source", "ESTIMATED"))
+    worst_tap = float(g2.metrics.get("worst_tap_dist_um", 0.0))
+    p5 -= min(4.0, max(0.0, worst_ir - 1.0) * 0.80)
+    p5 -= min(3.0, max(0.0, worst_em - 0.40) * 5.0)
+    p5 -= min(3.0, max(0.0, worst_tap - 10.0) * 0.30)
+    # Unverified estimated currents cap power confidence at 8.5/10 so estimated runs never claim 10/10!
+    if cur_src not in ("DC_OP_VERIFIED", "TRANSIENT_VERIFIED"):
+        p5 = min(p5, 8.5)
+    p5 = round(max(0.0, min(max_p5, p5)), 2)
+    d5 = f"IR={worst_ir:.2f}mV, EM={worst_em*100:.0f}%, tap={worst_tap:.1f}um, cur={cur_src}"
+
+    # ------------------------------------------------------------------
+    # 6. Area & Density Efficiency (10 pts — uses TRUE Device Footprint, NOT halo EffOcc!)
+    # ------------------------------------------------------------------
+    max_p6 = 10.0
+    g3m = g3.metrics
+    dev_fp = float(g3m.get("device_footprint_ratio_pct", 0.0))
+    dev_void = float(g3m.get("device_only_void_ratio", g3m.get("largest_void_ratio", 0.0))) * 100.0
+    ar_val = float(g3m.get("aspect_ratio", 1.0))
+    # True Device Footprint (4.5 pts): 62%+ -> 4.5, 39% -> 1.3
+    fp_pts = max(0.0, min(4.5, 4.5 * (dev_fp - 28.0) / 34.0))
+    # Device-Only Void (3.0 pts): <=5% -> 3.0, 20%+ -> 0.0
+    void_pts = max(0.0, min(3.0, 3.0 * (20.0 - dev_void) / 15.0))
+    # Aspect Ratio (2.5 pts): <=1.35 -> 2.5, 1.80 -> 0.9, >=2.2 -> 0.0
+    ar_eff = max(ar_val, 1.0 / max(ar_val, 1e-6))
+    ar_pts = max(0.0, min(2.5, 2.5 * (2.20 - ar_eff) / 0.85))
+    p6 = round(max(0.0, min(max_p6, fp_pts + void_pts + ar_pts)), 2)
+    d6 = f"DevFP={dev_fp:.1f}%, DevVoid={dev_void:.1f}%, AR={ar_eff:.2f}:1"
+
+    # ------------------------------------------------------------------
+    # 7. Engineering Polish & Port Ergonomics (5 pts)
+    # ------------------------------------------------------------------
+    max_p7 = 5.0
+    p7 = max_p7
+    # Check differential port Y/X mirror symmetry
+    max_port_y_skew = 0.0
+    for dp in cell.diff_pairs:
+        if dp.net_p in pin_by_name and dp.net_n in pin_by_name:
+            pp, pn_o = pin_by_name[dp.net_p], pin_by_name[dp.net_n]
+            if abs(pp.cx - pn_o.cx) > 3.0:
+                # L/R mirrored ports MUST share identical Y!
+                max_port_y_skew = max(max_port_y_skew, abs(pp.cy - pn_o.cy))
+    p7 -= min(2.5, max(0.0, max_port_y_skew - 0.25) * 0.80)
+
+    # Check clock port centerline alignment when symmetry axis exists
+    clk_off_axis = 0.0
+    if cell.symmetry_axis_x is not None:
+        for pn in cell.pins:
+            if clk_pat.search(pn.name):
+                clk_off_axis = max(clk_off_axis, abs(pn.cx - cell.symmetry_axis_x))
+    p7 -= min(2.0, max(0.0, clk_off_axis - 2.0) * 0.25)
+
+    p7 = round(max(0.0, min(max_p7, p7)), 2)
+    d7 = f"diff_pin_dY={max_port_y_skew:.2f}um, clk_axis_err={clk_off_axis:.1f}um"
+
+    breakdown = {
+        "1_critical_net_parasitics": {"score": p1, "max_score": max_p1, "weight_pct": 25.0, "detail": d1},
+        "2_matching_and_diff_symmetry": {"score": p2, "max_score": max_p2, "weight_pct": 20.0, "detail": d2},
+        "3_isolation_and_coupling": {
+            "score": p3,
+            "max_score": max_p3,
+            "weight_pct": 15.0,
+            "detail": d3,
+            "metrics": {
+                "av_min_gap_um": round(min_av_gap, 2) if min_av_gap < 90 else -1.0,
+                "av_asym_um": round(max_av_asym, 2),
+                "passive_overflight_pct": round(overflight_ratio, 2),
+                "bjt_has_local_guard_ring": bool(has_local_bjt_gr),
+            },
+        },
+        "4_routing_quality_and_complexity": {"score": p4, "max_score": max_p4, "weight_pct": 15.0, "detail": d4},
+        "5_power_and_substrate_integrity": {"score": p5, "max_score": max_p5, "weight_pct": 10.0, "detail": d5},
+        "6_area_and_density_efficiency": {"score": p6, "max_score": max_p6, "weight_pct": 10.0, "detail": d6},
+        "7_engineering_polish_and_ports": {"score": p7, "max_score": max_p7, "weight_pct": 5.0, "detail": d7},
+    }
+    total_q = round(sum(v["score"] for v in breakdown.values()), 1)
+    # Any hard DRC or LVS-Lite failure caps total quality score below 50
+    if g1.status == "FAIL" or g2.status == "FAIL":
+        total_q = min(total_q, 49.0)
+    return total_q, breakdown
+
+
 def verify_layout(
     cell: LayoutCell,
     pdk: PDKProfile,
@@ -2683,6 +3061,8 @@ def verify_layout(
     else:
         level = "INTERNAL_CHECK_PASS"
 
+    q_score, q_breakdown = _compute_engineering_quality_score(cell, pdk, gates, ext)
+
     return SignoffReport(
         cell_name=cell.name,
         pdk_name=pdk.name,
@@ -2695,6 +3075,8 @@ def verify_layout(
         artifact_hashes=hashes,
         visual_artifacts={"preview": visual_preview_path} if visual_preview_path else {},
         review_signoff=review,
+        quality_score=q_score,
+        quality_breakdown=q_breakdown,
     )
 
 

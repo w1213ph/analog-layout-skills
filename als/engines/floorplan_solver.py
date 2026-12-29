@@ -156,12 +156,12 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
         has_odd_mirror_branch = (len(blk.ratios) >= 2 and any(v % 2 == 1 for v in blk.ratios.values()))
         if is_2d_quad:
             cand_rows = [2]
-        elif blk.block_type in ("current_mirror", "active_load") and len(blk.ratios) >= 2 and (has_odd_mirror_branch or n_active <= 10):
-            cand_rows = [1] if has_odd_mirror_branch else ([1, 2] if n_active % 2 == 0 and n_active >= 4 else [1])
+        elif blk.block_type in ("current_mirror", "active_load", "switch_bank", "cross_coupled") and len(blk.ratios) >= 2 and (has_odd_mirror_branch or n_active <= 10):
+            cand_rows = [1] if (has_odd_mirror_branch or blk.block_type in ("cross_coupled", "switch_bank")) else ([1, 2] if n_active % 2 == 0 and n_active >= 4 else [1])
         else:
             cand_rows = [1]
             if n_active >= 4 and n_active % 2 == 0:
-                cand_rows = [2, 1] if blk.matching_policy == "2D_COMMON_CENTROID" else [1, 2]
+                cand_rows = [1, 2]
             if n_active >= 6 and n_active % 3 == 0:
                 cand_rows.append(3)
 
@@ -170,7 +170,8 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
         sd_w = float(dspec_m["sd_width_um"])
         imp_e = float(dspec_m["imp_enc_um"])
         uw, uh = mos_unit_footprint(pdk, blk.flavor, fw, l_um, nf)
-        can_share_est = blk.sd_sharing and nf >= 2 and (nf % 2 == 0) and blk.matching_policy != "PAIRED_ZERO_LOD_ABBA"
+        abut_pitch_ok = (blk.block_type != "switch_bank") or (nf * (l_um + sd_w) >= 2.20)
+        can_share_est = blk.sd_sharing and abut_pitch_ok and nf >= 2 and (nf % 2 == 0) and blk.matching_policy != "PAIRED_ZERO_LOD_ABBA"
         row_gap = 2.60 if is_2d_quad else 1.50
         tap_pad = 1.65 if blk.flavor == "pmos" else 1.20
         extra_dums = 2 if (blk.block_type == "current_mirror" and n_active >= 8 and blk.requires_dummies) else 0
@@ -238,6 +239,8 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
         uh = float(blk.unit_params.get("unit_h_um", 7.2))
         n_tot = max(1, int(blk.unit_params.get("total_units", len(blk.devices))))
         pitch = 0.70
+        # Reserve explicit margin for local P-Sub isolation guard ring (>=0.90um width) around BJT array when requested!
+        lgr_pad = 2.90 if blk.local_guard_ring else 0.0
         # General exact-factorization grid search (works for 1:4, 1:8, 1:16, 1:2:6, etc. — zero 3x3 hardcoding!)
         exact_pairs = [(r, n_tot // r) for r in range(1, n_tot + 1) if n_tot % r == 0 and (n_tot // r) <= 8 and r <= 8]
         cand_rc = exact_pairs if exact_pairs else [
@@ -248,8 +251,8 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
         # Prefer compact aspect ratios closest to square (where symmetric common-centroid is natural)
         cand_rc.sort(key=lambda rc: (abs(rc[0] - rc[1]), rc[0] * rc[1] - n_tot))
         for r, c in cand_rc:
-            w = pdk.snap_up(c * uw + (c - 1) * pitch + 0.40)
-            h = pdk.snap_up(r * uh + (r - 1) * pitch + 0.40)
+            w = pdk.snap_up(c * uw + (c - 1) * pitch + 0.40 + lgr_pad)
+            h = pdk.snap_up(r * uh + (r - 1) * pitch + 0.40 + lgr_pad)
             _add(f"bjt_{r}x{c}", w, h, r, c, "R0", uw, uh)
 
     else:
@@ -305,11 +308,17 @@ def _evaluate_candidate(
     topo: TopologyAnalysis,
     pdk: PDKProfile,
     sym_axis_x: float = 0.0,
+    routing_feedback: Optional[Dict[str, Any]] = None,
 ) -> FloorplanCandidate:
-    """Compute comprehensive physical + electrical quality score (no hardcoding!)."""
+    """Compute comprehensive physical + electrical quality score (mechanism-aware, zero hardcoding!)."""
     if not placed:
         empty = BBox(0.0, 0.0, 1.0, 1.0)
         return FloorplanCandidate(name, family, [], empty, empty, sym_axis_x, {}, 1e9)
+
+    fb = routing_feedback or {}
+    net_wt_mult: Dict[str, float] = fb.get("net_weight_multipliers", {})
+    pair_boost: Dict[Tuple[str, str], float] = fb.get("block_pair_boost", {})
+    blk_meta = {b.block_id: b for b in topo.blocks}
 
     cx0 = min(pb.x0 for pb in placed)
     cy0 = min(pb.y0 for pb in placed)
@@ -332,15 +341,15 @@ def _evaluate_candidate(
     dev_fp_ratio = min(1.0, block_area_sum / max(core_bb.area, 1e-6))
     void_frac = _compute_device_only_void_ratio(placed, core_bb)
     ar = outer_bb.width / max(outer_bb.height, 1e-6)
-    # Mild deadband aspect-ratio penalty inside healthy analog [0.68, 1.48] + gentle preference for compact square layouts
-    if ar < 0.68:
-        ar_penalty = (math.log(ar / 0.68)) ** 2
-    elif ar > 1.48:
-        ar_penalty = (math.log(ar / 1.48)) ** 2
+    # Mild deadband aspect-ratio penalty inside healthy analog [0.70, 1.45] + gentle preference for compact square layouts
+    if ar < 0.70:
+        ar_penalty = (math.log(ar / 0.70)) ** 2
+    elif ar > 1.45:
+        ar_penalty = (math.log(ar / 1.45)) ** 2
     else:
         ar_penalty = 0.08 * (math.log(ar)) ** 2
 
-    # Sensitivity-weighted HPWL across all non-supply nets!
+    # Sensitivity-weighted HPWL across all non-supply nets (with optional routing-feedback amplification!)
     supply_set = set(topo.power_nets) | set(topo.ground_nets)
     net_pts: Dict[str, List[Tuple[float, float]]] = {}
     for pb in placed:
@@ -351,6 +360,7 @@ def _evaluate_candidate(
 
     weighted_hpwl = 0.0
     highz_hpwl = 0.0
+    regen_hpwl = 0.0
     for net, pts in net_pts.items():
         if len(pts) < 2:
             continue
@@ -358,10 +368,41 @@ def _evaluate_candidate(
         ys = [p[1] for p in pts]
         hpwl = (max(xs) - min(xs)) + (max(ys) - min(ys))
         nc = topo.net_constraints.get(net)
-        wt = nc.hpwl_weight if nc else 1.0
+        wt = (nc.hpwl_weight if nc else 1.0) * float(net_wt_mult.get(net, 1.0))
         weighted_hpwl += wt * hpwl
-        if nc and nc.role in ("high_z", "diff_in", "diff_out", "cascode_internal"):
+        if nc and nc.role in ("high_z", "diff_in", "diff_out", "cascode_internal", "regen"):
             highz_hpwl += hpwl
+        if nc and nc.role == "regen":
+            regen_hpwl += hpwl
+
+    # Physics-driven Block-Affinity penalty (keeps regeneration loops, compensation loops & PTAT sensing tight!)
+    placed_by_base: Dict[str, List[PlacedBlock]] = {}
+    for pb in placed:
+        base_id = pb.block_id[:-2] if (pb.block_id.endswith("_L") or pb.block_id.endswith("_R")) else pb.block_id
+        placed_by_base.setdefault(base_id, []).append(pb)
+
+    affinity_pen = 0.0
+    for aff in topo.block_affinities:
+        pa_list = placed_by_base.get(aff.block_a, [])
+        pb_list = placed_by_base.get(aff.block_b, [])
+        if not pa_list or not pb_list:
+            continue
+        # Edge-to-edge gap (if a block is split into L/R wings, worst wing distance penalizes gratuitous splitting!)
+        worst_gap = max(a.bbox.gap_to(b.bbox) for a in pa_list for b in pb_list)
+        excess = max(0.0, worst_gap - aff.max_dist_um)
+        boost = float(pair_boost.get((aff.block_a, aff.block_b), pair_boost.get((aff.block_b, aff.block_a), 1.0)))
+        affinity_pen += (aff.weight * boost) * (excess / 12.0)
+    # Normalize by affinity edge count so complex multi-block circuits never let affinity drown out AR / area!
+    if topo.block_affinities:
+        affinity_pen = (affinity_pen / float(len(topo.block_affinities))) * 2.5
+
+    # Penalize splitting a SINGLE-ENDED cap bank across both sides of the active core (forces compensation net across full width!)
+    single_cap_split_pen = 0.0
+    for base_id, pbs in placed_by_base.items():
+        bm = blk_meta.get(base_id)
+        if bm and bm.block_type == "cap_bank" and bm.matching_policy == "CONCENTRATED_SINGLE_SIDE" and len(pbs) >= 2:
+            span_x = max(p.cx for p in pbs) - min(p.cx for p in pbs)
+            single_cap_split_pen += 1.40 * (span_x / 20.0)
 
     # Output-to-Input spatial separation (reward keeping high-swing output/cap away from diff inputs!)
     diff_blks = [pb for pb in placed if pb.block_type in ("diff_pair", "bjt_array")]
@@ -378,15 +419,15 @@ def _evaluate_candidate(
         ]
         if seps:
             out_in_sep = min(seps)
-    # Penalty if high-swing output wraps symmetrically on BOTH sides of diff pair (< 16um)
     out_in_pen = max(0.0, (18.0 - out_in_sep) / 18.0)
 
-    # Symmetry axis drift penalty for self-symmetric blocks
+    # Symmetry axis drift penalty ONLY for electrically self-symmetric matched blocks (NOT forcing geometry over physics!)
     sym_drifts = []
     for pb in placed:
-        if pb.wing_side == "center" and pb.symmetry_axis_x is not None:
+        base_id = pb.block_id[:-2] if (pb.block_id.endswith("_L") or pb.block_id.endswith("_R")) else pb.block_id
+        bm = blk_meta.get(base_id)
+        if pb.wing_side == "center" and pb.symmetry_axis_x is not None and (bm is None or bm.symmetry_self):
             sym_drifts.append(abs(pb.cx - sym_axis_x))
-    # Paired left/right wing symmetry check
     wings_l = [pb for pb in placed if pb.wing_side == "left"]
     wings_r = [pb for pb in placed if pb.wing_side == "right"]
     if len(wings_l) == len(wings_r) and wings_l:
@@ -412,20 +453,35 @@ def _evaluate_candidate(
     if wings_r:
         h_mis += abs(right_h - center_h) / max(center_h, 1.0)
 
+    # Well-to-rail polarity coherence: PSUB blocks belong in the lower half (near AVSS bottom rail) and
+    # NW blocks in the upper half (near AVDD top rail) to avoid long cross-cell power drops & well fragmentation!
+    psub_cys = [p.cy for p in placed if p.well_domain == "PSUB"]
+    nw_cys = [p.cy for p in placed if p.well_domain in ("NW_AVDD", "NW_ISOLATED")]
+    well_inv_pen = 0.0
+    if psub_cys and nw_cys:
+        # Strongly penalize inverting NW to the bottom AVSS rail or interleaving wells across the cell!
+        if (sum(psub_cys) / len(psub_cys)) > (sum(nw_cys) / len(nw_cys)):
+            well_inv_pen += 14.0
+        if max(psub_cys) > min(nw_cys) + 1.0:
+            well_inv_pen += 5.0 * (max(psub_cys) - min(nw_cys)) / max(core_bb.height, 1.0)
+
     # Normalize metrics into dimensionless composite cost
     ideal_area = max(block_area_sum * 1.25, 1.0)
     norm_area = core_bb.area / ideal_area
     norm_hpwl = weighted_hpwl / max(math.sqrt(ideal_area) * max(len(net_pts), 1), 1.0)
 
     total_cost = (
-        2.20 * norm_area
-        - 1.00 * dev_fp_ratio
-        + 9.00 * (void_frac ** 2)
+        2.10 * norm_area
+        - 1.05 * dev_fp_ratio
+        + 8.50 * (void_frac ** 2)
         + 2.80 * ar_penalty
-        + 1.60 * norm_hpwl
-        + 0.65 * sym_drift
-        + 1.20 * out_in_pen
-        + 1.15 * h_mis
+        + 2.10 * norm_hpwl
+        + 1.35 * affinity_pen
+        + single_cap_split_pen
+        + well_inv_pen
+        + 0.55 * sym_drift
+        + 1.25 * out_in_pen
+        + 1.95 * h_mis
         + 100.0 * (overlap_area / max(ideal_area, 1.0))
     )
 
@@ -463,6 +519,8 @@ def _evaluate_candidate(
         "device_only_void_pct": void_frac * 100.0,
         "weighted_hpwl_um": weighted_hpwl,
         "highz_hpwl_um": highz_hpwl,
+        "regen_hpwl_um": regen_hpwl,
+        "affinity_penalty": affinity_pen,
         "output_input_sep_um": out_in_sep,
         "symmetry_drift_um": sym_drift,
         "height_mismatch_ratio": h_mis,
@@ -472,16 +530,79 @@ def _evaluate_candidate(
 
 
 def _well_sort_key(blk: FunctionalBlock) -> Tuple[int, int, str]:
-    """Universal analog vertical ordering: PSUB bottom -> PASSIVE mid -> NW_AVDD top (zero hardcoding!)."""
+    """Universal analog vertical ordering fallback: PSUB bottom -> PASSIVE mid -> NW_AVDD top."""
     w_ord = {"PSUB": 0, "PASSIVE": 1, "NW_ISOLATED": 2, "NW_AVDD": 3}.get(blk.well_domain, 1)
-    # Within PSUB, high-swing output sits closest to AVSS bottom rail; within NW, mirrors sit closest to AVDD top rail
     if blk.well_domain == "PSUB":
-        sub = 0 if blk.high_swing_output else (1 if blk.block_type in ("active_load", "bjt_array") else 2)
+        sub = 0 if (blk.high_swing_output or blk.stage_index == 0) else (2 if blk.block_type == "cross_coupled" else 1)
     elif blk.well_domain == "NW_AVDD":
-        sub = 0 if blk.block_type == "diff_pair" else (2 if blk.high_swing_output else 1)
+        sub = 0 if blk.block_type in ("cross_coupled", "diff_pair") else (2 if blk.high_swing_output else 1)
     else:
         sub = blk.stage_index
     return (w_ord, sub, blk.block_id)
+
+
+def _affinity_ordered_core(core_blks: List[FunctionalBlock], topo: TopologyAnalysis) -> List[FunctionalBlock]:
+    """Order core blocks bottom-to-top using Cross-Well Seam Gravity derived purely from `topo.block_affinities`.
+
+    Guarantees strongly coupled cross-well loops (e.g. NMOS/PMOS cross-coupled regeneration latches,
+    or active load <-> differential pair) face each other directly across the PSUB/NW seam instead
+    of getting separated by unrelated blocks!
+    """
+    aff_w: Dict[Tuple[str, str], float] = {}
+    for a in topo.block_affinities:
+        aff_w[(a.block_a, a.block_b)] = max(aff_w.get((a.block_a, a.block_b), 0.0), a.weight)
+        aff_w[(a.block_b, a.block_a)] = max(aff_w.get((a.block_b, a.block_a), 0.0), a.weight)
+
+    psub = [b for b in core_blks if b.well_domain == "PSUB"]
+    passive = [b for b in core_blks if b.well_domain == "PASSIVE"]
+    nw = [b for b in core_blks if b.well_domain in ("NW_AVDD", "NW_ISOLATED")]
+    others = [b for b in core_blks if b not in psub and b not in passive and b not in nw]
+
+    # Pick strongest cross-well anchor pair (psub_top <-> nw_bot) facing each other across the seam!
+    # Prefer compact MOS-to-MOS seam pairs over wedging a tall BJT array between two coupled MOS blocks.
+    best_pair: Optional[Tuple[FunctionalBlock, FunctionalBlock]] = None
+    best_score = -1.0
+    for pb in psub:
+        for nb in nw:
+            w = aff_w.get((pb.block_id, nb.block_id), 0.0)
+            if w <= 0.0:
+                continue
+            sc = w - (4.0 if pb.block_type == "bjt_array" else 0.0)
+            if sc > best_score:
+                best_score = sc
+                best_pair = (pb, nb)
+
+    def _chain_outward(pool: List[FunctionalBlock], anchor: Optional[FunctionalBlock], reverse_to_bottom: bool) -> List[FunctionalBlock]:
+        if not pool:
+            return []
+        rem = list(pool)
+        if anchor is None or anchor not in rem:
+            rem.sort(key=_well_sort_key)
+            return rem
+        chain = [anchor]
+        rem.remove(anchor)
+        while rem:
+            last = chain[-1]
+            nxt = max(
+                rem,
+                key=lambda b: (
+                    aff_w.get((last.block_id, b.block_id), 0.0),
+                    sum(aff_w.get((c.block_id, b.block_id), 0.0) for c in chain) * 0.25,
+                    -abs(b.stage_index - last.stage_index),
+                    -_well_sort_key(b)[1],
+                ),
+            )
+            chain.append(nxt)
+            rem.remove(nxt)
+        if reverse_to_bottom:
+            chain.reverse()
+        return chain
+
+    psub_ord = _chain_outward(psub, best_pair[0] if best_pair else None, reverse_to_bottom=True)
+    nw_ord = _chain_outward(nw, best_pair[1] if best_pair else None, reverse_to_bottom=False)
+    passive.sort(key=_well_sort_key)
+    others.sort(key=_well_sort_key)
+    return psub_ord + passive + nw_ord + others
 
 
 def _pack_spine_and_wings(
@@ -491,12 +612,10 @@ def _pack_spine_and_wings(
     mode: str,  # "twin_wing" | "single_side_right"
     variant_choices: Dict[str, SoftVariant],
 ) -> List[PlacedBlock]:
-    """Pack active well-grouped core along X=0 spine + height-matched side passive/aux blocks."""
+    """Pack active well-grouped core along X=0 spine (affinity-ordered!) + height-matched side passive/aux blocks."""
     core_blks: List[FunctionalBlock] = []
     side_blks: List[FunctionalBlock] = []
     for blk in topo.blocks:
-        v = variant_choices[blk.block_id]
-        # Large capacitor banks or large multi-strip resistor banks (> 8 units) or auxiliary blocks can flank the spine!
         is_large_passive = (blk.block_type == "cap_bank") or (
             blk.block_type == "resistor_bank" and int(blk.unit_params.get("total_units", 1)) >= 6
         )
@@ -512,15 +631,15 @@ def _pack_spine_and_wings(
         core_blks.extend(side_blks)
         side_blks = []
 
-    core_blks.sort(key=_well_sort_key)
+    core_blks = _affinity_ordered_core(core_blks, topo)
     placed: List[PlacedBlock] = []
     cur_y = 0.0
     prev_well = None
     for idx, blk in enumerate(core_blks):
         v = variant_choices[blk.block_id]
         if idx > 0:
-            # Extra isolation gap at well boundary or high-swing->sensitive stage boundary
-            gap = 2.60 if blk.well_domain != prev_well else 2.20
+            # Tight legal same-well spacing (1.65um) vs full well-isolation seam (2.45um)
+            gap = 2.45 if blk.well_domain != prev_well else 1.65
             cur_y = pdk.snap(cur_y + gap)
         x0 = pdk.snap(-0.5 * v.width_um)
         x1 = pdk.snap(0.5 * v.width_um)
@@ -541,17 +660,29 @@ def _pack_spine_and_wings(
     core_y0 = min(p.y0 for p in placed)
     core_y1 = max(p.y1 for p in placed)
     core_cy = 0.5 * (core_y0 + core_y1)
+    core_pb_map = {p.block_id: p for p in placed}
+    aff_by_blk: Dict[str, List[Tuple[str, float]]] = {}
+    for a in topo.block_affinities:
+        aff_by_blk.setdefault(a.block_a, []).append((a.block_b, a.weight))
+        aff_by_blk.setdefault(a.block_b, []).append((a.block_a, a.weight))
+
+    def _side_target_y(blk: FunctionalBlock) -> float:
+        ws = [(core_pb_map[ob].cy, w) for ob, w in aff_by_blk.get(blk.block_id, []) if ob in core_pb_map]
+        if ws:
+            return sum(y * w for y, w in ws) / max(sum(w for _, w in ws), 1e-6)
+        return core_cy
 
     # Isolate side passive/aux blocks >= 1.75um (twin-wing) / 1.95um (single-side) from active core (clear of NW spacing 1.40um!)
     iso_gap = 1.72 if mode == "twin_wing" else 1.95
     right_y = core_y0
     left_y = core_y0
-    # Place twin-wing blocks FIRST, then large passives, then auxiliary blocks LAST so auxiliary
-    # blocks can tuck into unused L-shaped pockets instead of creating a wasted outer column!
+    # Order side passives bottom-to-top by their affinity target Y to core blocks (e.g. PTAT resistor facing bottom BJT,
+    # Miller comp cap facing bottom Stage-2 + Rz!), keeping auxiliary blocks LAST for L-pocket tucking!
     ordered_side_blks = sorted(
         side_blks,
         key=lambda b: (
             0 if (mode == "twin_wing" and variant_choices[b.block_id].split_twin_wings) else (2 if b.is_auxiliary else 1),
+            _side_target_y(b),
             -(variant_choices[b.block_id].width_um * variant_choices[b.block_id].height_um),
         ),
     )
@@ -598,13 +729,13 @@ def _pack_spine_and_wings(
                         for p in placed
                     )
 
-                # Try 1: Open horizontal pocket beside a narrower right-column block (within existing right_max_x)
+                # Try 1: Open horizontal pocket beside a narrower right-column block (within right_max_x + 5.0um)
                 for rp in sorted(right_pbs, key=lambda p: p.x1):
                     px0 = pdk.snap(rp.x1 + 2.00)
                     px1 = pdk.snap(px0 + v.width_um)
                     py0 = pdk.snap(rp.y0)
                     py1 = pdk.snap(py0 + v.height_um)
-                    if px1 <= right_max_x + 2.50 and _pocket_clear(px0, py0, px1, py1):
+                    if px1 <= right_max_x + 5.00 and _pocket_clear(px0, py0, px1, py1):
                         placed.append(
                             PlacedBlock(
                                 blk.block_id, blk.block_type, blk.flavor, blk.well_domain,
@@ -757,16 +888,15 @@ def _pack_slicing_2d_bands(
     variant_choices: Dict[str, SoftVariant],
 ) -> List[PlacedBlock]:
     """2D Horizontal-Band / Side-by-Side Slicing Interlock + 2D Gravity Compaction (keeping diff_pair centered on X=0!)."""
-    # Keep differential pairs centered on the symmetry axis X=0 by placing them in their own centered band!
+    # Keep differential & cross-coupled pairs centered on the symmetry axis X=0 in their own symmetric band!
     norm_bands: List[List[FunctionalBlock]] = []
     for row_blks in band_groups:
-        diffs = [b for b in row_blks if b.block_type == "diff_pair"]
-        others = [b for b in row_blks if b.block_type != "diff_pair"]
-        if diffs and others:
-            norm_bands.append(diffs)
+        sym_core = [b for b in row_blks if b.block_type in ("diff_pair", "cross_coupled")]
+        others = [b for b in row_blks if b.block_type not in ("diff_pair", "cross_coupled")]
+        for scb in sym_core:
+            norm_bands.append([scb])
+        if others:
             norm_bands.append(others)
-        elif row_blks:
-            norm_bands.append(row_blks)
 
     placed: List[PlacedBlock] = []
     cur_y = 0.0
@@ -809,6 +939,7 @@ def solve_floorplans(
     n_sa_iters: int = 240,
     seed: int = 2026,
     top_k: int = 3,
+    routing_feedback: Optional[Dict[str, Any]] = None,
 ) -> List[FloorplanCandidate]:
     """Automatically search & rank Top-K Pareto-diverse 2D floorplans for ANY analog circuit.
 
@@ -816,6 +947,7 @@ def solve_floorplans(
       1. SYMMETRIC_SPINE_WING      (center X=0 active core + height-matched twin/balanced wings)
       2. SINGLE_SIDE_PASSIVE_FLOW  (quiet input exit opposite concentrated single-side passive/output)
       3. SLICING_INTERLOCK_SA      (general 2D horizontal/vertical band interlocking with soft folding)
+    Accepts optional `routing_feedback` from post-routing parasitic/coupling diagnostics to restructure!
     """
     rng = random.Random(seed)
     curves: Dict[str, List[SoftVariant]] = {b.block_id: build_shape_curve(b, pdk) for b in topo.blocks}
@@ -834,6 +966,7 @@ def solve_floorplans(
     best_c1 = _evaluate_candidate(
         "CAND_A_SYMMETRIC_SPINE_WING", "SYMMETRIC_SPINE_WING",
         _pack_spine_and_wings(topo, curves, pdk, "twin_wing", cur_v1), topo, pdk,
+        routing_feedback=routing_feedback,
     )
     cur_c1 = best_c1
     for step in range(n_sa_iters):
@@ -848,6 +981,7 @@ def solve_floorplans(
         cand = _evaluate_candidate(
             "CAND_A_SYMMETRIC_SPINE_WING", "SYMMETRIC_SPINE_WING",
             _pack_spine_and_wings(topo, curves, pdk, "twin_wing", nv), topo, pdk,
+            routing_feedback=routing_feedback,
         )
         temp = max(0.05, 1.0 - step / max(1, n_sa_iters))
         if cand.total_cost < cur_c1.total_cost or rng.random() < math.exp((cur_c1.total_cost - cand.total_cost) / temp):
@@ -863,6 +997,7 @@ def solve_floorplans(
                 cand = _evaluate_candidate(
                     "CAND_A_SYMMETRIC_SPINE_WING", "SYMMETRIC_SPINE_WING",
                     _pack_spine_and_wings(topo, curves, pdk, "twin_wing", nv), topo, pdk,
+                    routing_feedback=routing_feedback,
                 )
                 if cand.total_cost < best_c1.total_cost - 1e-6:
                     best_c1, best_v1, improved = cand, nv, True
@@ -876,6 +1011,7 @@ def solve_floorplans(
     best_c2 = _evaluate_candidate(
         "CAND_B_SINGLE_SIDE_FLOW", "SINGLE_SIDE_PASSIVE_FLOW",
         _pack_spine_and_wings(topo, curves, pdk, "single_side_right", cur_v2), topo, pdk,
+        routing_feedback=routing_feedback,
     )
     cur_c2 = best_c2
     for step in range(n_sa_iters):
@@ -890,6 +1026,7 @@ def solve_floorplans(
         cand = _evaluate_candidate(
             "CAND_B_SINGLE_SIDE_FLOW", "SINGLE_SIDE_PASSIVE_FLOW",
             _pack_spine_and_wings(topo, curves, pdk, "single_side_right", nv), topo, pdk,
+            routing_feedback=routing_feedback,
         )
         temp = max(0.05, 1.0 - step / max(1, n_sa_iters))
         if cand.total_cost < cur_c2.total_cost or rng.random() < math.exp((cur_c2.total_cost - cand.total_cost) / temp):
@@ -905,6 +1042,7 @@ def solve_floorplans(
                 cand = _evaluate_candidate(
                     "CAND_B_SINGLE_SIDE_FLOW", "SINGLE_SIDE_PASSIVE_FLOW",
                     _pack_spine_and_wings(topo, curves, pdk, "single_side_right", nv), topo, pdk,
+                    routing_feedback=routing_feedback,
                 )
                 if cand.total_cost < best_c2.total_cost - 1e-6:
                     best_c2, best_v2, improved = cand, nv, True
@@ -913,7 +1051,7 @@ def solve_floorplans(
     best_by_family["SINGLE_SIDE_PASSIVE_FLOW"] = best_c2
 
     # Family 3: SLICING_INTERLOCK_SA (General 2D horizontal band partitioning + soft shape-curve SA + 1-opt polish!)
-    ordered_blks = sorted(topo.blocks, key=_well_sort_key)
+    ordered_blks = _affinity_ordered_core(list(topo.blocks), topo)
     n_blks = len(ordered_blks)
     cur_bands: List[List[FunctionalBlock]] = []
     for b in ordered_blks:
@@ -927,6 +1065,7 @@ def solve_floorplans(
     best_c3 = _evaluate_candidate(
         "CAND_C_2D_SLICING_INTERLOCK", "SLICING_INTERLOCK_SA",
         _pack_slicing_2d_bands(topo, pdk, cur_bands, cur_v3), topo, pdk,
+        routing_feedback=routing_feedback,
     )
     cur_c3 = best_c3
     for step in range(n_sa_iters * 2):
@@ -962,6 +1101,7 @@ def solve_floorplans(
         cand = _evaluate_candidate(
             "CAND_C_2D_SLICING_INTERLOCK", "SLICING_INTERLOCK_SA",
             _pack_slicing_2d_bands(topo, pdk, nbands, nv), topo, pdk,
+            routing_feedback=routing_feedback,
         )
         temp = max(0.05, 1.2 * (1.0 - step / max(1, n_sa_iters * 2)))
         if cand.total_cost < cur_c3.total_cost or rng.random() < math.exp((cur_c3.total_cost - cand.total_cost) / temp):
@@ -977,6 +1117,7 @@ def solve_floorplans(
                 cand = _evaluate_candidate(
                     "CAND_C_2D_SLICING_INTERLOCK", "SLICING_INTERLOCK_SA",
                     _pack_slicing_2d_bands(topo, pdk, best_bands3, nv), topo, pdk,
+                    routing_feedback=routing_feedback,
                 )
                 if cand.total_cost < best_c3.total_cost - 1e-6:
                     best_c3, best_v3, improved = cand, nv, True

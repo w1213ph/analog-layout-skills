@@ -77,7 +77,14 @@ def main() -> int:
     report.save_markdown(md_path)
 
     print(f"[ALS] Cell: {report.cell_name} | PDK: {report.pdk_name} | SHA: {report.layout_sha256[:12]}")
-    print(f"[ALS] Verification Level: {report.verification_level} | Internal Risk Screen: {report.beyond_drc_score:.1f}/100")
+    print(
+        f"[ALS] Verification Level: {report.verification_level} | "
+        f"Quality: {report.quality_score:.1f}/100 | "
+        f"Internal Risk Pre-Screen: {report.beyond_drc_score:.1f}/100"
+    )
+    if report.quality_breakdown:
+        for qk, qv in report.quality_breakdown.items():
+            print(f"  * {qk:34s}: {qv['score']:5.1f}/{qv['max_score']:4.0f}  ({qv['detail']})")
     for gkey, gr in report.gates.items():
         print(f"  - {gr.name:36s}: {gr.status:8s} (violations={len(gr.violations)})")
     print(f"[ALS] External Signoff: {report.external_signoff}")

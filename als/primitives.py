@@ -142,6 +142,7 @@ def add_mos_unit(
     max_fw_um: float = 10.0,
     double_sided_gate: bool = False,
     device_role: str = "",
+    external_source_bus: bool = False,
 ) -> DeviceInstance:
     """Create a tight, gridded, shared-diffusion multi-finger MOS unit with multi-cut S/D/G contacts.
 
@@ -282,7 +283,7 @@ def add_mos_unit(
     sd_w_li1 = pdk.snap_up(max(pdk.via_footprint("LICON", 1, 1)[2], pdk.via_footprint("MCON", 1, 1)[0], 0.34))
     sd_w_m1 = pdk.snap_up(max(pdk.via_footprint("MCON", 1, 1)[2], 0.30))
     m1_sp = pdk.layer_spacing("M1", sd_w_m1, sd_w_m1) + 0.08
-    has_multi_s = ((nf + 1 + 1) // 2) > 1
+    has_multi_s = (((nf + 1 + 1) // 2) > 1) and (not external_source_bus)
     has_multi_d = ((nf + 1) // 2) > 1
     bus_h = pdk.snap_up(max(pdk.min_width("M1") + 0.08, 0.24))
 
@@ -357,7 +358,7 @@ def add_mos_unit(
         group=group,
         member=member,
         device_role=device_role or ("TRUE_DUMMY" if is_dummy else "ACTIVE"),
-        params={"fw_um": fw_um, "l_um": l_um, "nf": nf, "double_sided_gate": double_sided_gate},
+        params={"fw_um": fw_um, "l_um": l_um, "nf": nf, "double_sided_gate": double_sided_gate, "s_bar_xs": [round(b.cx, 4) for b in s_boxes]},
         terminals=terms_dict,
         nets=nets_dict,
     )
@@ -1689,6 +1690,7 @@ def place_abutted_mos_strip(
     well_tap_net: str = "",
     domain: str = "analog",
     orientation: str = "R0",
+    external_source_bus: bool = False,
 ) -> Dict[str, Any]:
     """Place a dense, DRC-clean horizontal strip of MOS units with automatic Cross-Instance S/D Sharing.
 
@@ -1900,7 +1902,7 @@ def place_abutted_mos_strip(
     m1_sp = pdk.layer_spacing("M1", sd_w_m1, sd_w_m1) + 0.08
     bus_h = pdk.snap_up(max(pdk.min_width("M1") + 0.08, 0.24))
 
-    has_multi_s = ((nf_per_unit + 2) // 2) > 1
+    has_multi_s = (((nf_per_unit + 2) // 2) > 1) and (not external_source_bus)
     has_multi_d = ((nf_per_unit + 1) // 2) > 1
     s_my0 = pdk.snap(diff_y0 + 0.04)
     s_my1 = pdk.snap(diff_y1 - bus_h - m1_sp) if has_multi_d else pdk.snap(diff_y1 - 0.04)
@@ -2017,10 +2019,11 @@ def place_abutted_mos_strip(
         s_term = s_boxes[0]
         d_term = d_boxes[0] if d_boxes else s_boxes[0]
         if len(s_boxes) > 1 and not any((si == 0 and left_ab == 2) or (si == nf_per_unit and right_ab == 2) for si in range(nf_per_unit + 1) if _edge_term(sw, si) == "S"):
-            s_bus_y0 = pdk.snap(diff_y0)
-            s_bus_y1 = pdk.snap(diff_y0 + bus_h)
-            cell.add_rect("M1", s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1, net=net_s, role="device")
-            s_term = BBox(s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1)
+            if not external_source_bus:
+                s_bus_y0 = pdk.snap(diff_y0)
+                s_bus_y1 = pdk.snap(diff_y0 + bus_h)
+                cell.add_rect("M1", s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1, net=net_s, role="device")
+                s_term = BBox(s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1)
         if len(d_boxes) > 1 and not any((si == 0 and left_ab == 2) or (si == nf_per_unit and right_ab == 2) for si in range(nf_per_unit + 1) if _edge_term(sw, si) == "D"):
             d_bus_y1 = pdk.snap(diff_y1)
             d_bus_y0 = pdk.snap(diff_y1 - bus_h)
@@ -2043,6 +2046,7 @@ def place_abutted_mos_strip(
             "double_sided_gate": double_sided_gate,
             "left_abut": left_ab,
             "right_abut": right_ab,
+            "s_bar_xs": [round(b.cx, 4) for b in s_boxes],
             "switch_sd": sw,
         }
         if left_ab == 2 or right_ab == 2:

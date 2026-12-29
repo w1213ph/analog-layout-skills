@@ -184,8 +184,60 @@ def render_layout(
                     )
                 )
 
-    # Subtle macro labels & auto-staggered non-overlapping pin badges (suppressed in clean view!)
+    # Subtle macro labels, passive-array matching sub-network cues & auto-staggered non-overlapping pin badges
     if view_mode != "clean":
+        # Distinguish ratioed resistor sub-networks & dummy units (and BJT 1x vs Nx units) visually!
+        res_members = sorted({d.member for d in cell.devices if d.kind == "resistor" and not d.is_dummy and d.member})
+        res_palette = ["#38bdf8", "#f472b6", "#a78bfa", "#34d399", "#fbbf24"]
+        res_col_map = {m: res_palette[i % len(res_palette)] for i, m in enumerate(res_members)}
+        if len(res_members) >= 2:
+            for d in cell.devices:
+                if d.kind == "resistor" and not d.is_dummy and d.member in res_col_map:
+                    col_m = res_col_map[d.member]
+                    ax.add_patch(
+                        Rectangle(
+                            (d.x0 + 0.12, d.y0 + 0.12),
+                            max(0.2, (d.x1 - d.x0) - 0.24),
+                            max(0.2, (d.y1 - d.y0) - 0.24),
+                            facecolor="none",
+                            edgecolor=col_m,
+                            linewidth=1.15,
+                            alpha=0.88,
+                            zorder=10,
+                        )
+                    )
+                elif d.kind == "dummy_resistor":
+                    ax.add_patch(
+                        Rectangle(
+                            (d.x0 + 0.12, d.y0 + 0.12),
+                            max(0.2, (d.x1 - d.x0) - 0.24),
+                            max(0.2, (d.y1 - d.y0) - 0.24),
+                            facecolor="none",
+                            edgecolor="#94a3b8",
+                            linestyle=":",
+                            linewidth=1.0,
+                            alpha=0.85,
+                            zorder=10,
+                        )
+                    )
+        bjt_members = sorted({d.member for d in cell.devices if d.kind == "bjt" and not d.is_dummy and d.member})
+        if len(bjt_members) >= 2:
+            bjt_col_map = {m: ("#fbbf24" if i == 0 else "#38bdf8") for i, m in enumerate(bjt_members)}
+            for d in cell.devices:
+                if d.kind == "bjt" and not d.is_dummy and d.member in bjt_col_map:
+                    ax.add_patch(
+                        Rectangle(
+                            (d.x0 + 0.20, d.y0 + 0.20),
+                            max(0.4, (d.x1 - d.x0) - 0.40),
+                            max(0.4, (d.y1 - d.y0) - 0.40),
+                            facecolor="none",
+                            edgecolor=bjt_col_map[d.member],
+                            linewidth=1.25,
+                            alpha=0.88,
+                            zorder=10,
+                        )
+                    )
+
         if len(cell.macros) >= 2:
             for m in cell.macros:
                 ax.text(
@@ -330,17 +382,26 @@ def render_layout(
         spine.set_color("#334155")
     ax.grid(True, color="#1e293b", linestyle=":", linewidth=0.6, zorder=0)
 
-    # Header title + scorecard subtitle (centered on figure so portrait layouts never clip)
+    # Header title + honest discriminative quality scorecard (explicitly marks unverified Foundry stages!)
     title_str = f"{cell.name} ({pdk.name}) — {bb.width:.2f} × {bb.height:.2f} µm ({bb.area:.1f} µm²)"
     if report:
         g3m = report.gates["gate3_density"].metrics
-        sub_str = (
-            f"{report.verification_level} | Risk: {report.beyond_drc_score:.0f}/100 | "
-            f"DevArea: {g3m['device_footprint_ratio_pct']:.1f}% | EffOcc: {g3m['effective_occupancy_pct']:.1f}% | "
-            f"DevVoid: {g3m.get('device_only_void_ratio', g3m['largest_void_ratio'])*100:.1f}% | DRC: {len(report.gates['gate1_drc'].violations)} | SHA: {report.layout_sha256[:8]}"
+        foundry_drc = report.external_signoff.get("Foundry DRC (Magic / Calibre)", "NOT RUN")
+        foundry_pex = report.external_signoff.get("Distributed PEX + Full-PVT/MC Post-Sim", "NOT RUN")
+        ext_tag = "Foundry: VERIFIED" if (foundry_drc == "PASS" and foundry_pex == "PASS") else f"Calibre/PEX: {foundry_drc}"
+        sub_l1 = (
+            f"{report.verification_level} | Quality: {report.quality_score:.1f}/100 | "
+            f"DevFP: {g3m['device_footprint_ratio_pct']:.1f}% | DevVoid: {g3m.get('device_only_void_ratio', g3m['largest_void_ratio'])*100:.1f}%"
         )
+        sub_l2 = f"IntDRC: {len(report.gates['gate1_drc'].violations)} | {ext_tag} | SHA: {report.layout_sha256[:8]}"
+        if fig_w < 11.4:
+            full_title = f"{title_str}\n{sub_l1}\n{sub_l2}"
+            title_fs = 8.2
+        else:
+            full_title = f"{title_str}\n{sub_l1} | {sub_l2}"
+            title_fs = 8.8
         title_color = "#4ade80" if report.verification_level != "FAIL" else "#f87171"
-        fig.suptitle(title_str + "\n" + sub_str, color=title_color, fontsize=9.2, fontweight="bold", y=0.98)
+        fig.suptitle(full_title, color=title_color, fontsize=title_fs, fontweight="bold", y=0.985)
     else:
         fig.suptitle(title_str, color="#f8fafc", fontsize=10.5, fontweight="bold", y=0.97)
 
@@ -375,7 +436,7 @@ def render_layout(
     )
     leg.get_title().set_color("#94a3b8")
 
-    plt.tight_layout()
+    plt.tight_layout(rect=(0.0, 0.0, 1.0, 0.93 if (report and fig_w < 11.4) else 0.96))
     fig.savefig(out, dpi=dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
     return out

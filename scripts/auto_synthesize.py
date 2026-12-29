@@ -72,7 +72,7 @@ def main() -> int:
     write_gds(res.cell, pdk, gds_p)
 
     if not args.no_render:
-        render_layout(res.cell, pdk, prev_p, view_mode="diagnostic")
+        render_layout(res.cell, pdk, prev_p, report=res.strict_report, view_mode="diagnostic")
 
     # Run independent strict 6-gate verification on emitted files!
     srep = verify_layout(
@@ -98,7 +98,10 @@ def main() -> int:
         (out_dir / "project_verify_report.json").write_text(json.dumps(pres, indent=2), encoding="utf-8")
         proj_ok = pres.get("status") == "INTERNAL_CHECK_PASS"
 
-    print(f"[AutoSynthesize] {args.top} -> {res.selected_candidate} ({res.selected_family}) strict={srep.verification_level}")
+    print(
+        f"[AutoSynthesize] {args.top} -> {res.selected_candidate} ({res.selected_family}) "
+        f"strict={srep.verification_level} quality={srep.quality_score:.1f}/100"
+    )
     print(json.dumps(res.summary, indent=2))
 
     if args.mode == "engineering":

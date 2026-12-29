@@ -101,7 +101,7 @@ class FunctionalBlock:
 
     block_id: str
     block_type: str
-    # diff_pair | active_load | cross_coupled | current_mirror | cascode_stack |
+    # diff_pair | active_load | cross_coupled | switch_bank | current_mirror | cascode_stack |
     # resistor_bank | cap_bank | bjt_array | gain_stage | auxiliary
     flavor: str  # pmos | nmos | resistor | capacitor | bjt | mixed
     devices: List[str]
@@ -121,12 +121,35 @@ class FunctionalBlock:
     is_auxiliary: bool = False
     nets: List[str] = field(default_factory=list)
     high_swing_output: bool = False
+    local_guard_ring: bool = False
+
+
+@dataclass
+class BlockAffinity:
+    """Physics-driven spatial attraction edge between two functional blocks."""
+
+    block_a: str
+    block_b: str
+    kind: str  # REGEN_FEEDBACK_LOOP | TAIL_TO_DIFF | COMPENSATION_LOOP | PRECISION_SENSE_LOOP | HIGH_Z_CASCADE | SWITCH_TO_CORE
+    weight: float
+    max_dist_um: float
+    shared_nets: List[str] = field(default_factory=list)
+
+
+@dataclass
+class AggressorVictimPair:
+    """Electrical interference pair requiring spatial/port separation and routing repulsion."""
+
+    aggressor_net: str
+    victim_net: str
+    kind: str  # CLOCK_TO_SENSITIVE | OUTPUT_TO_SENSITIVE | AUX_TO_SENSITIVE
+    min_sep_um: float = 3.0
 
 
 @dataclass
 class NetConstraint:
     net: str
-    role: str  # power | ground | diff_in | diff_out | high_z | bias | clock | signal | cascode_internal
+    role: str  # power | ground | diff_in | diff_out | regen | high_z | bias | clock | output | signal | cascode_internal
     hpwl_weight: float = 1.0
     preferred_layers: List[str] = field(default_factory=lambda: ["M1", "M2", "M3"])
     forbid_upper_layers: List[str] = field(default_factory=lambda: ["M5", "M6"])
@@ -154,6 +177,8 @@ class TopologyAnalysis:
     isolation_requirements: List[Dict[str, Any]]
     power_guard_policy: Dict[str, Any]
     cascode_uncontacted_nodes: List[str]
+    block_affinities: List[BlockAffinity] = field(default_factory=list)
+    aggressor_victim_pairs: List[AggressorVictimPair] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -366,9 +391,36 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
         blk_seq += 1
         return f"{prefix}_{blk_seq}"
 
+    # Pure graph-based switching/clock net detection (works even on 100% obfuscated net names!):
+    # A non-supply net is a switching/clock control net if it matches _CLK_PAT OR structurally drives
+    # non-diode gates of >= 3 logical MOS spanning BOTH nmos and pmos (classic clocked tail + precharge).
+    clock_nets: Set[str] = set()
+    gate_flavors: Dict[str, Set[str]] = defaultdict(set)
+    gate_lmos_cnt: Dict[str, int] = defaultdict(int)
+    diode_nets: Set[str] = set()
+    for m in logical_mos:
+        if m.g_net == m.d_net:
+            diode_nets.add(m.g_net)
+        if m.g_net and m.g_net not in supply_set:
+            gate_flavors[m.g_net].add(m.flavor)
+            gate_lmos_cnt[m.g_net] += 1
+    for net in circuit.net_endpoints:
+        if net in supply_set or net in diode_nets:
+            continue
+        if _CLK_PAT.search(net):
+            clock_nets.add(net)
+        elif (
+            net in port_set
+            and len(gate_flavors.get(net, set())) >= 2
+            and gate_lmos_cnt.get(net, 0) >= 3
+            and not any(r.endswith(".D") or r.endswith(".S") for r in net_pin_roles.get(net, set()))
+        ):
+            clock_nets.add(net)
+
     # ------------------------------------------------------------------
     # 1. Cross-Coupled Pairs (A.G == B.D, B.G == A.D, A.S == B.S)
     # ------------------------------------------------------------------
+    regen_nets: Set[str] = set()
     for i in range(len(logical_mos)):
         a = logical_mos[i]
         if a.lid in claimed_lids:
@@ -409,6 +461,7 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                         nets=sorted({a.d_net, a.g_net, a.s_net, b.d_net, b.g_net}),
                     )
                 )
+                regen_nets.update([a.d_net, b.d_net])
                 pair = tuple(sorted([a.d_net, b.d_net]))
                 if pair not in diff_net_pairs:
                     diff_net_pairs.append(pair)
@@ -466,11 +519,11 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                 break
 
     # ------------------------------------------------------------------
-    # 3. Active Differential Loads (2 MOS sharing S & G whose drains tie to diff-pair drains!)
+    # 3. Active Differential Loads (2 MOS sharing non-clock S & G whose drains tie to diff-pair drains!)
     # ------------------------------------------------------------------
     for da_net, db_net, dp_bid in diff_drain_pairs:
-        cands_a = [m for m in logical_mos if m.lid not in claimed_lids and m.d_net == da_net]
-        cands_b = [m for m in logical_mos if m.lid not in claimed_lids and m.d_net == db_net]
+        cands_a = [m for m in logical_mos if m.lid not in claimed_lids and m.d_net == da_net and m.g_net not in clock_nets]
+        cands_b = [m for m in logical_mos if m.lid not in claimed_lids and m.d_net == db_net and m.g_net not in clock_nets]
         matched = False
         for a in cands_a:
             for b in cands_b:
@@ -508,6 +561,49 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                     break
             if matched:
                 break
+
+    # ------------------------------------------------------------------
+    # 3.5 Clocked Precharge / Reset Switch Banks (same flavor/model/L, shared clock gate & supply S)
+    #     Prevents clocked precharge switches from being misclassified as current mirrors or split apart!
+    # ------------------------------------------------------------------
+    sw_buckets: Dict[Tuple[str, str, float, str, str], List[_LogicalMos]] = defaultdict(list)
+    for m in logical_mos:
+        if m.lid in claimed_lids or m.g_net not in clock_nets or m.s_net not in supply_set:
+            continue
+        sw_buckets[(m.flavor, m.model, round(m.l_um, 2), m.g_net, m.s_net)].append(m)
+
+    for (flv, mdl, l_um, gn, sn), members in sorted(sw_buckets.items()):
+        if len(members) >= 2:
+            for m in members:
+                claimed_lids.add(m.lid)
+            tie = primary_vdd if flv == "pmos" else primary_vss
+            u_w, rats = _quantize_unit_ratios([m.total_w_eff for m in members])
+            ratio_map = {f"S{i}": r for i, r in enumerate(rats)}
+            blocks.append(
+                FunctionalBlock(
+                    block_id=_next_id("SWCH"),
+                    block_type="switch_bank",
+                    flavor=flv,
+                    devices=[inst for m in members for inst in m.insts],
+                    ratios=ratio_map,
+                    unit_params={
+                        "fw_um": members[0].unit_fw_um,
+                        "l_um": l_um,
+                        "nf": members[0].unit_nf,
+                        "unit_w_um": u_w,
+                        "physical_unit_count": sum(m.phys_units for m in members),
+                        "total_w_um": round(sum(m.total_w_eff for m in members), 4),
+                    },
+                    matching_policy="INTERDIGITATED_ABUTTED",
+                    sd_sharing=True,
+                    requires_dummies=True,
+                    dummy_tie_net=tie,
+                    symmetry_self=True,
+                    well_domain="NW_AVDD" if flv == "pmos" else "PSUB",
+                    stage_index=2,
+                    nets=sorted({n for m in members for n in (m.d_net, m.g_net, m.s_net)}),
+                )
+            )
 
     # ------------------------------------------------------------------
     # 4. Cascode Stacks (same flavor, M_bot.D == M_top.S, non-supply intermediate)
@@ -552,11 +648,11 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
             )
 
     # ------------------------------------------------------------------
-    # 5. Multi-Branch Current Mirrors (same flavor/model/L, common G & S)
+    # 5. Multi-Branch Current Mirrors (same flavor/model/L, common non-clock G & S)
     # ------------------------------------------------------------------
     cm_buckets: Dict[Tuple[str, str, float, str, str], List[_LogicalMos]] = defaultdict(list)
     for m in logical_mos:
-        if m.lid in claimed_lids or m.g_net in supply_set:
+        if m.lid in claimed_lids or m.g_net in supply_set or m.g_net in clock_nets:
             continue
         cm_buckets[(m.flavor, m.model, round(m.l_um, 2), m.g_net, m.s_net)].append(m)
 
@@ -601,10 +697,16 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
     # ------------------------------------------------------------------
     # 6. Remaining Active MOS -> Gain Stage (output/power) vs. Auxiliary/Startup
     # ------------------------------------------------------------------
-    # Identify core nets already touched by matched blocks
+    # Identify core nets already touched by matched blocks (and diff-pair tail nets!)
     core_nets: Set[str] = set()
+    diff_tail_nets: Set[str] = set()
     for blk in blocks:
         core_nets.update(n for n in blk.nets if n not in supply_set)
+        if blk.block_type == "diff_pair":
+            for dn in blk.devices:
+                d_o = dev_map.get(dn)
+                if d_o and d_o.terminals.get("S") and d_o.terminals["S"] not in supply_set:
+                    diff_tail_nets.add(d_o.terminals["S"])
 
     aux_mos: List[_LogicalMos] = []
     for m in logical_mos:
@@ -612,14 +714,15 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
             continue
         claimed_lids.add(m.lid)
         drives_port = (m.d_net in port_set and m.d_net not in supply_set)
+        is_diff_tail_switch = (m.d_net in diff_tail_nets and m.s_net in supply_set)
         is_large = (m.total_w_eff >= 15.0) or (len(m.insts) >= 2)
         touches_core = any(n in core_nets for n in (m.g_net, m.d_net, m.s_net) if n not in supply_set)
-        if drives_port or (is_large and touches_core):
+        if drives_port or is_diff_tail_switch or (is_large and touches_core):
             tie = primary_vdd if m.flavor == "pmos" else primary_vss
             n_u = max(1, m.phys_units)
             blocks.append(
                 FunctionalBlock(
-                    block_id=_next_id("GAIN"),
+                    block_id=_next_id("TAIL" if is_diff_tail_switch else "GAIN"),
                     block_type="gain_stage",
                     flavor=m.flavor,
                     devices=list(m.insts),
@@ -631,7 +734,7 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                     dummy_tie_net=tie,
                     symmetry_self=True,
                     well_domain="NW_AVDD" if m.flavor == "pmos" else "PSUB",
-                    stage_index=3,
+                    stage_index=0 if is_diff_tail_switch else 3,
                     nets=sorted({m.d_net, m.g_net, m.s_net}),
                     high_swing_output=drives_port,
                 )
@@ -831,8 +934,23 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                 well_domain="PSUB",
                 stage_index=1,
                 nets=sorted({n for q in bjt_devs for n in q.terminals.values()}),
+                local_guard_ring=True,
             )
         )
+
+    # Tag resistor instances directly sharing non-supply nets with any BJT array (PTAT / sensing affinity!)
+    bjt_sig_nets = {
+        n for b in blocks if b.block_type == "bjt_array" for n in b.nets if n not in supply_set
+    }
+    if bjt_sig_nets:
+        for b in blocks:
+            if b.block_type == "resistor_bank":
+                ispecs = b.unit_params.get("instance_specs", {})
+                bjt_r = [
+                    r_inst for r_inst, sp in ispecs.items()
+                    if sp.get("plus") in bjt_sig_nets or sp.get("minus") in bjt_sig_nets
+                ]
+                b.unit_params["bjt_connected_instances"] = sorted(bjt_r)
 
     # ------------------------------------------------------------------
     # 8. S3DET-Style Structural Symmetry Pairs & Isomorphic Tile Detection
@@ -874,7 +992,7 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
     for blk in blocks:
         if blk.high_swing_output:
             for n in blk.nets:
-                if n in port_set and n not in supply_set and n not in diff_partner_map:
+                if n in port_set and n not in supply_set and n not in diff_partner_map and n not in diode_nets:
                     output_nets.add(n)
 
     net_constraints: Dict[str, NetConstraint] = {}
@@ -899,6 +1017,19 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                 preferred_layers=["M1"], forbid_upper_layers=["M2", "M3", "M4", "M5", "M6"],
                 fanout=fo, estimated_current_mA=0.05,
             )
+        elif net in regen_nets:
+            nc = NetConstraint(
+                net=net,
+                role="regen",
+                hpwl_weight=9.5,
+                preferred_layers=["M1", "M2"],
+                forbid_upper_layers=["M4", "M5", "M6"],
+                shield_requested=True,
+                shield_net=primary_vss,
+                diff_partner=diff_partner_map.get(net),
+                fanout=fo,
+                estimated_current_mA=0.12,
+            )
         elif net in diff_partner_map:
             is_in = any(r.endswith(".G") for r in roles) and not any(r.endswith(".D") for r in roles)
             nc = NetConstraint(
@@ -913,9 +1044,9 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
                 fanout=fo,
                 estimated_current_mA=0.0 if is_in else 0.1,
             )
-        elif _CLK_PAT.search(net):
+        elif net in clock_nets:
             nc = NetConstraint(
-                net=net, role="clock", hpwl_weight=3.5,
+                net=net, role="clock", hpwl_weight=4.0,
                 preferred_layers=["M2", "M3"], forbid_upper_layers=["M5", "M6"],
                 shield_requested=True, shield_net=primary_vss, fanout=fo,
             )
@@ -985,6 +1116,81 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
             "kind": "DOUBLE_GUARD_RING_DNW",
             "reason": "Switching/clock nets detected alongside analog core — require double guard ring / DNW",
         })
+    if any(b.local_guard_ring for b in blocks):
+        isolation_requirements.append({
+            "kind": "LOCAL_BJT_GUARD_RING",
+            "blocks": [b.block_id for b in blocks if b.local_guard_ring],
+            "reason": "Isolate BJT substrate/collector current from active MOS and startup circuits",
+        })
+
+    # ------------------------------------------------------------------
+    # 10.5 Physics-Driven Block Affinities & Aggressor-Victim Pairs (Pure Graph!)
+    # ------------------------------------------------------------------
+    block_affinities: List[BlockAffinity] = []
+    for i in range(len(blocks)):
+        ba = blocks[i]
+        if ba.is_auxiliary:
+            continue
+        nets_a = {n for n in ba.nets if n not in supply_set}
+        for j in range(i + 1, len(blocks)):
+            bb = blocks[j]
+            if bb.is_auxiliary:
+                continue
+            nets_b = {n for n in bb.nets if n not in supply_set}
+            shared = sorted(nets_a & nets_b)
+            if not shared:
+                continue
+            types = {ba.block_type, bb.block_type}
+            shared_roles = {net_constraints[n].role for n in shared if n in net_constraints}
+            if types == {"cross_coupled"} and ("regen" in shared_roles or shared):
+                block_affinities.append(BlockAffinity(ba.block_id, bb.block_id, "REGEN_FEEDBACK_LOOP", 24.0, 3.0, shared))
+            elif types == {"diff_pair", "cross_coupled"}:
+                block_affinities.append(BlockAffinity(ba.block_id, bb.block_id, "REGEN_FEEDBACK_LOOP", 15.0, 4.0, shared))
+            elif "switch_bank" in types and (types & {"cross_coupled", "diff_pair"}):
+                block_affinities.append(BlockAffinity(ba.block_id, bb.block_id, "SWITCH_TO_CORE", 9.0, 5.0, shared))
+            elif "diff_pair" in types and (set(shared) & diff_tail_nets):
+                block_affinities.append(BlockAffinity(ba.block_id, bb.block_id, "TAIL_TO_DIFF", 10.0, 4.0, shared))
+            elif "bjt_array" in types and (types & {"resistor_bank", "diff_pair"}):
+                block_affinities.append(BlockAffinity(ba.block_id, bb.block_id, "PRECISION_SENSE_LOOP", 11.0, 5.0, shared))
+            elif "cap_bank" in types and (types & {"resistor_bank", "gain_stage", "active_load", "diff_pair"}) and (
+                (ba.block_type == "cap_bank" and ba.matching_policy == "CONCENTRATED_SINGLE_SIDE")
+                or (bb.block_type == "cap_bank" and bb.matching_policy == "CONCENTRATED_SINGLE_SIDE")
+            ):
+                block_affinities.append(BlockAffinity(ba.block_id, bb.block_id, "COMPENSATION_LOOP", 11.0, 5.5, shared))
+            elif shared_roles & {"high_z", "cascode_internal"}:
+                block_affinities.append(BlockAffinity(ba.block_id, bb.block_id, "HIGH_Z_CASCADE", 8.5, 5.0, shared))
+
+    aggressor_victim_pairs: List[AggressorVictimPair] = []
+    seen_av: Set[Tuple[str, str]] = set()
+    victim_nets = [
+        n for n, nc in net_constraints.items()
+        if nc.role in ("diff_in", "high_z", "regen") or n in bjt_sig_nets
+    ]
+    for agg_n, agg_nc in net_constraints.items():
+        if agg_nc.role == "clock":
+            for v_n in victim_nets:
+                if v_n != agg_n and (agg_n, v_n) not in seen_av:
+                    seen_av.add((agg_n, v_n))
+                    aggressor_victim_pairs.append(AggressorVictimPair(agg_n, v_n, "CLOCK_TO_SENSITIVE", min_sep_um=3.4))
+        elif agg_nc.role == "output":
+            for v_n in victim_nets:
+                if v_n != agg_n and net_constraints[v_n].role == "diff_in" and (agg_n, v_n) not in seen_av:
+                    seen_av.add((agg_n, v_n))
+                    aggressor_victim_pairs.append(AggressorVictimPair(agg_n, v_n, "OUTPUT_TO_SENSITIVE", min_sep_um=4.2))
+    aux_internal_nets = {
+        n for b in blocks if b.is_auxiliary for n in b.nets
+        if n not in supply_set and n not in diode_nets and n not in bjt_sig_nets and n not in diff_partner_map
+        and all(
+            (blk_i.is_auxiliary or n not in blk_i.nets)
+            for blk_i in blocks
+            if blk_i.block_type in ("diff_pair", "bjt_array", "resistor_bank")
+        )
+    }
+    for aux_n in sorted(aux_internal_nets):
+        for v_n in victim_nets:
+            if v_n != aux_n and (aux_n, v_n) not in seen_av:
+                seen_av.add((aux_n, v_n))
+                aggressor_victim_pairs.append(AggressorVictimPair(aux_n, v_n, "AUX_TO_SENSITIVE", min_sep_um=3.0))
 
     power_guard_policy = {
         "decouple_core_supply_from_guard_ring": True,
@@ -1015,4 +1221,6 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
         isolation_requirements=isolation_requirements,
         power_guard_policy=power_guard_policy,
         cascode_uncontacted_nodes=sorted(cascode_uncontacted_nodes),
+        block_affinities=block_affinities,
+        aggressor_victim_pairs=aggressor_victim_pairs,
     )

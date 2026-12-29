@@ -1,7 +1,8 @@
 """Adversarial Fault-Injection, Rename/Shuffle Invariance & Unseen Blind Circuit Tests.
 
-Independently stress-tests the verification and auto-synthesis engines against 14 real
-failure modes and blind generalization cases (zero mocked-out validators):
+Independently stress-tests the verification and auto-synthesis engines against 18 real
+failure modes, physics co-design invariants, scoring discrimination, and blind generalization
+cases (zero mocked-out validators):
   01. Swapping BJT 1:8 ratio or off-centering m=1 reference -> physical_audit FAIL
   02. Collapsing precision resistor units (20->10) or swapping nets -> physical_audit FAIL
   03. Deleting MIM capacitor via stack (preserving labels) -> LABEL_BLIND_PHYSICAL_OPEN
@@ -10,12 +11,16 @@ failure modes and blind generalization cases (zero mocked-out validators):
   06. Contradictory Magic DRC & Netgen LVS negative control reports -> verifier FAIL
   07. Post-route metal widening violating PDK min_spacing -> POST_ROUTE_DRC_SPACING
   08. Deleting Well/Substrate TAP shapes -> Engine 1 & physical_audit FAIL
-  09. Candidate #1 fault injection via candidate_hooks -> automatic fallback to feasible #2/#3 PASS
+  09. Top-ranked candidate fault injection via candidate_hooks -> automatic fallback to feasible candidate PASS
   10. Unsupported X-subcircuit model -> fail-closed UNSUPPORTED (no silent drop!)
   11. Commercial X-subcircuit MOS W_eff unification & 2x W_eff tamper detection
   12. Random instance rename + CDL line shuffle invariance on Bandgap (exact 1:8 & 4:20 preserved!)
   13. Truly unseen blind circuit: StrongARM Dynamic Latch Comparator end-to-end synthesis PASS
   14. Matched-device upper-metal (M2-M6) asymmetric overflight coverage detection
+  15. 7-dimension continuous quality scorer discriminates degraded vs clean INTERNAL_CHECK_PASS layouts
+  16. 100% obfuscated StrongARM (P1..P7, XM1..XM11) proves pure-graph clock/regen/seam/mirror invariance
+  17. Miller OTA lumped compensation + VOUT-to-VIN isolation (>=35um) + equal-length left inputs
+  18. Bandgap dedicated local BJT P-Sub guard ring + 2D common-centroid resistors + low passive overflight
 """
 
 from __future__ import annotations
@@ -59,6 +64,23 @@ XM_RP2  VOUTP  CLK   AVDD  AVDD p18_ckt w=2u l=0.25u nf=2 m=1
 XM_RN1  N_DN   CLK   AVDD  AVDD p18_ckt w=2u l=0.25u nf=2 m=1
 XM_RN2  N_DP   CLK   AVDD  AVDD p18_ckt w=2u l=0.25u nf=2 m=1
 .ENDS strongarm_comp
+"""
+
+STRONGARM_OBFUSCATED_CDL = """\
+* 100% Obfuscated StrongARM Dynamic Latch Comparator (ZERO semantic port/net/device names!)
+.SUBCKT zzz_comp P1 P2 P3 P4 P5 P6 P7
+XM1  N1 P3 P2 P2 n18_ckt w=4u l=0.25u nf=2 m=2
+XM2  N2 P4 N1 P2 n18_ckt w=4u l=0.25u nf=2 m=2
+XM3  N3 P5 N1 P2 n18_ckt w=4u l=0.25u nf=2 m=2
+XM4  P7 P6 N2 P2 n18_ckt w=3u l=0.25u nf=2 m=2
+XM5  P6 P7 N3 P2 n18_ckt w=3u l=0.25u nf=2 m=2
+XM6  P7 P6 P1 P1 p18_ckt w=3u l=0.25u nf=2 m=2
+XM7  P6 P7 P1 P1 p18_ckt w=3u l=0.25u nf=2 m=2
+XM8  P7 P3 P1 P1 p18_ckt w=2u l=0.25u nf=2 m=1
+XM9  P6 P3 P1 P1 p18_ckt w=2u l=0.25u nf=2 m=1
+XM10 N2 P3 P1 P1 p18_ckt w=2u l=0.25u nf=2 m=1
+XM11 N3 P3 P1 P1 p18_ckt w=2u l=0.25u nf=2 m=1
+.ENDS zzz_comp
 """
 
 BANDGAP_RENAMED_SHUFFLED_CDL = """\
@@ -238,8 +260,9 @@ class TestAdversarialAndBlindCircuits(unittest.TestCase):
         self.assertEqual(geom.status, "FAIL")
 
     def test_09_candidate1_fault_triggers_auto_fallback_to_feasible_candidate(self) -> None:
-        # Sabotage Candidate A (top-ranked OTA winner) with an intentional M3 short between VINP and VOUT;
-        # synthesizer MUST reject CAND_A (feasible=False) and automatically promote feasible CAND_B!
+        # Sabotage the natural top-ranked OTA winner (CAND_B_SINGLE_SIDE_FLOW) with an intentional
+        # M3 short between VINP and VOUT; synthesizer MUST reject it (feasible=False) and automatically
+        # promote a feasible alternative candidate (e.g. CAND_A)!
         ota_cdl = ROOT / "examples" / "06-smic18mmrf-two-stage-miller-ota" / "out" / "smic18mmrf_miller_ota.cdl"
         if not ota_cdl.is_file():
             self.skipTest("Example 06 CDL not generated yet")
@@ -249,15 +272,16 @@ class TestAdversarialAndBlindCircuits(unittest.TestCase):
             cell.add_rect("M3", bb.x0 + 3.0, bb.cy - 0.5, bb.x1 - 3.0, bb.cy + 0.5, net="VINP", role="route")
             cell.add_rect("M3", bb.x0 + 3.0, bb.cy - 0.5, bb.x1 - 3.0, bb.cy + 0.5, net="VOUT", role="route")
 
+        target_cand = "CAND_B_SINGLE_SIDE_FLOW"
         res = synthesize_from_cdl(
             ota_cdl, "smic18mmrf_miller_ota", self.pdk, n_sa_iters=140, seed=2026,
-            candidate_hooks={"CAND_A_SYMMETRIC_SPINE_WING": _sabotage},
+            candidate_hooks={target_cand: _sabotage},
         )
-        self.assertNotEqual(res.selected_candidate, "CAND_A_SYMMETRIC_SPINE_WING")
+        self.assertNotEqual(res.selected_candidate, target_cand)
         self.assertEqual(res.physical_audit.status, "PASS")
         self.assertEqual(res.strict_report.verification_level, "INTERNAL_CHECK_PASS")
-        cand_a_ev = next(ev for ev in res.candidate_evaluations if ev.name == "CAND_A_SYMMETRIC_SPINE_WING")
-        self.assertFalse(cand_a_ev.feasible)
+        sabotaged_ev = next(ev for ev in res.candidate_evaluations if ev.name == target_cand)
+        self.assertFalse(sabotaged_ev.feasible)
 
     def test_10_unsupported_x_subcircuit_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -330,6 +354,142 @@ class TestAdversarialAndBlindCircuits(unittest.TestCase):
         paud = audit_physical_equivalence(cell, self.ldo_circuit, self.pdk, power_nets=("AVDD",), ground_nets=("AVSS",), check_drc_spacing=False)
         self.assertIn("MATCHED_UPPER_METAL_ASYMMETRY", {v.code for v in paud.violations})
         self.assertIn(mg.name, paud.metrics["matched_metal_coverage"])
+
+    def test_15_quality_scorer_discriminates_flawed_vs_clean_layouts(self) -> None:
+        """Continuous 7-dimension quality scorer MUST avoid 100/100 inflation and clearly penalize
+        degraded layouts (bloated AR/DevFP, heavy M4, passive overflight) even when binary checks pass."""
+        clean_rep = self.ldo_res.strict_report
+        self.assertEqual(clean_rep.verification_level, "INTERNAL_CHECK_PASS")
+        self.assertEqual(len(clean_rep.quality_breakdown), 7)
+        self.assertAlmostEqual(
+            sum(v["weight_pct"] for v in clean_rep.quality_breakdown.values()), 100.0, places=3
+        )
+        # Must NOT blindly inflate to 100/100 on heuristic-current internal-only layouts
+        self.assertLess(clean_rep.quality_score, 92.0)
+
+        # Build a deliberately degraded copy: bloat PRB to AR>2.0 (slashes DevFP/AR), add wide M4
+        # detour traces over passive resistor bank (slashes M4+ routing & passive overflight scores)
+        bad_cell = copy.deepcopy(self.ldo_res.cell)
+        bb = bad_cell.bbox(include_pr_boundary=True)
+        for r in bad_cell.rects:
+            if r.layer == "PRB":
+                r.x1 = bb.x1 + 55.0
+        res_devs = [d for d in bad_cell.devices if d.kind == "resistor" and not d.is_dummy]
+        if res_devs:
+            rx0 = min(d.x0 for d in res_devs)
+            rx1 = max(d.x1 for d in res_devs)
+            ry0 = min(d.y0 for d in res_devs)
+            ry1 = max(d.y1 for d in res_devs)
+            for k in range(6):
+                y = ry0 + 1.0 + k * 2.2
+                if y + 0.5 < ry1:
+                    bad_cell.add_rect("M4", rx0 + 0.5, y, rx1 - 0.5, y + 0.5, net="N_M1", role="route")
+        # Also inject bloated M4 length on a critical net outside devices
+        for k in range(4):
+            bad_cell.add_rect("M4", bb.x1 + 5.0, bb.y0 + 2.0 + k * 4.0, bb.x1 + 50.0, bb.y0 + 2.5 + k * 4.0, net="VOUT", role="route")
+
+        bad_rep = verify_layout(bad_cell, self.pdk)
+        self.assertLess(
+            bad_rep.quality_score,
+            clean_rep.quality_score - 8.0,
+            f"Quality scorer failed to discriminate: clean={clean_rep.quality_score}, degraded={bad_rep.quality_score}",
+        )
+        self.assertLess(
+            bad_rep.quality_breakdown["6_area_and_density_efficiency"]["score"],
+            clean_rep.quality_breakdown["6_area_and_density_efficiency"]["score"] - 1.5,
+        )
+        self.assertLess(
+            bad_rep.quality_breakdown["4_routing_quality_and_complexity"]["score"],
+            clean_rep.quality_breakdown["4_routing_quality_and_complexity"]["score"] - 1.5,
+        )
+
+    def test_16_obfuscated_strongarm_pure_graph_physics_invariance(self) -> None:
+        """100% obfuscated StrongARM (P1..P7, XM1..XM11) MUST reproduce identical graph-based
+        clock/regen/switch/tail recognition, cross-well seam adjacency, centered clock port,
+        equal-Y mirrored outputs, and exact mirror_corouted latch routing."""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "zzz_comp.cdl"
+            p.write_text(STRONGARM_OBFUSCATED_CDL, encoding="utf-8")
+            res = synthesize_from_cdl(p, "zzz_comp", self.pdk, n_sa_iters=120, seed=2026)
+
+        # Pure graph-based clock & regen detection with ZERO name hints!
+        self.assertEqual(res.topology.net_constraints["P3"].role, "clock")
+        self.assertEqual(res.topology.net_constraints["P6"].role, "regen")
+        self.assertEqual(res.topology.net_constraints["P7"].role, "regen")
+        btypes = [b.block_type for b in res.topology.blocks]
+        self.assertIn("switch_bank", btypes)
+        self.assertIn("diff_pair", btypes)
+        self.assertGreaterEqual(btypes.count("cross_coupled"), 2)
+        self.assertNotIn("auxiliary", btypes, "Diff-pair tail switch XM1 must NOT be relegated to stray auxiliary!")
+
+        # Cross-well seam adjacency between NMOS & PMOS cross-coupled latch blocks
+        xcpl_macros = [m for m in res.cell.macros if m.name.startswith("XCPL_")]
+        self.assertEqual(len(xcpl_macros), 2)
+        xcpl_macros.sort(key=lambda m: m.bbox.y0)
+        seam_gap = xcpl_macros[1].bbox.y0 - xcpl_macros[0].bbox.y1
+        self.assertLessEqual(seam_gap, 4.0, f"Cross-coupled NMOS/PMOS latch rows not adjacent across well seam: gap={seam_gap}")
+
+        # Centered clock port on symmetry axis + exact equal-Y mirrored differential outputs
+        pin_map = {pin.name: pin for pin in res.cell.pins}
+        sym_x = res.cell.symmetry_axis_x or 0.0
+        self.assertLessEqual(abs(pin_map["P3"].cx - sym_x), 1.0)
+        self.assertLessEqual(abs(pin_map["P6"].cy - pin_map["P7"].cy), 0.15)
+        self.assertLess(pin_map["P6"].cx * pin_map["P7"].cx, 0.0)
+
+        # Exact mirror co-routing on regenerative output pair P6/P7 + full PASS
+        dm_out = res.routing.diff_pair_metrics.get("P6/P7") or res.routing.diff_pair_metrics.get("P7/P6")
+        self.assertIsNotNone(dm_out)
+        self.assertTrue(dm_out["mirror_corouted"])
+        self.assertLessEqual(dm_out["length_mismatch_pct"], 1.0)
+        self.assertEqual(dm_out["via_mismatch"], 0)
+        self.assertEqual(res.physical_audit.status, "PASS")
+        self.assertEqual(res.strict_report.verification_level, "INTERNAL_CHECK_PASS")
+
+    def test_17_miller_ota_lumped_comp_and_vout_vin_isolation(self) -> None:
+        """Miller OTA auto-synthesis MUST isolate VOUT far from VINP/VINN, keep equal-length
+        parallel quiet-edge inputs, and prevent passive overflight."""
+        ota_cdl = ROOT / "examples" / "06-smic18mmrf-two-stage-miller-ota" / "out" / "smic18mmrf_miller_ota.cdl"
+        if not ota_cdl.is_file():
+            self.skipTest("Example 06 CDL not generated yet")
+        res = synthesize_from_cdl(ota_cdl, "smic18mmrf_miller_ota", self.pdk, n_sa_iters=140, seed=2026)
+
+        self.assertEqual(res.physical_audit.status, "PASS")
+        self.assertEqual(res.strict_report.verification_level, "INTERNAL_CHECK_PASS")
+        pin_map = {pin.name: pin for pin in res.cell.pins}
+        import math
+        d_vp = math.hypot(pin_map["VOUT"].cx - pin_map["VINP"].cx, pin_map["VOUT"].cy - pin_map["VINP"].cy)
+        d_vn = math.hypot(pin_map["VOUT"].cx - pin_map["VINN"].cx, pin_map["VOUT"].cy - pin_map["VINN"].cy)
+        self.assertGreaterEqual(min(d_vp, d_vn), 35.0, f"VOUT too close to VINP/VINN: {d_vp:.1f}/{d_vn:.1f} um")
+        # Both inputs exit on the same quiet edge (opposite from VOUT) with matched route length
+        self.assertLess(pin_map["VINP"].cx * pin_map["VOUT"].cx, 0.0)
+        self.assertLess(pin_map["VINN"].cx * pin_map["VOUT"].cx, 0.0)
+        self.assertLessEqual(res.strict_report.quality_breakdown["3_isolation_and_coupling"]["metrics"]["passive_overflight_pct"], 2.0)
+
+    def test_18_bandgap_local_bjt_gr_and_zero_resistor_m4_overflight(self) -> None:
+        """Bandgap auto-synthesis MUST wrap the 3x3 BJT array with a dedicated local P-Sub guard ring,
+        achieve 2D common-centroid precision resistor matching, and keep passive overflight <= 2%."""
+        self.assertEqual(self.bg_res.physical_audit.status, "PASS")
+        self.assertEqual(self.bg_res.strict_report.verification_level, "INTERNAL_CHECK_PASS")
+        self.assertTrue(
+            any("BJT" in g.name and "LOCAL" in g.name for g in self.bg_res.cell.guard_rings),
+            "Bandgap BJT array missing dedicated local P-Sub guard ring!",
+        )
+        res_mgs = [mg for mg in self.bg_res.cell.matching_groups if "RES" in mg.name]
+        self.assertTrue(res_mgs, "Ratioed precision resistor bank missing MatchingGroup registration!")
+        dev_map = {d.name: d for d in self.bg_res.cell.devices}
+        for mg in res_mgs:
+            cxs, cys = [], []
+            for dnames in mg.members.values():
+                insts = [dev_map[dn] for dn in dnames if dn in dev_map]
+                if insts:
+                    cxs.append(sum(d.cx for d in insts) / len(insts))
+                    cys.append(sum(d.cy for d in insts) / len(insts))
+            self.assertGreaterEqual(len(cxs), 2)
+            self.assertLessEqual(max(cxs) - min(cxs), 0.10)
+            self.assertLessEqual(max(cys) - min(cys), 0.10)
+        iso_m = self.bg_res.strict_report.quality_breakdown["3_isolation_and_coupling"]["metrics"]
+        self.assertTrue(iso_m["bjt_has_local_guard_ring"])
+        self.assertLessEqual(iso_m["passive_overflight_pct"], 2.0)
 
 
 if __name__ == "__main__":

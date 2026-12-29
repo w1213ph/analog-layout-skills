@@ -97,15 +97,16 @@ _NET_CLASS_WEIGHTS: Dict[str, Tuple[float, float, float, float, float, float]] =
     "power":            (0.4, 3.0, 0.1, 0.1, 1.5, 0.15),
     "ground":           (0.4, 3.0, 0.1, 0.1, 1.5, 0.15),
     "high_current":     (0.4, 2.8, 0.2, 0.2, 1.5, 0.20),
-    "high_z":           (0.6, 0.4, 2.8, 2.0, 2.2, 0.45),
-    "diff_in":          (0.6, 0.8, 1.6, 2.2, 2.0, 0.45),
-    "diff_out":         (0.6, 0.8, 1.6, 2.0, 2.0, 0.45),
+    "regen":            (0.9, 0.5, 3.4, 2.8, 3.8, 1.85),
+    "high_z":           (0.6, 0.4, 2.8, 2.0, 2.5, 0.90),
+    "diff_in":          (0.6, 0.8, 1.6, 2.2, 2.2, 0.65),
+    "diff_out":         (0.6, 0.8, 1.6, 2.0, 2.2, 0.65),
     "clock":            (0.6, 1.2, 1.2, 2.4, 1.8, 0.50),
     "mim":              (0.5, 0.6, 1.5, 1.0, 2.4, 0.10),
     "rf":               (0.5, 2.5, 2.2, 2.0, 2.5, 0.05),
     "cascode_internal": (0.8, 0.5, 2.4, 1.2, 3.5, 0.60),
-    "bias":             (0.7, 0.9, 0.8, 1.0, 2.0, 0.65),
-    "signal":           (0.7, 0.6, 0.9, 0.8, 2.0, 0.70),
+    "bias":             (0.7, 0.9, 0.8, 1.0, 2.0, 0.70),
+    "signal":           (0.7, 0.6, 0.9, 0.8, 2.0, 0.75),
 }
 
 
@@ -151,6 +152,9 @@ class _AnalogRoutingGrid:
 
         self.obstacles: Dict[Tuple[int, int, int], Set[str]] = defaultdict(set)
         self.overflight_pen: Dict[Tuple[int, int, int], float] = {}
+        self.overflight_owners: Dict[Tuple[int, int, int], Set[str]] = defaultdict(set)
+        self.repel_map: Dict[str, Set[str]] = defaultdict(set)
+        self.symmetry_axis_x: Optional[float] = None
         self.pin_owner: Dict[Tuple[int, int, int], str] = {}
         self.usage: Dict[Tuple[int, int, int], Set[str]] = defaultdict(set)
         self.history: Dict[Tuple[int, int, int], float] = defaultdict(float)
@@ -186,7 +190,8 @@ class _AnalogRoutingGrid:
                 for iy in range(j0, j1 + 1):
                     self.obstacles[(ix, iy, li)].add(net_tag)
 
-        # Mild overflight penalty over resistor/MIM interiors to prefer routing channels
+        # Net-aware overflight keepout across ALL routing layers (M2..M4+) over matched passive/BJT arrays:
+        # prevents unrelated signal/high-Z/startup M4 lines from flying over resistor/BJT/MIM arrays!
         for dev in cell.devices:
             if dev.is_dummy:
                 continue
@@ -194,11 +199,15 @@ class _AnalogRoutingGrid:
             i1 = min(self.nx - 1, int(math.ceil((dev.x1 - self.x0) / self.pitch)))
             j0 = max(0, int(math.floor((dev.y0 - self.y0) / self.pitch)))
             j1 = min(self.ny - 1, int(math.ceil((dev.y1 - self.y0) / self.pitch)))
-            pen = 2.0 if dev.kind in ("resistor", "mim_cap") else 0.5
+            is_passive = dev.kind in ("resistor", "mim_cap", "bjt")
+            pen = 10.0 if is_passive else 0.5
+            dev_nets = {n for n in dev.nets.values() if n}
             for ix in range(i0, i1 + 1):
                 for iy in range(j0, j1 + 1):
-                    for li in range(1, min(self.n_layers, 3)):
+                    for li in range(1, self.n_layers if is_passive else min(self.n_layers, 3)):
                         self.overflight_pen[(ix, iy, li)] = max(self.overflight_pen.get((ix, iy, li), 0.0), pen)
+                        if is_passive and dev_nets:
+                            self.overflight_owners[(ix, iy, li)].update(dev_nets)
 
     def allocate_pin_voxel(
         self,
@@ -281,7 +290,7 @@ class _AnalogRoutingGrid:
         return max(0.35, cost / 2.2)
 
     def voxel_cost(self, vox: Tuple[int, int, int], spec: RoutingSpec, step_dir: str, p_fac: float) -> float:
-        li = vox[2]
+        ix, iy, li = vox
         w_v = _NET_CLASS_WEIGHTS.get(spec.net_class, _NET_CLASS_WEIGHTS["signal"])[4]
         if step_dir == "VIA":
             base = 2.4 * w_v
@@ -289,7 +298,37 @@ class _AnalogRoutingGrid:
             base = self.layer_step_cost(li, spec)
             if step_dir != _PREF_DIR.get(li, "H"):
                 base *= 2.25
-        base += self.overflight_pen.get(vox, 0.0)
+        ov_p = self.overflight_pen.get(vox, 0.0)
+        if ov_p > 0.0:
+            owners = self.overflight_owners.get(vox)
+            if not (owners and (spec.net in owners or spec.net_class in ("power", "ground"))):
+                base += ov_p
+        # Symmetric clock-spine discipline: when a single-ended clock net routes in a symmetric
+        # differential cell, keeping its trunk near `symmetry_axis_x` gives equal common-mode P/N
+        # kickback rather than detouring down one side near one branch of a differential pair.
+        if spec.net_class == "clock" and self.symmetry_axis_x is not None and step_dir != "VIA":
+            vx, _ = self.to_xy(ix, iy)
+            base += 0.50 * abs(vx - self.symmetry_axis_x)
+        # Aggressor-Victim proximity repulsion (strong for same-layer parallel runs, mild for orthogonal cross-layer)
+        repel_nets = self.repel_map.get(spec.net)
+        if repel_nets and step_dir != "VIA":
+            for dx in (-2, -1, 0, 1, 2):
+                for dy in (-2, -1, 0, 1, 2):
+                    if dx == 0 and dy == 0:
+                        continue
+                    dist_inf = max(abs(dx), abs(dy))
+                    nb_same = self.usage.get((ix + dx, iy + dy, li))
+                    if nb_same and (nb_same & repel_nets):
+                        base += 18.0 if dist_inf == 1 else 8.0
+                        continue
+                    if dist_inf == 1:
+                        for dl in (-1, 1):
+                            nli = li + dl
+                            if 0 <= nli < self.n_layers:
+                                nb_u = self.usage.get((ix + dx, iy + dy, nli))
+                                if nb_u and (nb_u & repel_nets):
+                                    base += 2.5
+                                    break
         h = self.history.get(vox, 0.0)
         other_users = len(self.usage.get(vox, set()) - {spec.net})
         p = 1.0 + p_fac * other_users
@@ -461,6 +500,7 @@ def _emit_voxels_to_cell(
     role: str = "route",
     pin_voxel_map: Optional[Sequence[Tuple[TerminalPin, Tuple[int, int, int]]]] = None,
     emit_mode: str = "all",
+    all_terminals: Optional[Sequence[Tuple[str, float, float, int]]] = None,
 ) -> Tuple[Dict[str, float], int]:
     vox_set = set(voxels)
     seg_len_by_lyr: Dict[str, float] = defaultdict(float)
@@ -509,13 +549,18 @@ def _emit_voxels_to_cell(
                 if y is not None:
                     run_start = prev = y
 
-    # Collision-free helper checks (strict per-layer PDK spacing against ALL other nets!)
+    # Collision-free helper checks (strict per-layer PDK spacing against ALL other nets + un-emitted M2 lift pads!)
     def _has_other_net_conflict(lyr: str, x0: float, y0: float, x1: float, y1: float) -> bool:
         sp = pdk.layer_spacing(lyr) - 1e-4
         for r in cell.rects:
             if r.layer == lyr and r.net and r.net != net:
                 if r.x0 < x1 + sp and x0 < r.x1 + sp and r.y0 < y1 + sp and y0 < r.y1 + sp:
                     return True
+        if all_terminals and lyr == "M2":
+            for onet, ox, oy, oli in all_terminals:
+                if onet != net and oli <= 1:
+                    if (ox - 0.36) < x1 + sp and x0 < (ox + 0.36) + sp and (oy - 0.36) < y1 + sp and y0 < (oy + 0.36) + sp:
+                        return True
         return False
 
     def _via_orient_conflicts(bot_lyr: str, top_lyr: str, cx: float, cy: float, cuts: int, pref_h: bool) -> bool:
@@ -739,8 +784,12 @@ def _emit_grounded_companion_shields(
     if not cand_vox:
         return {}, 0
 
-    # Collect existing ground-net target voxels whose EXACT grid center physically lies INSIDE an existing ground rect!
-    gnd_rects_all = [r for r in cell.rects if r.net == shield_net and r.layer in _LAYER_IDX and r.role != "shield"]
+    # Collect ONLY real backbone ground-net target voxels (M2/M3 power rails, guard rings, or pins!)
+    # so companion shields NEVER tie into a disconnected local stub!
+    gnd_rects_all = [
+        r for r in cell.rects
+        if r.net == shield_net and r.layer in ("M2", "M3") and r.role in ("power", "guard", "pin")
+    ]
     gnd_targets: Set[Tuple[int, int, int]] = set()
     for r in gnd_rects_all:
         li = _LAYER_IDX[r.layer]
@@ -774,12 +823,18 @@ def _emit_grounded_companion_shields(
         if len(comp) >= 2:
             comps.append(comp)
 
-    grounded_vox: Set[Tuple[int, int, int]] = set()
+    sh_w = max(0.26, pdk.min_width("M2"))
+    # Gate 4 requires >=4 cuts on any via touching a power/ground net, while keeping wire role="shield" (NEVER role="power" -> avoids EM_WIDTH_VIOLATION!)
+    sh_cuts = max(4, min_cuts) if shield_net in set(cell.power_nets) else min_cuts
+    tot_sh_segs: Dict[str, float] = defaultdict(float)
+    tot_sh_vias = 0
+    all_grounded_vox: Set[Tuple[int, int, int]] = set()
     tie_spec = RoutingSpec(net=shield_net, terminals=[], width_um=0.28, net_class="ground", allowed_layers=["M1", "M2", "M3", "M4"])
     allowed_tie = set(range(1, grid.n_layers))
 
+    # Validate & emit EACH connected shield component individually so ZERO floating shield islands can ever survive!
     for comp in comps:
-        # Check if already directly touching an orthogonal 6-neighbor ground voxel
+        comp_vox: Set[Tuple[int, int, int]] = set()
         touch_tv = None
         for ix, iy, li in comp:
             for dx, dy, dl in ((0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
@@ -790,60 +845,61 @@ def _emit_grounded_companion_shields(
             if touch_tv is not None:
                 break
         if touch_tv is not None:
-            grounded_vox.add(touch_tv)
-            grounded_vox.update(comp)
+            comp_vox.add(touch_tv)
+            comp_vox.update(comp)
+        else:
+            path = _astar_to_targets(
+                grid, tie_spec, comp, gnd_targets, allowed_tie, p_fac=40.0, max_expansions=3000,
+            )
+            if path and not any(len(grid.usage.get(pv, set()) - {shield_net}) > 0 for pv in path):
+                comp_vox.update(comp)
+                comp_vox.update(path)
+        if not comp_vox:
             continue
 
-        # Otherwise try a short unobstructed A* tie from comp -> gnd_targets (max 3000 expansions)
-        path = _astar_to_targets(
-            grid, tie_spec, comp, gnd_targets, allowed_tie, p_fac=40.0, max_expansions=3000,
+        before_rect_n = len(cell.rects)
+        before_via_n = len(cell.vias)
+        c_segs, c_vias = _emit_voxels_to_cell(
+            cell, pdk, grid, shield_net, sorted(comp_vox), [],
+            width_um=sh_w, min_cuts=sh_cuts, role="shield",
         )
-        if path and not any(len(grid.usage.get(pv, set()) - {shield_net}) > 0 for pv in path):
-            grounded_vox.update(comp)
-            grounded_vox.update(path)
-
-    if not grounded_vox:
-        return {}, 0
-
-    sh_w = max(0.26, pdk.min_width("M2"))
-    # Gate 4 requires >=4 cuts on any via touching a power/ground net, while keeping wire role="shield" (NEVER role="power" -> avoids EM_WIDTH_VIOLATION!)
-    sh_cuts = max(4, min_cuts) if shield_net in set(cell.power_nets) else min_cuts
-    before_rect_n = len(cell.rects)
-    before_via_n = len(cell.vias)
-    sh_segs, sh_vias = _emit_voxels_to_cell(
-        cell, pdk, grid, shield_net, sorted(grounded_vox), [],
-        width_um=sh_w, min_cuts=sh_cuts, role="shield",
-    )
-    # Verify ZERO spacing conflict with any other net AND physical ground contact before keeping emitted shield shapes!
-    bad_sh = False
-    new_rects = cell.rects[before_rect_n:]
-    old_rects = cell.rects[:before_rect_n]
-    for r_new in new_rects:
-        sp = pdk.layer_spacing(r_new.layer)
-        for r_old in old_rects:
-            if r_old.layer == r_new.layer and r_old.net and r_old.net != shield_net:
-                if r_old.x0 < r_new.x1 + sp and r_new.x0 < r_old.x1 + sp and r_old.y0 < r_new.y1 + sp and r_new.y0 < r_old.y1 + sp:
-                    bad_sh = True
-                    break
+        bad_sh = False
+        new_rects = cell.rects[before_rect_n:]
+        old_rects = cell.rects[:before_rect_n]
+        for r_new in new_rects:
+            sp = pdk.layer_spacing(r_new.layer)
+            for r_old in old_rects:
+                if r_old.layer == r_new.layer and r_old.net and r_old.net != shield_net:
+                    if r_old.x0 < r_new.x1 + sp and r_new.x0 < r_old.x1 + sp and r_old.y0 < r_new.y1 + sp and r_new.y0 < r_old.y1 + sp:
+                        bad_sh = True
+                        break
+            if bad_sh:
+                break
+        if not bad_sh and new_rects:
+            # Verify THIS component directly touches a real backbone ground shape (M2/M3 power rail, guard ring, or pin)!
+            old_gnd = [
+                r for r in old_rects
+                if r.net == shield_net and r.layer in ("M2", "M3") and r.role in ("power", "guard", "pin")
+            ]
+            touches_gnd = any(
+                r_new.layer == r_g.layer and r_new.bbox.touches_or_intersects(r_g.bbox, tol=0.02)
+                for r_new in new_rects
+                for r_g in old_gnd
+            )
+            if not touches_gnd:
+                bad_sh = True
         if bad_sh:
-            break
-    if not bad_sh and new_rects:
-        # Verify geometric contact from emitted shield shapes to an existing pre-shield ground rect!
-        old_gnd = [r for r in old_rects if r.net == shield_net and r.layer in _LAYER_IDX]
-        touches_gnd = any(
-            r_new.layer == r_g.layer and r_new.bbox.touches_or_intersects(r_g.bbox, tol=0.02)
-            for r_new in new_rects
-            for r_g in old_gnd
-        )
-        if not touches_gnd:
-            bad_sh = True
-    if bad_sh:
-        del cell.rects[before_rect_n:]
-        del cell.vias[before_via_n:]
-        return {}, 0
+            del cell.rects[before_rect_n:]
+            del cell.vias[before_via_n:]
+            continue
+        all_grounded_vox.update(comp_vox)
+        for ly, lv in c_segs.items():
+            tot_sh_segs[ly] += lv
+        tot_sh_vias += c_vias
 
-    grid.add_route_usage(shield_net, grounded_vox)
-    return sh_segs, sh_vias
+    if all_grounded_vox:
+        grid.add_route_usage(shield_net, all_grounded_vox)
+    return dict(tot_sh_segs), tot_sh_vias
 
 
 def route_analog_nets(
@@ -855,6 +911,7 @@ def route_analog_nets(
     max_iters: int = 16,
     allow_m4_fallback: bool = True,
     hierarchy_tier: str = "block",
+    aggressor_victim_pairs: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> RoutingReport:
     """Run physics-driven PathFinder negotiated-congestion A* routing on `cell`."""
     bb = cell.bbox()
@@ -888,7 +945,13 @@ def route_analog_nets(
             k_left = int(math.ceil((symmetry_axis_x - (bb.x0 - grid.pitch)) / grid.pitch))
             grid.x0 = pdk.snap(symmetry_axis_x - k_left * grid.pitch)
             grid.nx = max(6, int(math.ceil((bb.x1 + grid.pitch - grid.x0) / grid.pitch)) + 1)
+    grid.symmetry_axis_x = symmetry_axis_x
     grid.mark_cell_obstacles(cell, clearance_um=pdk.snap_up(max(0.84, pdk.layer_spacing("M2") + 0.56)))
+    if aggressor_victim_pairs:
+        for agg_n, vic_n in aggressor_victim_pairs:
+            if agg_n and vic_n and agg_n != vic_n:
+                grid.repel_map[agg_n].add(vic_n)
+                grid.repel_map[vic_n].add(agg_n)
 
     spec_by_net = {sp.net: sp for sp in specs}
     mirror_pairs: List[Tuple[str, str]] = []
@@ -1126,7 +1189,7 @@ def route_analog_nets(
             per_net_segs[net][ly] += lv
         per_net_vias[net] += vcnt_g
 
-    # Pass 2: Emit ALL nets' terminal lifts + L-jogs with full visibility of every net's grid wires!
+    # Pass 2: Emit ALL nets' terminal lifts + L-jogs with full visibility of every net's grid wires AND future terminal pads!
     for sp in specs:
         net = sp.net
         vox = routed_voxels.get(net, [])
@@ -1134,6 +1197,7 @@ def route_analog_nets(
             cell, pdk, grid, net, vox, sp.terminals,
             width_um=sp.width_um, min_cuts=sp.min_cuts, role=sp.role,
             pin_voxel_map=net_pin_pairs.get(net), emit_mode="terminals",
+            all_terminals=all_term_coords,
         )
         for ly, lv in segs_t.items():
             per_net_segs[net][ly] += lv
