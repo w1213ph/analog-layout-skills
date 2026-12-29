@@ -19,15 +19,25 @@ This example demonstrates a complete **180 nm 1P6M + MIM20 PMOS-input Two-Stage 
 
 Instantiated with native Virtuoso IC618 PCells + live Stage-2 OA pin readback (`als_verify_pcell_readback` & `als_export_pcell_readback_json`) and verified across three physical iterations while locking the **exact same 44-device golden schematic**:
 
-| Metric | Rev 3 (Non-Abutted) | Rev 4 (1D-ABBA S/D Shared) | **Rev 5 (Zero-LOD + Flipped MIM)** | Rev 5 vs. Rev 3 |
-|---|---:|---:|---:|---:|
-| **Native Footprint (`W × H`, Area)** | `66.36 × 75.50 µm` (`5,010.2 µm²`) | `51.62 × 63.52 µm` (`3,278.9 µm²`) | **`47.66 × 62.62 µm` (`2,984.5 µm²`)** | **`-40.4%` area** |
-| **Foundry DRC / Antenna / ERC / LVS** | `407/407`, `15/15`, `8/8`, `CORRECT` | `407/407`, `15/15`, `8/8`, `CORRECT` | **`407/407`, `15/15`, `8/8`, `CORRECT`** | `0` module violations |
-| **Critical xRC Caps (`VCOMP / VMID / VOUT`)** | `14.63 / 26.35 / 27.13 fF` | `14.51 / 24.81 / 26.12 fF` | **`8.13 / 24.74 / 25.97 fF`** | **`-44.4%` `VCOMP`** |
-| **Key xRC Coupling (`VINP↔VINN` / `VOUT↔IN`)** | — | — | **`0.000 fF` / `0.117 & 0.096 fF`** | Coaxial `AVSS` shielded |
-| **`TT_27` Pre→Post `ΔAv0 / ΔUGB / ΔPM`** | `-0.14 dB` / `+1.60%` / `-1.23°` | `-0.01 dB` / `+0.62%` / `-0.91°` | **`-0.01 dB` / `+0.53%` / `-0.95°`** | `0.01 dB` gain drift |
-| **Worst 5-Corner `\|ΔAv0\|` / `Vos_sys`** | `0.23 dB` / `+0.088 mV` (`TT`) | `0.02 dB` / `+0.343 mV` (`TT`, LOD) | **`0.02 dB` / `0.043–0.081 mV` (all 5)** | **7× lower `Vos_sys`** |
-| **Paired `N=1000` MC `Vos` (`seed=2026`, Mean ± σ)** | `+0.170 ± 1.800 mV` (`5.569 mV`) | `+0.235 ± 1.745 mV` (`5.470 mV`) | **`+0.012 ± 1.827 mV` (`5.493 mV`)** | Matches pre-sim `+0.005 ± 1.818 mV` |
+| Metric | Rev 3 (Non-Abutted) | Rev 4 (1D-ABBA S/D Shared) | Rev 5 (Zero-LOD + Flipped MIM) | Rev 6A (Twin-Wing Hardened) | **Rev 6B (Single-Side MIM + Pure M1–M3 Core)** |
+|---|---:|---:|---:|---:|---:|
+| **Native Footprint (`W × H`, Area)** | `66.36 × 75.50 µm` (`5,010.2 µm²`) | `51.62 × 63.52 µm` (`3,278.9 µm²`) | `47.66 × 62.62 µm` (`2,984.5 µm²`) | `53.96 × 68.72 µm` (`3,708.1 µm²`) | **`59.13 × 69.12 µm` (`4,086.9 µm²`)** |
+| **Foundry DRC / ANT / ERC / LVS** | `407/407`, `15/15`, `8/8`, `CORRECT` | `407/407`, `15/15`, `8/8`, `CORRECT` | `407/407`, `15/15`, `8/8`, `CORRECT` | `407/407`, `15/15`, `8/8`, `CORRECT` | **`407/407`, `15/15`, `8/8`, `CORRECT`** |
+| **Active-Core `M4` Length (OA)** | — | — | `334.53 µm` (6 nets) | `345.40 µm` (5 nets) | **`6.00 µm` (`-98.2%`, 0 µm core routing!)** |
+| **Well/Sub Tap Cuts (`M1_NW+M1_SUB`)** | — | — | `464` cuts | `1,244` cuts | **`1,496` cuts (`3.22×` denser)** |
+| **DC-OP `AVDD` Drop / `AVSS` Bounce** | — | — | `384.6 / 366.7 µV` | `176.6 / 160.6 µV` | **`176.6 / 160.6 µV` (`-54% / -56%`)** |
+| **Mirror `MB0/M5/M7` Source Spread** | — | — | `126.1 µV` | `75.4 µV` | **`75.4 µV` (`-40.2%`)** |
+| **xRC Caps (`VCOMP / VMID / VOUT`)** | `14.63 / 26.35 / 27.13 fF` | `14.51 / 24.81 / 26.12 fF` | `8.13 / 24.74 / 25.97 fF` | `7.58 / 25.68 / 28.52 fF` | **`4.97 / 23.87 / 20.22 fF` (`-39%` `VCOMP`, `-22%` `VOUT`)** |
+| **xRC `VINP / VINN` Cap & Mismatch** | — | — | `16.30 / 14.41 fF` (`12.3%`) | `13.27 / 13.54 fF` (`2.0%`) | **`10.84 / 10.65 fF` (`1.7%`, `-33.5%` lower)** |
+| **xRC `VOUT↔IN` / `VCOMP↔IN` Coupling** | — | — | `0.117 / 0.064 fF` | `0.091 / 0.064 fF` | **`0.0000 / 0.0000 fF` (physically eliminated!)** |
+| **`TT_27` `Av0 / UGB / PM / GM`** | `81.72 dB / 42.51 MHz / 80.78°` | `81.85 dB / 42.10 MHz / 81.10°` | `81.85 dB / 42.10 MHz / 81.08° / 22.31 dB` | `81.86 dB / 42.14 MHz / 81.15° / 22.47 dB` | **`81.86 dB / 42.20 MHz / 81.35° / 22.47 dB`** |
+| **`TT_27` `PSRR+ / PSRR- / CMRR`** | — | — | `88.65 / 86.07 / 83.35 dB` | `88.98 / 86.09 / 83.52 dB` | **`88.98 / 86.09 / 83.52 dB`** |
+| **Paired `N=1000` MC `Vos` (`seed=2026`, `\|μ\|+3σ`)** | `+0.170 ± 1.800 mV` (`5.569 mV`) | `+0.235 ± 1.745 mV` (`5.470 mV`) | `+0.060 ± 1.768 mV` (`5.363 mV`) | `+0.060 ± 1.723 mV` (`5.228 mV`) | **`+0.060 ± 1.723 mV` (`5.228 mV`, beats schematic `5.460 mV`)** |
+
+### Single-Ended MIM Ablation Takeaway (Rev 6A vs. Rev 6B)
+- **Rev 6A** kept twin-wing left/right MIM symmetry for visual aesthetics, which forced `345.4 µm` of `M4` buses over the active core and inflated `VOUT` (`28.52 fF`) and `VCOMP` (`7.58 fF`) parasitics.
+- **Rev 6B** concentrated the single-ended parallel Miller bank on the right behind a full-height `AVSS` P+ substrate isolation wall, rotated `RZ_0` to `R270`, and routed coaxial-shielded `VINP/VINN` out the left strictly on `M3`. Every signal net dropped in capacitance (`VCOMP -38.9%`, `VOUT -22.1%`, `VINP/N -33.5%`), `VOUT↔IN` & `VCOMP↔IN` coupling dropped to **`0.0000 fF`**, `M4` over the active core dropped to **`0.00 µm`** (only `6.00 µm` of vertical via landing pads into the MIM bank), and `PM` increased to **`81.35°`**.
+- **Honest Verification Scope**: Foundry CMP Density remains `NOT RUN` (no standalone module-level density deck in the target PDK directory; to be run at full-chip integration), and the macro has not yet been silicon-measured.
 
 ### Root-Cause Proof of Rev 4 → Rev 5 Offset Elimination (Real Calibre xRC `SA/SB` + Paired `N=1000` MC)
 - **Diff Pair (`M1` vs `M2`)**: Both Rev 4 and Rev 5 achieve mathematically identical `SA/SB` sets (`mean 1/LOD = 0.5149 µm⁻¹`, `WPE sca = 0.0000`).

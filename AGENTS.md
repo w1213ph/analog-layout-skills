@@ -29,7 +29,8 @@
    - 同时运行 `python scripts/new_layout_task.py` 建立独立任务目录，填写受控文档并核查 PDK 器件硬约束（单段电阻上限、最小指宽等）。
 
 2. **阶段 2 · 双方案定量 Floorplan、父子接口契约与负责人拍板**
-   - 必须先核算真实器件总面积，允许信号链合理折叠成紧凑矩形，并先定位片上电感/大电容阵等无源骨架；提出 **至少 2 套具有实质差异** 的 Floorplan 方案，定量对比长宽比、Device Footprint 与 Effective Occupancy、关键敏感线长度、隔离/去耦墙与 3D MIM 策略。
+   - 面对任何陌生模拟电路，**优先运行 `python scripts/auto_synthesize.py --cdl <netlist.cdl> --top <TOP> --pdk <pdk.json>`（Engine 3 → Engine 4 → Engine 5 + 内联 Engine 1/2）**自动完成图论拓扑识别、2D 软模块 Shape Curve 多方案搜索（自动消除细高 1D 塔与无依据大黑区、剥离启动支路并生成等高折叠阵列），不得针对特定电路硬编码布局或凭直觉 1D 机械堆叠。
+   - 必须先核算真实器件总面积，允许信号链合理折叠成紧凑矩形，并先定位片上电感/大电容阵等无源骨架；提出 **至少 2 套具有实质差异** 的 Floorplan 方案，定量对比长宽比、Device Footprint 与 Effective Occupancy、关键敏感线长度、隔离/去耦墙与 3D MIM 策略（区分单端集中并联 vs 差分双翼）。
    - 明确**父子级 `InterfaceContract`（相邻边、金属层、线宽、节距、正负引脚顺序）**与**跨级共享对称链 `ChainSymmetrySpec`（`X=0` 或 `Y=0`）**。
    - 输出带实际尺寸标注的 Floorplan 图和 `floorplan_review.md`，**等待用户（电路设计负责人）明确批准后，才能进入全面版图绘制**。
 

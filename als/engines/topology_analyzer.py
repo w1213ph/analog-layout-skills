@@ -1,0 +1,967 @@
+"""Engine 3 — General Graph-Based Analog Topology & Layout Constraint Analyzer.
+
+Inspired by ALIGN (graph/hierarchy extraction) and MAGICAL S3DET (graph-similarity
+symmetry detection), implemented cleanly in pure Python with ZERO circuit-name or
+instance-name hardcoding:
+
+  * Parses any flattened SPICE/CDL `ParsedCircuit` (OTA, Bandgap, LDO, Comparator,
+    Folded-Cascode, TIA, PPF, SAR preamp, etc.) strictly from device-pin bipartite
+    graph structure and electrical parameters (model, W, L, nf, m, R, C, area).
+  * Automatically extracts:
+      1. Differential pairs & cross-coupled pairs
+      2. Active differential loads (auto-tagged for paired zero-LOD ABBA)
+      3. Multi-branch current mirrors with atomic unit quantization & integer ratios
+      4. Cascode stacks with global intermediate-node fanout safety (`uncontacted_sd_eligible`)
+      5. Ratioed resistor banks, BJT/diode 1:N arrays, and capacitor banks
+         (explicitly distinguishing `DIFFERENTIAL_MATCHED_CAP` vs `SINGLE_ENDED_PARALLEL_CAP`)
+      6. S3DET-style Weisfeiler-Lehman structural symmetry pairs & repeated isomorphic tiles
+      7. Core vs. startup/auxiliary partitioning (prevents stray devices breaking symmetry)
+      8. High-Z/sensitive nodes, differential net pairs, output-to-input isolation repulsion,
+         well/substrate isolation walls, and decoupled multi-point power/guard-ring policy.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from collections import defaultdict, deque
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from ..plan_checker import FlattenedDevice, ParsedCircuit
+
+
+_VDD_PAT = re.compile(r"^(?:A|D|IO)?V(?:DD|CC)\w*$", re.I)
+_VSS_PAT = re.compile(r"^(?:A|D|IO)?V(?:SS|EE)\w*$|^(?:A|D)?GND\w*$|^0$|^SUB\w*$", re.I)
+_CLK_PAT = re.compile(r"(?:^|_)(?:CLK|PHI\d*|RST|CK|LO[IQPN]?)(?:$|_)", re.I)
+
+
+def _device_flavor(dev: FlattenedDevice) -> str:
+    """Classify device physical family strictly from prefix + model string."""
+    pfx = dev.prefix.upper()
+    m = dev.model.lower()
+    if pfx == "R" or any(k in m for k in ("res", "rpp", "rnp", "rnd", "rpd", "poly_r")):
+        return "resistor"
+    if pfx == "C" or any(k in m for k in ("mim", "mom", "cap", "cmim")):
+        return "capacitor"
+    if pfx == "Q" or any(k in m for k in ("pnp", "npn", "bjt")):
+        return "bjt"
+    if pfx == "D" or "dio" in m:
+        return "diode"
+    if pfx == "M" or len(dev.terminals) == 4:
+        if m.startswith("p") or "pmos" in m or "pfet" in m or "pch" in m or "p18" in m or "p33" in m:
+            return "pmos"
+        return "nmos"
+    return "other"
+
+
+def _mos_dims(dev: FlattenedDevice) -> Tuple[float, float, int, int, float]:
+    """Return (fw_um, l_um, nf, m, w_eff_um) normalized to micrometers."""
+    raw_w = dev.params.get("w") or dev.params.get("fw") or dev.params.get("wf") or 1e-6
+    raw_l = dev.params.get("l") or 0.5e-6
+    raw_nf = dev.params.get("nf", dev.params.get("fingers"))
+    m_raw = max(1, int(round(dev.params.get("m", dev.params.get("mr", 1.0)))))
+    w_um = raw_w * 1e6 if raw_w < 1e-3 else raw_w
+    l_um = raw_l * 1e6 if raw_l < 1e-3 else raw_l
+
+    # Commercial CDL convention (e.g. w=4.5u l=0.8u m=2 with no explicit nf): m encodes fingers per unit!
+    if raw_nf is None and ("fw" not in dev.params and "wf" not in dev.params) and m_raw in (2, 4, 6, 8):
+        nf = m_raw
+        m = 1
+        fw_um = w_um
+        w_eff = fw_um * nf * m
+        return round(fw_um, 4), round(l_um, 4), nf, m, round(w_eff, 4)
+
+    nf = max(1, int(round(raw_nf if raw_nf is not None else 1.0)))
+    m = m_raw
+    # When 'fw' is explicitly present, w_eff = fw * nf * m; when 'w' is present alongside nf>1,
+    # check if w/nf is tiny (<0.22um -> w was already per-finger!).
+    if "fw" in dev.params or "wf" in dev.params:
+        fw_um = w_um
+        w_eff = fw_um * nf * m
+    else:
+        if nf > 1 and (w_um / nf) >= 0.22:
+            fw_um = w_um / nf
+            w_eff = w_um * m
+        else:
+            fw_um = w_um
+            w_eff = fw_um * nf * m
+    return round(fw_um, 4), round(l_um, 4), nf, m, round(w_eff, 4)
+
+
+def _is_shorted_dummy(dev: FlattenedDevice, flavor: str) -> bool:
+    vals = set(dev.terminals.values())
+    if flavor in ("nmos", "pmos"):
+        return len(vals) == 1
+    if flavor in ("resistor", "capacitor", "diode"):
+        return len(vals) == 1
+    return False
+
+
+def _quantize_unit_ratios(values: Sequence[float], tol: float = 0.08) -> Tuple[float, List[int]]:
+    """Find a clean atomic unit value and integer counts for a list of positive sizes."""
+    pos = [v for v in values if v > 0]
+    if not pos:
+        return 1.0, [1] * len(values)
+    vmin = min(pos)
+    # Try dividing vmin by 1, 2, 3, 4 to see if all sizes become clean integers
+    for div in (1, 2, 3, 4):
+        u = vmin / div
+        ratios = [max(1, int(round(v / u))) for v in values]
+        max_err = max(abs(v - r * u) / max(v, 1e-12) for v, r in zip(values, ratios))
+        if max_err <= tol and sum(ratios) <= 64:
+            # Reduce by GCD only if div > 1 made everything even
+            g = ratios[0]
+            for r in ratios[1:]:
+                g = math.gcd(g, r)
+            if g > 1:
+                ratios = [r // g for r in ratios]
+                u *= g
+            return round(u, 4), ratios
+    return round(vmin, 4), [max(1, int(round(v / vmin))) for v in values]
+
+
+@dataclass
+class FunctionalBlock:
+    """A topology-recognized analog functional block ready for Engine 4 soft-module packing."""
+
+    block_id: str
+    block_type: str
+    # diff_pair | active_load | cross_coupled | current_mirror | cascode_stack |
+    # resistor_bank | cap_bank | bjt_array | gain_stage | auxiliary
+    flavor: str  # pmos | nmos | resistor | capacitor | bjt | mixed
+    devices: List[str]
+    ratios: Dict[str, int] = field(default_factory=dict)
+    unit_params: Dict[str, float] = field(default_factory=dict)
+    matching_policy: str = "NONE"
+    # 2D_COMMON_CENTROID | PAIRED_ZERO_LOD_ABBA | INTERDIGITATED_ABUTTED |
+    # UNCONTACTED_CASCODE_ABUT | FOLDED_UNIFORM_ARRAY | CONCENTRATED_SINGLE_SIDE |
+    # MIRRORED_TWIN_WINGS | NONE
+    sd_sharing: bool = False
+    requires_dummies: bool = False
+    dummy_tie_net: str = ""
+    symmetry_self: bool = False
+    symmetric_partner_block: Optional[str] = None
+    well_domain: str = "PSUB"  # PSUB | NW_AVDD | NW_ISOLATED | PASSIVE
+    stage_index: int = 0  # signal-flow topological stage (0=input/bias, higher=output)
+    is_auxiliary: bool = False
+    nets: List[str] = field(default_factory=list)
+    high_swing_output: bool = False
+
+
+@dataclass
+class NetConstraint:
+    net: str
+    role: str  # power | ground | diff_in | diff_out | high_z | bias | clock | signal | cascode_internal
+    hpwl_weight: float = 1.0
+    preferred_layers: List[str] = field(default_factory=lambda: ["M1", "M2", "M3"])
+    forbid_upper_layers: List[str] = field(default_factory=lambda: ["M5", "M6"])
+    shield_requested: bool = False
+    shield_net: str = ""
+    diff_partner: Optional[str] = None
+    fanout: int = 0
+    estimated_current_mA: float = 0.05
+
+
+@dataclass
+class TopologyAnalysis:
+    top_cell: str
+    cdl_sha256: str
+    ports: List[str]
+    power_nets: List[str]
+    ground_nets: List[str]
+    active_device_count: int
+    existing_dummy_count: int
+    blocks: List[FunctionalBlock]
+    net_constraints: Dict[str, NetConstraint]
+    diff_net_pairs: List[Tuple[str, str]]
+    symmetry_device_pairs: List[Tuple[str, str]]
+    isomorphic_tile_groups: List[List[str]]
+    isolation_requirements: List[Dict[str, Any]]
+    power_guard_policy: Dict[str, Any]
+    cascode_uncontacted_nodes: List[str]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def _infer_power_ground_nets(circuit: ParsedCircuit) -> Tuple[List[str], List[str]]:
+    """Identify power/ground rails using BOTH bulk/body connectivity and standard supply cues."""
+    bulk_counts_p: Dict[str, int] = defaultdict(int)
+    bulk_counts_n: Dict[str, int] = defaultdict(int)
+    for d in circuit.devices:
+        flv = _device_flavor(d)
+        if flv == "pmos" and "B" in d.terminals:
+            bulk_counts_p[d.terminals["B"]] += 1
+        elif flv == "nmos" and "B" in d.terminals:
+            bulk_counts_n[d.terminals["B"]] += 1
+
+    power_nets: Set[str] = set()
+    ground_nets: Set[str] = set()
+    for net in circuit.net_endpoints:
+        if _VDD_PAT.match(net):
+            power_nets.add(net)
+        elif _VSS_PAT.match(net):
+            ground_nets.add(net)
+
+    # Purely graph-based fallback when supply names are non-standard (e.g. "SUP_HI", "RET_0"):
+    if not power_nets and bulk_counts_p:
+        top_p = max(bulk_counts_p.items(), key=lambda kv: kv[1])[0]
+        if top_p not in ground_nets:
+            power_nets.add(top_p)
+    if not ground_nets and bulk_counts_n:
+        top_n = max(bulk_counts_n.items(), key=lambda kv: kv[1])[0]
+        if top_n not in power_nets:
+            ground_nets.add(top_n)
+
+    return sorted(power_nets), sorted(ground_nets)
+
+
+def _wl_structural_signatures(
+    active_devs: Sequence[FlattenedDevice],
+    flavors: Dict[str, str],
+    supply_nets: Set[str],
+    rounds: int = 2,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """S3DET-inspired Weisfeiler-Lehman 2-hop pin-typed bipartite coloring (zero name reliance!)."""
+    # Initial device color: (flavor, rounded_L_or_val, is_diode_connected)
+    dev_col: Dict[str, str] = {}
+    for d in active_devs:
+        flv = flavors[d.inst_path]
+        if flv in ("nmos", "pmos"):
+            fw, l_um, nf, m, w_eff = _mos_dims(d)
+            diode = d.terminals.get("G") == d.terminals.get("D")
+            # Round W_eff to 2 sig figs so symmetric matched pairs collide identically
+            dev_col[d.inst_path] = f"{flv}|L={round(l_um,2)}|W={round(w_eff,1)}|diode={int(diode)}"
+        elif flv == "resistor":
+            r_val = d.params.get("r") or d.params.get("l") or 0.0
+            dev_col[d.inst_path] = f"res|{d.model.lower()}|{r_val:.2g}"
+        elif flv == "capacitor":
+            c_val = d.params.get("c") or d.params.get("w") or 0.0
+            dev_col[d.inst_path] = f"cap|{d.model.lower()}|{c_val:.2g}"
+        elif flv == "bjt":
+            m_val = d.params.get("m", 1.0)
+            dev_col[d.inst_path] = f"bjt|{d.model.lower()}|m={round(m_val,2)}"
+        else:
+            dev_col[d.inst_path] = f"{flv}|{d.model.lower()}"
+
+    net_to_pins: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    for d in active_devs:
+        for tname, net in d.terminals.items():
+            if tname == "B":
+                continue
+            net_to_pins[net].append((d.inst_path, tname))
+
+    net_col: Dict[str, str] = {}
+    for net in net_to_pins:
+        if net in supply_nets:
+            net_col[net] = f"SUP:{net}"
+        else:
+            net_col[net] = f"NET:deg={len(net_to_pins[net])}"
+
+    for _ in range(rounds):
+        new_net_col: Dict[str, str] = {}
+        for net, plist in net_to_pins.items():
+            if net in supply_nets:
+                new_net_col[net] = net_col[net]
+            else:
+                toks = sorted(f"{t}:{dev_col[dp]}" for dp, t in plist)
+                h = hashlib.md5("|".join(toks).encode()).hexdigest()[:10]
+                new_net_col[net] = f"N:{h}"
+        net_col = new_net_col
+
+        new_dev_col: Dict[str, str] = {}
+        for d in active_devs:
+            toks = sorted(
+                f"{t}:{net_col.get(net, 'EXT')}"
+                for t, net in d.terminals.items()
+                if t != "B"
+            )
+            h = hashlib.md5(f"{dev_col[d.inst_path]}||{'|'.join(toks)}".encode()).hexdigest()[:10]
+            new_dev_col[d.inst_path] = f"{flavors[d.inst_path]}:{h}"
+        dev_col = new_dev_col
+
+    return dev_col, net_col
+
+
+def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
+    """Analyze ANY flattened SPICE/CDL circuit and synthesize complete layout constraints."""
+    power_nets, ground_nets = _infer_power_ground_nets(circuit)
+    power_set = set(power_nets)
+    ground_set = set(ground_nets)
+    supply_set = power_set | ground_set
+    primary_vdd = power_nets[0] if power_nets else "VDD"
+    primary_vss = ground_nets[0] if ground_nets else "VSS"
+
+    flavors: Dict[str, str] = {d.inst_path: _device_flavor(d) for d in circuit.devices}
+    active_devs: List[FlattenedDevice] = []
+    dummy_devs: List[FlattenedDevice] = []
+    for d in circuit.devices:
+        if _is_shorted_dummy(d, flavors[d.inst_path]):
+            dummy_devs.append(d)
+        else:
+            active_devs.append(d)
+
+    dev_map: Dict[str, FlattenedDevice] = {d.inst_path: d for d in active_devs}
+    mos_devs = [d for d in active_devs if flavors[d.inst_path] in ("nmos", "pmos")]
+
+    # Global pin fanout per net across active devices + top ports
+    net_fanout: Dict[str, int] = defaultdict(int)
+    net_pin_roles: Dict[str, Set[str]] = defaultdict(set)
+    net_devices: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    port_set = set(circuit.ports)
+    for pt in circuit.ports:
+        net_fanout[pt] += 1
+        net_pin_roles[pt].add("PORT")
+    for d in active_devs:
+        flv = flavors[d.inst_path]
+        for tname, net in d.terminals.items():
+            if tname == "B":
+                continue
+            net_fanout[net] += 1
+            net_pin_roles[net].add(f"{flv}.{tname}")
+            net_devices[net].append((d.inst_path, tname))
+
+    # Merge parallel identical-net active MOS units into logical electrical devices
+    # (critical when CDL is already expanded into M1_u0..M1_u3 unit instances!)
+    sig_groups: Dict[Tuple[str, str, str, str, str, str, float], List[FlattenedDevice]] = defaultdict(list)
+    for d in mos_devs:
+        fw, l_um, nf, m, w_eff = _mos_dims(d)
+        key = (
+            flavors[d.inst_path],
+            d.model.lower(),
+            d.terminals.get("D", ""),
+            d.terminals.get("G", ""),
+            d.terminals.get("S", ""),
+            d.terminals.get("B", ""),
+            round(l_um, 3),
+        )
+        sig_groups[key].append(d)
+
+    # Logical MOS nodes representing each distinct electrical transistor (aggregating parallel units)
+    @dataclass
+    class _LogicalMos:
+        lid: str
+        flavor: str
+        model: str
+        d_net: str
+        g_net: str
+        s_net: str
+        b_net: str
+        l_um: float
+        unit_fw_um: float
+        unit_nf: int
+        total_w_eff: float
+        insts: List[str]
+
+    logical_mos: List[_LogicalMos] = []
+    for idx, (key, grp) in enumerate(sorted(sig_groups.items(), key=lambda kv: sorted(x.inst_path for x in kv[1])[0])):
+        flv, mdl, dn, gn, sn, bn, l_um = key
+        dims = [_mos_dims(x) for x in grp]
+        tot_w = round(sum(x[4] for x in dims), 4)
+        logical_mos.append(
+            _LogicalMos(
+                lid=f"LMOS_{idx}",
+                flavor=flv,
+                model=mdl,
+                d_net=dn,
+                g_net=gn,
+                s_net=sn,
+                b_net=bn,
+                l_um=l_um,
+                unit_fw_um=dims[0][0],
+                unit_nf=dims[0][2],
+                total_w_eff=tot_w,
+                insts=sorted(x.inst_path for x in grp),
+            )
+        )
+
+    claimed_lids: Set[str] = set()
+    blocks: List[FunctionalBlock] = []
+    diff_net_pairs: List[Tuple[str, str]] = []
+    cascode_uncontacted_nodes: List[str] = []
+    blk_seq = 0
+
+    def _next_id(prefix: str) -> str:
+        nonlocal blk_seq
+        blk_seq += 1
+        return f"{prefix}_{blk_seq}"
+
+    # ------------------------------------------------------------------
+    # 1. Cross-Coupled Pairs (A.G == B.D, B.G == A.D, A.S == B.S)
+    # ------------------------------------------------------------------
+    for i in range(len(logical_mos)):
+        a = logical_mos[i]
+        if a.lid in claimed_lids:
+            continue
+        for j in range(i + 1, len(logical_mos)):
+            b = logical_mos[j]
+            if b.lid in claimed_lids:
+                continue
+            if (
+                a.flavor == b.flavor
+                and a.model == b.model
+                and abs(a.l_um - b.l_um) <= 0.02
+                and (a.s_net == b.s_net or (a.s_net not in supply_set and b.s_net not in supply_set))
+                and a.g_net == b.d_net
+                and b.g_net == a.d_net
+                and a.d_net != b.d_net
+                and a.d_net not in supply_set
+                and b.d_net not in supply_set
+            ):
+                claimed_lids.update([a.lid, b.lid])
+                u_w, rats = _quantize_unit_ratios([a.total_w_eff, b.total_w_eff])
+                tie = primary_vdd if a.flavor == "pmos" else primary_vss
+                blocks.append(
+                    FunctionalBlock(
+                        block_id=_next_id("XCPL"),
+                        block_type="cross_coupled",
+                        flavor=a.flavor,
+                        devices=a.insts + b.insts,
+                        ratios={"A": max(2, rats[0]), "B": max(2, rats[1])},
+                        unit_params={"fw_um": a.unit_fw_um, "l_um": a.l_um, "nf": a.unit_nf, "total_w_um": round(a.total_w_eff + b.total_w_eff, 4)},
+                        matching_policy="PAIRED_ZERO_LOD_ABBA",
+                        sd_sharing=True,
+                        requires_dummies=True,
+                        dummy_tie_net=tie,
+                        symmetry_self=True,
+                        well_domain="NW_AVDD" if a.flavor == "pmos" else "PSUB",
+                        stage_index=1,
+                        nets=sorted({a.d_net, a.g_net, a.s_net, b.d_net, b.g_net}),
+                    )
+                )
+                pair = tuple(sorted([a.d_net, b.d_net]))
+                if pair not in diff_net_pairs:
+                    diff_net_pairs.append(pair)
+                break
+
+    # ------------------------------------------------------------------
+    # 2. Differential Pairs (same flavor/model/L, shared non-supply S, distinct G)
+    # ------------------------------------------------------------------
+    diff_drain_pairs: List[Tuple[str, str, str]] = []  # (d_net_a, d_net_b, dp_block_id)
+    for i in range(len(logical_mos)):
+        a = logical_mos[i]
+        if a.lid in claimed_lids or a.s_net in supply_set:
+            continue
+        for j in range(i + 1, len(logical_mos)):
+            b = logical_mos[j]
+            if b.lid in claimed_lids:
+                continue
+            if (
+                a.flavor == b.flavor
+                and a.model == b.model
+                and abs(a.l_um - b.l_um) <= 0.02
+                and a.s_net == b.s_net
+                and a.g_net != b.g_net
+                and a.d_net != b.d_net
+                and a.g_net not in supply_set
+                and b.g_net not in supply_set
+                and 0.85 <= (a.total_w_eff / max(b.total_w_eff, 1e-6)) <= 1.18
+            ):
+                claimed_lids.update([a.lid, b.lid])
+                tie = primary_vdd if a.flavor == "pmos" else primary_vss
+                bid = _next_id("DIFF")
+                n_units_each = max(2, len(a.insts), len(b.insts))
+                blocks.append(
+                    FunctionalBlock(
+                        block_id=bid,
+                        block_type="diff_pair",
+                        flavor=a.flavor,
+                        devices=a.insts + b.insts,
+                        ratios={"P": n_units_each, "N": n_units_each},
+                        unit_params={"fw_um": a.unit_fw_um, "l_um": a.l_um, "nf": a.unit_nf, "total_w_um": round(a.total_w_eff + b.total_w_eff, 4)},
+                        matching_policy="2D_COMMON_CENTROID",
+                        sd_sharing=True,
+                        requires_dummies=True,
+                        dummy_tie_net=tie,
+                        symmetry_self=True,
+                        well_domain="NW_AVDD" if a.flavor == "pmos" else "PSUB",
+                        stage_index=1,
+                        nets=sorted({a.d_net, a.g_net, a.s_net, b.d_net, b.g_net}),
+                    )
+                )
+                gp = tuple(sorted([a.g_net, b.g_net]))
+                if gp not in diff_net_pairs:
+                    diff_net_pairs.append(gp)
+                diff_drain_pairs.append((a.d_net, b.d_net, bid))
+                break
+
+    # ------------------------------------------------------------------
+    # 3. Active Differential Loads (2 MOS sharing S & G whose drains tie to diff-pair drains!)
+    # ------------------------------------------------------------------
+    for da_net, db_net, dp_bid in diff_drain_pairs:
+        cands_a = [m for m in logical_mos if m.lid not in claimed_lids and m.d_net == da_net]
+        cands_b = [m for m in logical_mos if m.lid not in claimed_lids and m.d_net == db_net]
+        matched = False
+        for a in cands_a:
+            for b in cands_b:
+                if (
+                    a.lid != b.lid
+                    and a.flavor == b.flavor
+                    and a.model == b.model
+                    and abs(a.l_um - b.l_um) <= 0.02
+                    and a.s_net == b.s_net
+                    and a.g_net == b.g_net
+                    and 0.85 <= (a.total_w_eff / max(b.total_w_eff, 1e-6)) <= 1.18
+                ):
+                    claimed_lids.update([a.lid, b.lid])
+                    tie = primary_vdd if a.flavor == "pmos" else primary_vss
+                    n_each = max(2, len(a.insts), len(b.insts))
+                    blocks.append(
+                        FunctionalBlock(
+                            block_id=_next_id("LOAD"),
+                            block_type="active_load",
+                            flavor=a.flavor,
+                            devices=a.insts + b.insts,
+                            ratios={"L": n_each, "R": n_each},
+                            unit_params={"fw_um": a.unit_fw_um, "l_um": a.l_um, "nf": a.unit_nf, "total_w_um": round(a.total_w_eff + b.total_w_eff, 4)},
+                            matching_policy="PAIRED_ZERO_LOD_ABBA",
+                            sd_sharing=True,
+                            requires_dummies=True,
+                            dummy_tie_net=tie,
+                            symmetry_self=True,
+                            well_domain="NW_AVDD" if a.flavor == "pmos" else "PSUB",
+                            stage_index=2,
+                            nets=sorted({a.d_net, a.g_net, a.s_net, b.d_net}),
+                        )
+                    )
+                    matched = True
+                    break
+            if matched:
+                break
+
+    # ------------------------------------------------------------------
+    # 4. Cascode Stacks (same flavor, M_bot.D == M_top.S, non-supply intermediate)
+    # ------------------------------------------------------------------
+    for bot in logical_mos:
+        if bot.lid in claimed_lids or bot.d_net in supply_set:
+            continue
+        tops = [
+            t for t in logical_mos
+            if t.lid not in claimed_lids
+            and t.lid != bot.lid
+            and t.flavor == bot.flavor
+            and t.s_net == bot.d_net
+            and t.d_net != bot.s_net
+        ]
+        if len(tops) == 1:
+            top = tops[0]
+            mid_net = bot.d_net
+            # Exact global fanout check (matches Fix #2 in Engine 1!)
+            uncontacted_ok = (net_fanout[mid_net] == 2) and (mid_net not in port_set)
+            if uncontacted_ok:
+                cascode_uncontacted_nodes.append(mid_net)
+            claimed_lids.update([bot.lid, top.lid])
+            tie = primary_vdd if bot.flavor == "pmos" else primary_vss
+            blocks.append(
+                FunctionalBlock(
+                    block_id=_next_id("CASC"),
+                    block_type="cascode_stack",
+                    flavor=bot.flavor,
+                    devices=bot.insts + top.insts,
+                    ratios={"BOT": max(1, len(bot.insts)), "TOP": max(1, len(top.insts))},
+                    unit_params={"fw_um": max(bot.unit_fw_um, top.unit_fw_um), "l_um": bot.l_um, "nf": bot.unit_nf, "total_w_um": round(bot.total_w_eff + top.total_w_eff, 4)},
+                    matching_policy="UNCONTACTED_CASCODE_ABUT" if uncontacted_ok else "INTERDIGITATED_ABUTTED",
+                    sd_sharing=True,
+                    requires_dummies=True,
+                    dummy_tie_net=tie,
+                    symmetry_self=True,
+                    well_domain="NW_AVDD" if bot.flavor == "pmos" else "PSUB",
+                    stage_index=2,
+                    nets=sorted({bot.s_net, bot.g_net, mid_net, top.g_net, top.d_net}),
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # 5. Multi-Branch Current Mirrors (same flavor/model/L, common G & S)
+    # ------------------------------------------------------------------
+    cm_buckets: Dict[Tuple[str, str, float, str, str], List[_LogicalMos]] = defaultdict(list)
+    for m in logical_mos:
+        if m.lid in claimed_lids or m.g_net in supply_set:
+            continue
+        cm_buckets[(m.flavor, m.model, round(m.l_um, 2), m.g_net, m.s_net)].append(m)
+
+    for (flv, mdl, l_um, gn, sn), members in sorted(cm_buckets.items()):
+        has_diode = any(m.d_net == m.g_net for m in members)
+        if len(members) >= 2 and (has_diode or sn in supply_set):
+            for m in members:
+                claimed_lids.add(m.lid)
+            u_w, rats = _quantize_unit_ratios([m.total_w_eff for m in members])
+            ratio_map = {f"B{i}": r for i, r in enumerate(rats)}
+            tie = primary_vdd if flv == "pmos" else primary_vss
+            # Check if any branch drives an output port
+            drives_out = any(m.d_net in port_set and m.d_net not in supply_set and m.d_net != m.g_net for m in members)
+            blocks.append(
+                FunctionalBlock(
+                    block_id=_next_id("CMIR"),
+                    block_type="current_mirror",
+                    flavor=flv,
+                    devices=[inst for m in members for inst in m.insts],
+                    ratios=ratio_map,
+                    unit_params={"fw_um": members[0].unit_fw_um, "l_um": l_um, "nf": members[0].unit_nf, "unit_w_um": u_w, "total_w_um": round(sum(m.total_w_eff for m in members), 4)},
+                    matching_policy="2D_COMMON_CENTROID" if (len(members) == 2 and max(rats) >= 4) else "INTERDIGITATED_ABUTTED",
+                    sd_sharing=True,
+                    requires_dummies=True,
+                    dummy_tie_net=tie,
+                    symmetry_self=True,
+                    well_domain="NW_AVDD" if flv == "pmos" else "PSUB",
+                    stage_index=0 if not drives_out else 3,
+                    nets=sorted({n for m in members for n in (m.d_net, m.g_net, m.s_net)}),
+                    high_swing_output=drives_out,
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # 6. Remaining Active MOS -> Gain Stage (output/power) vs. Auxiliary/Startup
+    # ------------------------------------------------------------------
+    # Identify core nets already touched by matched blocks
+    core_nets: Set[str] = set()
+    for blk in blocks:
+        core_nets.update(n for n in blk.nets if n not in supply_set)
+
+    aux_mos: List[_LogicalMos] = []
+    for m in logical_mos:
+        if m.lid in claimed_lids:
+            continue
+        claimed_lids.add(m.lid)
+        drives_port = (m.d_net in port_set and m.d_net not in supply_set)
+        is_large = (m.total_w_eff >= 15.0) or (len(m.insts) >= 2)
+        touches_core = any(n in core_nets for n in (m.g_net, m.d_net, m.s_net) if n not in supply_set)
+        if drives_port or (is_large and touches_core):
+            tie = primary_vdd if m.flavor == "pmos" else primary_vss
+            n_u = max(2, len(m.insts))
+            blocks.append(
+                FunctionalBlock(
+                    block_id=_next_id("GAIN"),
+                    block_type="gain_stage",
+                    flavor=m.flavor,
+                    devices=list(m.insts),
+                    ratios={"M": n_u},
+                    unit_params={"fw_um": m.unit_fw_um, "l_um": m.l_um, "nf": m.unit_nf, "total_w_um": m.total_w_eff},
+                    matching_policy="INTERDIGITATED_ABUTTED",
+                    sd_sharing=True,
+                    requires_dummies=True,
+                    dummy_tie_net=tie,
+                    symmetry_self=True,
+                    well_domain="NW_AVDD" if m.flavor == "pmos" else "PSUB",
+                    stage_index=3,
+                    nets=sorted({m.d_net, m.g_net, m.s_net}),
+                    high_swing_output=drives_port,
+                )
+            )
+        else:
+            aux_mos.append(m)
+
+    if aux_mos:
+        # Group auxiliary/startup devices cleanly by flavor so they never disrupt core symmetry!
+        by_flv: Dict[str, List[_LogicalMos]] = defaultdict(list)
+        for m in aux_mos:
+            by_flv[m.flavor].append(m)
+        for flv, mlst in sorted(by_flv.items()):
+            tie = primary_vdd if flv == "pmos" else primary_vss
+            blocks.append(
+                FunctionalBlock(
+                    block_id=_next_id("AUX"),
+                    block_type="auxiliary",
+                    flavor=flv,
+                    devices=[inst for m in mlst for inst in m.insts],
+                    ratios={f"U{i}": max(1, len(m.insts)) for i, m in enumerate(mlst)},
+                    unit_params={"fw_um": mlst[0].unit_fw_um, "l_um": mlst[0].l_um, "nf": mlst[0].unit_nf, "total_w_um": round(sum(m.total_w_eff for m in mlst), 4)},
+                    matching_policy="NONE",
+                    sd_sharing=False,
+                    requires_dummies=False,
+                    dummy_tie_net=tie,
+                    symmetry_self=False,
+                    well_domain="NW_AVDD" if flv == "pmos" else "PSUB",
+                    stage_index=0,
+                    is_auxiliary=True,
+                    nets=sorted({n for m in mlst for n in (m.d_net, m.g_net, m.s_net)}),
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # 7. Passive & BJT Banks (Resistors, Capacitors, BJTs) — ZERO hardcoding!
+    # ------------------------------------------------------------------
+    res_devs = [d for d in active_devs if flavors[d.inst_path] == "resistor"]
+    if res_devs:
+        by_rmdl: Dict[str, List[FlattenedDevice]] = defaultdict(list)
+        for d in res_devs:
+            by_rmdl[d.model.lower()].append(d)
+        for mdl, rlst in sorted(by_rmdl.items()):
+            # Estimate unit strips from R value or length parameter
+            vals = []
+            w_um = 2.0
+            l_um = 10.0
+            for r in rlst:
+                rw = r.params.get("w") or r.params.get("segw") or 2e-6
+                rl = r.params.get("l") or r.params.get("segl") or 10e-6
+                w_um = rw * 1e6 if rw < 1e-3 else rw
+                l_um = rl * 1e6 if rl < 1e-3 else rl
+                rm = max(1, int(round(r.params.get("m", r.params.get("mr", r.params.get("s", 1.0))))))
+                rv = r.params.get("r") or (l_um / max(w_um, 0.2) * rm)
+                vals.append(rv)
+            u_r, rats = _quantize_unit_ratios(vals)
+            blocks.append(
+                FunctionalBlock(
+                    block_id=_next_id("RES"),
+                    block_type="resistor_bank",
+                    flavor="resistor",
+                    devices=sorted(r.inst_path for r in rlst),
+                    ratios={f"R{i}": rat for i, rat in enumerate(rats)},
+                    unit_params={"unit_w_um": round(w_um, 3), "unit_l_um": round(l_um, 3), "total_units": int(sum(rats))},
+                    matching_policy="FOLDED_UNIFORM_ARRAY",
+                    sd_sharing=False,
+                    requires_dummies=True,
+                    dummy_tie_net=primary_vss,
+                    symmetry_self=True,
+                    well_domain="PASSIVE",
+                    stage_index=2,
+                    nets=sorted({n for r in rlst for n in r.terminals.values()}),
+                )
+            )
+
+    cap_devs = [d for d in active_devs if flavors[d.inst_path] == "capacitor"]
+    if cap_devs:
+        # Group capacitors by net-pair signature to distinguish:
+        #   - SINGLE_ENDED_PARALLEL_CAP (all share same 2 nets -> e.g. Miller comp cap -> concentrate single-side!)
+        #   - DIFFERENTIAL_MATCHED_CAP (symmetric pairs on diff nets -> mirrored twin wings or CC!)
+        cap_by_nets: Dict[Tuple[str, str], List[FlattenedDevice]] = defaultdict(list)
+        for c in cap_devs:
+            tvals = sorted(c.terminals.values())
+            k = (tvals[0], tvals[-1]) if len(tvals) >= 2 else (tvals[0], tvals[0])
+            cap_by_nets[k].append(c)
+
+        diff_net_flat = {n for pair in diff_net_pairs for n in pair}
+        for (na, nb), clst in sorted(cap_by_nets.items()):
+            cw = clst[0].params.get("w") or 8e-6
+            cl = clst[0].params.get("l") or 8e-6
+            cw_um = cw * 1e6 if cw < 1e-3 else cw
+            cl_um = cl * 1e6 if cl < 1e-3 else cl
+            total_u = sum(max(1, int(round(c.params.get("m", 1.0)))) for c in clst)
+            is_diff_cap = (na in diff_net_flat) or (nb in diff_net_flat) or (len(cap_by_nets) >= 2 and any(
+                (na in p or nb in p) for p in diff_net_pairs
+            ))
+            blocks.append(
+                FunctionalBlock(
+                    block_id=_next_id("CAP"),
+                    block_type="cap_bank",
+                    flavor="capacitor",
+                    devices=sorted(c.inst_path for c in clst),
+                    ratios={"C": total_u},
+                    unit_params={"unit_w_um": round(cw_um, 3), "unit_l_um": round(cl_um, 3), "total_units": int(total_u)},
+                    matching_policy="MIRRORED_TWIN_WINGS" if is_diff_cap else "CONCENTRATED_SINGLE_SIDE",
+                    sd_sharing=False,
+                    requires_dummies=is_diff_cap,
+                    dummy_tie_net=primary_vss,
+                    symmetry_self=is_diff_cap,
+                    well_domain="PASSIVE",
+                    stage_index=3,
+                    nets=sorted({na, nb}),
+                )
+            )
+
+    bjt_devs = [d for d in active_devs if flavors[d.inst_path] == "bjt"]
+    if bjt_devs:
+        bjt_units = [max(1, int(round(q.params.get("m", q.params.get("area", 1.0))))) for q in bjt_devs]
+        blocks.append(
+            FunctionalBlock(
+                block_id=_next_id("BJT"),
+                block_type="bjt_array",
+                flavor="bjt",
+                devices=sorted(q.inst_path for q in bjt_devs),
+                ratios={q.inst_path: u for q, u in zip(bjt_devs, bjt_units)},
+                unit_params={"unit_w_um": 8.0, "unit_h_um": 8.0, "total_units": int(sum(bjt_units))},
+                matching_policy="2D_COMMON_CENTROID",
+                sd_sharing=False,
+                requires_dummies=False,
+                dummy_tie_net=primary_vss,
+                symmetry_self=True,
+                well_domain="PSUB",
+                stage_index=1,
+                nets=sorted({n for q in bjt_devs for n in q.terminals.values()}),
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # 8. S3DET-Style Structural Symmetry Pairs & Isomorphic Tile Detection
+    # ------------------------------------------------------------------
+    dev_sig, net_sig = _wl_structural_signatures(active_devs, flavors, supply_set, rounds=2)
+    devs_by_sig: Dict[str, List[str]] = defaultdict(list)
+    for dp, sg in dev_sig.items():
+        devs_by_sig[sg].append(dp)
+
+    symmetry_device_pairs: List[Tuple[str, str]] = []
+    for sg, dl in sorted(devs_by_sig.items()):
+        dl_sorted = sorted(dl)
+        if len(dl_sorted) == 2:
+            symmetry_device_pairs.append((dl_sorted[0], dl_sorted[1]))
+
+    # Detect repeated isomorphic functional blocks (e.g., I/Q channels, multi-stage filter slices)
+    blk_by_struct: Dict[Tuple[str, str, Tuple[int, ...]], List[str]] = defaultdict(list)
+    for b in blocks:
+        if b.is_auxiliary:
+            continue
+        k = (b.block_type, b.flavor, tuple(sorted(b.ratios.values())))
+        blk_by_struct[k].append(b.block_id)
+    isomorphic_tile_groups = [sorted(v) for v in blk_by_struct.values() if len(v) >= 2]
+    for grp in isomorphic_tile_groups:
+        if len(grp) == 2:
+            bmap = {b.block_id: b for b in blocks}
+            bmap[grp[0]].symmetric_partner_block = grp[1]
+            bmap[grp[1]].symmetric_partner_block = grp[0]
+
+    # ------------------------------------------------------------------
+    # 9. Net Classification, High-Z Detection, Shielding & M1-M3 Layer Policy
+    # ------------------------------------------------------------------
+    diff_partner_map: Dict[str, str] = {}
+    for na, nb in diff_net_pairs:
+        diff_partner_map[na] = nb
+        diff_partner_map[nb] = na
+
+    output_nets: Set[str] = set()
+    for blk in blocks:
+        if blk.high_swing_output:
+            for n in blk.nets:
+                if n in port_set and n not in supply_set and n not in diff_partner_map:
+                    output_nets.add(n)
+
+    net_constraints: Dict[str, NetConstraint] = {}
+    for net in sorted(circuit.net_endpoints.keys()):
+        roles = net_pin_roles.get(net, set())
+        fo = net_fanout.get(net, 0)
+        if net in power_set:
+            nc = NetConstraint(
+                net=net, role="power", hpwl_weight=1.5,
+                preferred_layers=["M3", "M2", "M1"], forbid_upper_layers=["M5", "M6"],
+                fanout=fo, estimated_current_mA=max(0.2, 0.05 * fo),
+            )
+        elif net in ground_set:
+            nc = NetConstraint(
+                net=net, role="ground", hpwl_weight=1.5,
+                preferred_layers=["M3", "M2", "M1"], forbid_upper_layers=["M5", "M6"],
+                fanout=fo, estimated_current_mA=max(0.2, 0.05 * fo),
+            )
+        elif net in cascode_uncontacted_nodes:
+            nc = NetConstraint(
+                net=net, role="cascode_internal", hpwl_weight=6.0,
+                preferred_layers=["M1"], forbid_upper_layers=["M2", "M3", "M4", "M5", "M6"],
+                fanout=fo, estimated_current_mA=0.05,
+            )
+        elif net in diff_partner_map:
+            is_in = any(r.endswith(".G") for r in roles) and not any(r.endswith(".D") for r in roles)
+            nc = NetConstraint(
+                net=net,
+                role="diff_in" if is_in else "diff_out",
+                hpwl_weight=4.5,
+                preferred_layers=["M1", "M2", "M3"],
+                forbid_upper_layers=["M4", "M5", "M6"],
+                shield_requested=True,
+                shield_net=primary_vss,
+                diff_partner=diff_partner_map[net],
+                fanout=fo,
+                estimated_current_mA=0.0 if is_in else 0.1,
+            )
+        elif _CLK_PAT.search(net):
+            nc = NetConstraint(
+                net=net, role="clock", hpwl_weight=3.5,
+                preferred_layers=["M2", "M3"], forbid_upper_layers=["M5", "M6"],
+                shield_requested=True, shield_net=primary_vss, fanout=fo,
+            )
+        else:
+            # High-Z detection: touches MOS drains + (gates or passive R/C), zero MOS sources, zero diode-G==D
+            has_drain = any(r.endswith(".D") for r in roles)
+            has_source = any(r.endswith(".S") for r in roles)
+            has_gate_or_rc = any(r.endswith(".G") or r.startswith(("resistor.", "capacitor.")) for r in roles)
+            is_diode_bias = any(
+                m.g_net == net and m.d_net == net for m in logical_mos
+            )
+            if net in output_nets:
+                nc = NetConstraint(
+                    net=net, role="output", hpwl_weight=3.5,
+                    preferred_layers=["M1", "M2", "M3", "M5"],
+                    forbid_upper_layers=["M6"],
+                    fanout=fo, estimated_current_mA=0.2,
+                )
+            elif is_diode_bias:
+                nc = NetConstraint(
+                    net=net, role="bias", hpwl_weight=2.0,
+                    preferred_layers=["M1", "M2", "M3"],
+                    forbid_upper_layers=["M4", "M5", "M6"],
+                    fanout=fo, estimated_current_mA=0.05,
+                )
+            elif (has_drain or any(r.startswith(("resistor.", "capacitor.")) for r in roles)) and has_gate_or_rc and not has_source:
+                nc = NetConstraint(
+                    net=net, role="high_z", hpwl_weight=5.0,
+                    preferred_layers=["M1", "M2", "M3"],
+                    forbid_upper_layers=["M4", "M5", "M6"],
+                    shield_requested=False,
+                    fanout=fo, estimated_current_mA=0.05,
+                )
+            else:
+                nc = NetConstraint(
+                    net=net, role="signal", hpwl_weight=1.5,
+                    preferred_layers=["M1", "M2", "M3"],
+                    forbid_upper_layers=["M4", "M5", "M6"],
+                    fanout=fo, estimated_current_mA=0.05,
+                )
+        net_constraints[net] = nc
+
+    # ------------------------------------------------------------------
+    # 10. Automatic Isolation & Decoupled Power / Guard-Ring Policy
+    # ------------------------------------------------------------------
+    isolation_requirements: List[Dict[str, Any]] = []
+    high_swing_blks = [b for b in blocks if b.high_swing_output]
+    sensitive_blks = [b for b in blocks if b.block_type in ("diff_pair", "active_load", "bjt_array")]
+    cap_blks = [b for b in blocks if b.block_type == "cap_bank"]
+    if high_swing_blks and sensitive_blks:
+        isolation_requirements.append({
+            "kind": "INTER_STAGE_SUBSTRATE_TAP",
+            "between": ([b.block_id for b in high_swing_blks], [b.block_id for b in sensitive_blks]),
+            "min_tap_width_um": 0.90,
+            "reason": "Isolate high-swing output stage substrate kickback from sensitive input/load stage",
+        })
+    if cap_blks:
+        isolation_requirements.append({
+            "kind": "CAPACITOR_TO_ACTIVE_ISOLATION",
+            "cap_blocks": [b.block_id for b in cap_blks],
+            "min_clearance_um": 2.20,
+            "quiet_p_tap_wall": True,
+            "reason": "Maintain >=2.2um clearance and grounded substrate wall between MIM caps and active MOS",
+        })
+    if any(nc.role == "clock" for nc in net_constraints.values()):
+        isolation_requirements.append({
+            "kind": "DOUBLE_GUARD_RING_DNW",
+            "reason": "Switching/clock nets detected alongside analog core — require double guard ring / DNW",
+        })
+
+    power_guard_policy = {
+        "decouple_core_supply_from_guard_ring": True,
+        "core_power_rail_layer": "M3",
+        "core_power_min_width_um": 1.80,
+        "symmetric_multipoint_m2_feeds": True,
+        "guard_ring_width_um": 1.40,
+        "guard_ring_parallel_layers": ["M1", "M2"],
+        "guard_ring_continuous_contact_pitch_um": 1.10,
+        "internal_well_sub_taps": True,
+        "max_core_signal_layer": "M3",
+        "reserve_upper_layers_for_top": ["M4", "M5", "M6"],
+    }
+
+    return TopologyAnalysis(
+        top_cell=circuit.top_cell,
+        cdl_sha256=circuit.cdl_sha256,
+        ports=list(circuit.ports),
+        power_nets=power_nets,
+        ground_nets=ground_nets,
+        active_device_count=len(active_devs),
+        existing_dummy_count=len(dummy_devs),
+        blocks=blocks,
+        net_constraints=net_constraints,
+        diff_net_pairs=diff_net_pairs,
+        symmetry_device_pairs=symmetry_device_pairs,
+        isomorphic_tile_groups=isomorphic_tile_groups,
+        isolation_requirements=isolation_requirements,
+        power_guard_policy=power_guard_policy,
+        cascode_uncontacted_nodes=sorted(cascode_uncontacted_nodes),
+    )

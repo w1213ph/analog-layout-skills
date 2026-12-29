@@ -65,13 +65,16 @@ python examples/05-smic18mmrf-design-lead-analog-macro/build.py
 # 6. SMIC 0.18 µm 紧实跨实例源漏共享两级 Miller OTA 端到端闭环基准（44/44 精确对账 / 跨实例 S/D 共享 + 2×4 共质心差分 + ABBA 有源负载 + rpposab + 双翼 4×MIM）
 python examples/06-smic18mmrf-two-stage-miller-ota/build.py
 
-# 7. 运行 86 项故障注入、Engine 1 物理几何/逐指/体端提取、Engine 2 真实 G·V=I 电阻网/局部EM/IR/压差求解、三轮红队反例、120 组全分位电容矩阵与真实 EDA 兼容性单元测试
+# 7. 零硬编码首版自动综合（Engine 3 拓扑识别 → Engine 4 2D 软模块搜索 → Engine 5 PathFinder 详布 → 闭环 Engine 1/2 校验与 EM 自动加宽）
+python scripts/auto_synthesize.py --cdl examples/06-smic18mmrf-two-stage-miller-ota/out/smic18mmrf_miller_ota.cdl --top smic18mmrf_miller_ota --pdk profiles/smic18mmrf.json --out out/auto_synth_ota
+
+# 8. 运行 93 项全量回归测试（含 Engine 1 物理提取、Engine 2 真实 G·V=I 求解、Engine 3/4/5 陌生电路泛化与全混淆网名对抗测试、120 组电容矩阵与双后端单测）
 python -m unittest discover -s tests -v
 
-# 8. 工程模式端到端联合验收（强制绑定 CDL <-> intent.json <-> plan.json <-> Layout IR <-> GDS）
+# 9. 工程模式端到端联合验收（强制绑定 CDL <-> intent.json <-> plan.json <-> Layout IR <-> GDS）
 python scripts/verify_project.py --source <source.cdl> --top <TOP> --intent <intent.json> --plan layout_plan.json --layout <cell>.layout.json --gds <cell>.gds --pdk profiles/smic18mmrf.json --mode engineering
 
-# 9. 独立专项审计命令行（零 Cadence 依赖即可运行）
+# 10. 独立专项审计命令行（零 Cadence 依赖即可运行）
 python scripts/check_plan.py --init --cdl <source.cdl> --top <TOP> --out layout_plan.json
 python scripts/diff_gds.py --old <base.gds> --new <cand.gds> --top <TOP> --freeze 61/0 --allow-window 63/0@0,0,20,20
 python scripts/audit_pex_caps.py --old <base.csv> --new <cand.csv> --pair VIP VIN --out out/pex_audit
@@ -105,9 +108,25 @@ python scripts/run_virtuoso_signoff.py build-ledger --layout <cell>.layout.json 
 |---|---|
 | ![SMIC18MMRF Design-Lead Hierarchical Macro](docs/images/05_smic18mmrf_design_lead_macro.png) | ![SMIC18MMRF Design-Lead Clean View](docs/images/05_smic18mmrf_design_lead_clean.png) |
 
-**06 · SMIC18MMRF 紧实源漏共享两级 Miller OTA（Foundry-Verified and Post-Layout Simulated 基准：1.8 V / 20 µA / 2 pF，全 5 行跨实例 S/D 共享 + 2×4 共质心输入对 + 1:2:6 偏置 + 零 LOD 成对共享负载 + `rpposab_ckt` + 翻转双翼 4×`mim2_ckt`；原生 PCell Rev 5 面积直降 `-40.4%` 至 `47.66 × 62.62 µm`、零冗余 `M6` 走线、高阻 `VCOMP` 寄生暴降 `-44.4%` 至 `8.13 fF`、`VINP↔VINN` 直耦 `0.000 fF`，Foundry DRC/LVS/Antenna/ERC/xRC 全清零，5 角 PVT 后仿 `|ΔAv0| ≤ 0.02 dB`、`Vos_sys = 43–81 µV`，同种子 `1000` 次配对 MC `Vos = +0.012 ± 1.827 mV` 与前仿基线 `+0.005 ± 1.818 mV` 统计一致；注：尚未投片进行硅后实测）**
+**06 · SMIC18MMRF 紧实源漏共享两级 Miller OTA（Foundry-Verified and Post-Layout Simulated 基准：1.8 V / 20 µA / 2 pF，全 5 行跨实例 S/D 共享 + 2×4 共质心输入对 + 1:2:6 偏置 + 零 LOD 成对共享负载 + `rpposab_ckt` + 4×`mim2_ckt`；经 Rev 3 → Rev 5 → Rev 6A → Rev 6B 四轮真机闭环迭代，推荐主版 Rev 6B 采用单侧集中 `2×2` MIM + 核/电容垂直衬底隔离墙 + 左侧同轴 `M3` 输入，实现有源核上方 `0 µm` `M4` 走线（`-98.2%`）、`AVDD/AVSS` 压降直降 `-54%/-56%`、高阻 `VCOMP` 寄生再降 `-38.9%` 至 `4.97 fF`、`VOUT` `-22.1%` 至 `20.22 fF`、`VOUT↔VINP/N` 寄生耦合清零至 `0.0000 fF`，Foundry DRC `407/407` / ANT `15/15` / ERC `8/8` / LVS `CORRECT`，`TT_27` `Av0 = 81.86 dB` / `PM = 81.35°`，同种子 `1000` 次配对 MC `Vos = +0.060 ± 1.723 mV`；注：Foundry CMP Density 为 `NOT RUN`，尚未投片进行硅后实测）**
 
 ![SMIC18MMRF Two-Stage Miller OTA Closed-Loop Benchmark](docs/images/06_smic18mmrf_miller_ota.png)
+
+---
+
+## 零硬编码正向综合引擎（Engines 3 → 4 → 5 + 闭环 Engines 1 & 2）
+
+针对“面对陌生模拟电路（如 Bandgap、LDO、动态比较器、Cascode OTA）时首版版图容易出现细高塔状长宽比、局部大黑区、缺乏匹配/隔离或过度使用高层金属”的核心痛点，仓库内置了**完全不依赖电路名或器件名硬编码**的通用正向综合流水线（已通过 100% 混淆网名/器件名对抗测试验证）：
+
+- **Engine 3（`als/engines/topology_analyzer.py`）**：纯图论 SPICE/CDL 拓扑识别（参考 ALIGN 图提取与 MAGICAL S3DET 2-hop WL 同构着色），自动识别差分对、交叉耦合对、零 LOD 有源负载、任意比例电流镜、全局 `fanout==2` 无触孔安全 Cascode、折叠电阻/BJT 阵、区分单端集中 vs 差分双翼电容、剥离启动/辅助支路，并自动生成高阻节点权重与级间/DNW 隔离策略；
+- **Engine 4（`als/engines/floorplan_solver.py`）**：离散软模块 Shape Curve 2D 布局搜索，并行生成 3 个结构化家族（对称中轴+双翼、单侧无源顺流、2D Slicing-SA 嵌套互锁），联合优化面积、裸器件空洞、长宽比、敏感度加权 HPWL、相邻模块等高对齐与输出-输入隔离度；
+- **Engine 5（`als/engines/analog_router.py`）**：3D 正交网格 PathFinder 协商拥塞 A\* 详细布线器，强制 `M1–M3` 低层金属优先（`M4` 惩罚 `5.5×`）、差分对镜像协同布线与伴随同轴屏蔽，并在综合闭环内联 **Engine 1（逐指/S/D 共享/体端提取）** 与 **Engine 2（`G·V=I` EM/IR 求解与自动加宽修复）**。
+
+| 陌生电路实测（零硬编码首版直出） | 尺寸与长宽比 (`AR`) | Device Footprint / 裸器件空洞 | Engine 5 布线 & `M1–M3` 占比 | Engine 1（提取栅指 / 跨实例 S/D 共享） | Engine 2（最差 IR / EM） |
+|---|---:|---:|---|---|---|
+| **真实 Ex06 Miller OTA CDL** | `47.12 × 59.47 µm` (`AR = 0.79`) | `71.0%` / `4.9%` | `PASS` · **`100.0% M1–M3`** | `PASS`（`78` 指 / **`19` 处共享**） | `PASS`（`0.52 mV` / `14.9%`） |
+| **陌生 CMOS Bandgap（24 单元电阻 + 1:8 BJT + 启动电路）** | `59.86 × 57.50 µm` (**`AR = 1.04`**) | `61.1%` / `6.6%` | `PASS` · **`100.0% M1–M3`** | `PASS`（`36` 指 / **`7` 处共享**，启动管独立隔离） | `PASS`（`0.61 mV` / `9.3%`） |
+| **陌生 Analog LDO（大宽 Pass-FET + 误差运放 + 分压）** | `37.76 × 49.64 µm` (`AR = 0.76`) | `60.4%` / `6.3%` | `PASS` · **`100.0% M1–M3`** | `PASS`（`40` 指 / **`5` 处共享**，自动级间隔离） | `PASS`（`0.76 mV` / `32.3%`） |
 
 ---
 
@@ -141,7 +160,11 @@ analog-layout-skills/
 ├── als/                               # 纯 Python 核心库（零重型外部依赖）
 │   ├── engines/
 │   │   ├── geometry_extractor.py      # Engine 1：AA+POLY 逐指提取、寄生 FET、跨实例 S/D 共享与全局扇出安全校验、LOD/Diffusion Break、正交多边形并集阱覆盖与密网格 Tap 距离
-│   │   └── resistive_network.py       # Engine 2：多层正交电阻网提取与真实 MNA（G·V=I）求解器（局部段 EM、局部 Via 瓶颈、电流拥挤、静态 IR、匹配管源极等电位压差、保护环接地阻抗与差分 Thevenin R_eq）
+│   │   ├── resistive_network.py       # Engine 2：多层正交电阻网提取与真实 MNA（G·V=I）求解器（局部段 EM、局部 Via 瓶颈、电流拥挤、静态 IR、匹配管源极等电位压差、保护环接地阻抗与差分 Thevenin R_eq）
+│   │   ├── topology_analyzer.py       # Engine 3：零硬编码图论拓扑识别（差分对/交叉耦合/零 LOD 负载/比例电流镜/安全 Cascode/电阻电容 BJT 阵/WL 同构着色/启动隔离/高阻与供电策略）
+│   │   ├── floorplan_solver.py        # Engine 4：软模块 Shape Curve 2D 布局搜索（3 家族多目标模拟退火：面积、裸器件空洞、长宽比、敏感度加权 HPWL、对称漂移与相邻等高对齐）
+│   │   ├── analog_router.py           # Engine 5：3D 正交网格 PathFinder 协商拥塞 A* 详布器（M1–M3 优先、镜像差分协同布线与伴随同轴屏蔽）
+│   │   └── auto_synthesizer.py        # 端到端闭环自动综合器（CDL → Engine 3 → 4 → 5 → 内联 Engine 1/2 校验与 EM 自动加宽修复）
 │   ├── pdk.py                         # PDK 校验、制造网格对齐、宽金属间距与器件边界预检
 │   ├── ir.py                          # 统一版图 IR（Cell / Device[role] / InterfaceContract / ChainSymmetry / Matching / DiffPair / FillKeepout）
 │   ├── primitives.py                  # 跨实例 S/D 共享条带 (place_abutted_mos_strip)、Well Tap 条、2D ABBA、1:N 共质心、双端栅 MOS、镜像二进制 MIM 阵、LDO 功率管、R-2R 梯阵、双保护环/DNW
@@ -159,6 +182,7 @@ analog-layout-skills/
 ├── backends/virtuoso/
 │   └── analog_lay_lib.il              # PDK 无关 Cadence Virtuoso SKILL 引擎（含原生 PCell 实例化与实时端子坐标回读）
 ├── scripts/
+│   ├── auto_synthesize.py             # 零硬编码首版版图自动综合 CLI（任意 CDL → GDS + 预览图 + Engine 1/2/3/4/5 诊断报告）
 │   ├── new_layout_task.py             # 初始化规范版图任务工作区
 │   ├── check_plan.py                  # 独立 CDL → P0–P3 规划门禁 CLI
 │   ├── verify_layout.py               # 命令行 6 门禁与 3 层签核验证（含报告过期检测）
@@ -175,7 +199,7 @@ analog-layout-skills/
 │   ├── BEGINNER.md                    # 模拟版图基础概念与工作流入门
 │   ├── PAPERS_AND_ECOSYSTEM.md        # 2024–2026 AI 模拟版图论文与开源生态综述
 │   └── VIRTUOSO_BRIDGE.md             # 商业 Cadence Virtuoso + Calibre/PEX 签核接入指南
-├── tests/                             # 86 项故障注入、Engine 1/2 物理提取与 MNA 求解、三轮红队反例、120 组电容矩阵、真实 EDA 兼容与双后端单测
+├── tests/                             # 93 项全量回归单测（Engine 1/2/3/4/5、零硬编码陌生电路泛化与混淆网名对抗、三轮红队反例、120 组电容矩阵与双后端单测）
 └── .github/workflows/ci.yml           # GitHub Actions CI（防泄密守卫 + 全量单测 + SKY130 Magic 模板）
 ```
 

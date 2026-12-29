@@ -11,8 +11,38 @@ Engine 2 (`resistive_network`):
   solver for exact local segment EM, per-via-cluster EM bottlenecks, current crowding,
   static IR drop, matched-device Source equipotential delta, guard-ring/shield grounding
   impedance, and true Thevenin point-to-point equivalent resistance matching.
+
+Engine 3 (`topology_analyzer`):
+  General graph-based analog topology & constraint extractor (ALIGN + S3DET inspired,
+  zero hardcoding): differential pairs, active loads, cross-coupled pairs, multi-branch
+  current mirrors + ratios, cascode stacks + fanout safety, folded resistor/cap/BJT banks,
+  WL structural symmetry & isomorphic tiles, high-Z nets, isolation & power policy.
+
+Engine 4 (`floorplan_solver`):
+  General 2D soft-module shape-curve & symmetry-constrained floorplanner across 3
+  topological families (Symmetric Spine+Wings, Single-Side Passive Flow, 2D Slicing
+  Interlock SA) jointly optimizing area, device-only void, AR, weighted HPWL & isolation.
+
+Engine 5 (`analog_router`):
+  PathFinder negotiated-congestion 3D A* detailed analog router with strong M1-M3
+  priority ladder, mirror-symmetric differential co-routing & coaxial companion shielding.
 """
 
+from .analog_router import (
+    RoutedNetResult,
+    RoutingReport,
+    RoutingSpec,
+    TerminalPin,
+    route_analog_nets,
+)
+from .auto_synthesizer import SynthesisResult, synthesize_from_cdl
+from .floorplan_solver import (
+    FloorplanCandidate,
+    PlacedBlock,
+    SoftVariant,
+    build_shape_curve,
+    solve_floorplans,
+)
 from .geometry_extractor import (
     ExtractedFinger,
     ExtractedSDRegion,
@@ -28,6 +58,12 @@ from .resistive_network import (
     extract_net_resistive_graph,
     solve_mna_voltages,
 )
+from .topology_analyzer import (
+    FunctionalBlock,
+    NetConstraint,
+    TopologyAnalysis,
+    analyze_circuit_topology,
+)
 
 __all__ = [
     "ExtractedFinger",
@@ -41,4 +77,20 @@ __all__ = [
     "equivalent_resistance_ohm",
     "extract_net_resistive_graph",
     "solve_mna_voltages",
+    "FunctionalBlock",
+    "NetConstraint",
+    "TopologyAnalysis",
+    "analyze_circuit_topology",
+    "SoftVariant",
+    "PlacedBlock",
+    "FloorplanCandidate",
+    "build_shape_curve",
+    "solve_floorplans",
+    "TerminalPin",
+    "RoutingSpec",
+    "RoutedNetResult",
+    "RoutingReport",
+    "route_analog_nets",
+    "SynthesisResult",
+    "synthesize_from_cdl",
 ]
