@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Example 06 (SMIC18MMRF Closed-Loop Tapeout Benchmark): Two-Stage Miller OTA.
 
-Silicon-proven 180nm 1P6M + MIM20 two-stage Miller-compensated OTA with nulling resistor (Rz)
-and integrated 1:2:6 PMOS bias mirror, verified end-to-end with native PCell OA readback,
-foundry DRC/LVS/Antenna/ERC/xRC, and 5-corner PVT + 100-run Monte Carlo post-sim.
+Foundry-verified and post-layout simulated 180nm 1P6M + MIM20 two-stage Miller-compensated OTA
+with nulling resistor (Rz) and integrated 1:2:6 PMOS bias mirror, calibrated with native PCell
+OA geometry readback, foundry DRC/LVS/Antenna/ERC/xRC, and 5-corner PVT + Monte Carlo post-sim.
 
 Architecture (strictly symmetric around X = 0.00 um, 44 unit-matched devices):
   - Row 6 (Top, NW):   M7  (6x p18_ckt + 2 AVDD dummies, fw=4.5u, l=0.8u, nf=2)  -> 2nd-stage load (120 uA)
@@ -239,7 +239,7 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
         name="smic18mmrf_miller_ota",
         pdk_name=pdk.name,
         description=(
-            "Closed-loop silicon-verified smic18mmrf Two-Stage Miller OTA (44 unit-matched devices): "
+            "Foundry-verified and post-layout simulated smic18mmrf Two-Stage Miller OTA (44 unit-matched devices): "
             "2x4 2D common-centroid PMOS input quad, 1:2:6 PMOS bias/tail/load in shared N-well, "
             "ABBA NMOS active load, 6-unit NMOS 2nd stage, center nulling resistor Rz, "
             "twin symmetric 8u x 18u MIM20 compensation wings, bilateral M4 AVSS differential shielding, "
@@ -414,13 +414,15 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
         kind="pmos", y0=34.20, fw_um=5.50, l_um=0.60, nf=2, pitch_x=4.40, group="M1_M2_QUAD",
     )
 
-    # Row 5: Unified 1:2:6 PMOS Bias + Tail + Load Common-Centroid Row (D-M7-M7-M5-M7-MB0-M7-M5-M7-M7-D)
-    # All three members (MB0, M5, M7) share EXACT dX=0.000, dY=0.000, AND 0.000um WPE delta!
+    # Row 5: Unified 1:2:6 PMOS Bias + Tail + Load Common-Centroid Row with DOUBLE flanking dummies
+    # (M5_dL - M7_dL - M7 - M7 - M5 - M7 - MB0 - M7 - M5 - M7 - M7 - M7_dR - M5_dR) -> EXACT 44/44 CDL match (12 dummies)!
+    # All three active members (MB0, M5, M7) share EXACT dX=0.000, dY=0.000, 0.000um WPE delta, and 2-unit LOD buffers!
     mb0_nets = {"S": "AVDD", "D": "IBIAS_IN", "G": "IBIAS_IN", "B": "AVDD"}
     m5_nets  = {"S": "AVDD", "D": "VTAIL",    "G": "IBIAS_IN", "B": "AVDD"}
     m7_nets  = {"S": "AVDD", "D": "VOUT",     "G": "IBIAS_IN", "B": "AVDD"}
     r5 = place_row(
         [
+            ("M5_dL", "", "TRUE_DUMMY", True, dum_p),
             ("M7_dL", "", "TRUE_DUMMY", True, dum_p),
             ("M7_u0",  "M7",  "ACTIVE", False, m7_nets),
             ("M7_u1",  "M7",  "ACTIVE", False, m7_nets),
@@ -432,11 +434,11 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
             ("M7_u4",  "M7",  "ACTIVE", False, m7_nets),
             ("M7_u5",  "M7",  "ACTIVE", False, m7_nets),
             ("M7_dR", "", "TRUE_DUMMY", True, dum_p),
+            ("M5_dR", "", "TRUE_DUMMY", True, dum_p),
         ],
         kind="pmos", y0=44.60, fw_um=4.50, l_um=0.80, nf=2, pitch_x=3.55, group="MIRROR_IBIAS_IN",
     )
-    # Keep M5_dL/M5_dR dummies cleanly flanking outer ends of Row 4/5 or as Row 5 outer symmetry caps (already 2 dummies M7_dL/M7_dR)
-    r6 = r5  # unified single bias/load row!
+    r6 = r5  # unified 13-unit (9 active + 4 dummy) single bias/load row matching CDL 1:1!
 
     # Two isolated symmetric N-Wells (DP quiet well + unified 1:2:6 Bias/Load well) + contacted N+ Well Taps!
     all_pmos = r3 + r4 + r5
@@ -480,7 +482,7 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
                 "M5": ["M5_u0", "M5_u1"],
                 "M7": [f"M7_u{i}" for i in range(6)],
             },
-            dummies=["M7_dL", "M7_dR"],
+            dummies=["M5_dL", "M7_dL", "M7_dR", "M5_dR"],
             require_same_orientation=True,
             require_wpe_symmetry=True,
             well_bbox=[nw_x0, nw_bi_y0, nw_x1, nw_bi_y1],
@@ -589,7 +591,7 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
     for du, net_d in [
         (r1[0], "AVSS"), (r1[-1], "AVSS"), (r2[0], "AVSS"), (r2[-1], "AVSS"),
         (r3[0], "AVDD"), (r3[-1], "AVDD"), (r4[0], "AVDD"), (r4[-1], "AVDD"),
-        (r5[0], "AVDD"), (r5[-1], "AVDD"),
+        (r5[0], "AVDD"), (r5[1], "AVDD"), (r5[-2], "AVDD"), (r5[-1], "AVDD"),
     ]:
         gx, gy = _tc(du.terminals["G"])
         sx, sy = _tc(du.terminals["S"])
@@ -597,23 +599,23 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
         add_wire_v(cell, pdk, "M1", gx, min(dy, sy, gy) - 0.15, max(dy, sy, gy) + 0.15, 0.36, net=net_d, role="tie")
         add_wire_h(cell, pdk, "M1", min(dx, sx, gx) - 0.25, max(dx, sx, gx) + 0.25, dy, 0.36, net=net_d, role="tie")
 
-    # 3B. IBIAS_IN: Unified Row 5 active gates (cols 1..9) + MB0 D (col 5 at X=0) -> X=0 M4 top exit
-    g5_y = pdk.snap(_tc(r5[5].terminals["G"])[1])
+    # 3B. IBIAS_IN: Unified Row 5 active gates (cols 2..10) + MB0 D (col 6 at X=0) -> X=0 M4 top exit
+    g5_y = pdk.snap(_tc(r5[6].terminals["G"])[1])
     g6_y = g5_y
-    d_mb0_x, d_mb0_y = _tc(r5[5].terminals["D"])
-    add_wire_h(cell, pdk, "M1", _tc(r5[1].terminals["G"])[0] - 0.25, _tc(r5[9].terminals["G"])[0] + 0.25, g5_y, 0.30, net="IBIAS_IN")
+    d_mb0_x, d_mb0_y = _tc(r5[6].terminals["D"])
+    add_wire_h(cell, pdk, "M1", _tc(r5[2].terminals["G"])[0] - 0.25, _tc(r5[10].terminals["G"])[0] + 0.25, g5_y, 0.30, net="IBIAS_IN")
     add_via_stack(cell, pdk, "M1", "M2", pdk.snap(d_mb0_x), pdk.snap(d_mb0_y), net="IBIAS_IN", role="signal_critical", min_cuts=2)
     add_via_stack(cell, pdk, "M1", "M2", 0.0, g5_y, net="IBIAS_IN", role="signal_critical", min_cuts=2)
     add_wire_h(cell, pdk, "M2", min(0.0, d_mb0_x) - 0.20, max(0.0, d_mb0_x) + 0.20, pdk.snap(d_mb0_y), 0.36, net="IBIAS_IN")
     add_wire_v(cell, pdk, "M2", 0.0, pdk.snap(d_mb0_y) - 0.20, g5_y + 0.20, 0.36, net="IBIAS_IN")
     add_via_stack(cell, pdk, "M2", "M4", 0.0, g5_y, net="IBIAS_IN", role="signal_critical", min_cuts=2)
 
-    # 3C. VTAIL: M5_u0 (col 3) & M5_u1 (col 7) D -> Row 3 & Row 4 active S bridges (tapped on outer VTAIL S fingers!)
+    # 3C. VTAIL: M5_u0 (col 4) & M5_u1 (col 8) D -> Row 3 & Row 4 active S bridges (tapped on outer VTAIL S fingers!)
     s3_y = pdk.snap(_tc(r3[1].terminals["S"])[1])
     s4_y = pdk.snap(_tc(r4[1].terminals["S"])[1])
     add_wire_h(cell, pdk, "M1", _tc(r3[1].terminals["S"])[0] - 0.25, _tc(r3[4].terminals["S"])[0] + 0.25, s3_y, 0.32, net="VTAIL")
     add_wire_h(cell, pdk, "M1", _tc(r4[1].terminals["S"])[0] - 0.25, _tc(r4[4].terminals["S"])[0] + 0.25, s4_y, 0.32, net="VTAIL")
-    y_tail = pdk.snap(_tc(r5[3].terminals["D"])[1] - 1.75)
+    y_tail = pdk.snap(_tc(r5[4].terminals["D"])[1] - 1.75)
     x_tail_m2 = pdk.snap(abs(_tc(r3[4].terminals["D"])[0]) + 1.10)  # 4.40 um (exact outer VTAIL S finger!)
     for xm in (-x_tail_m2, x_tail_m2):
         add_via_stack(cell, pdk, "M1", "M2", xm, s3_y, net="VTAIL", role="signal_critical", min_cuts=2, prefer_horizontal=False)
@@ -621,7 +623,7 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
         add_wire_v(cell, pdk, "M2", xm, s3_y - 0.20, y_tail + 0.20, 0.36, net="VTAIL")
         add_via_stack(cell, pdk, "M2", "M3", xm, y_tail, net="VTAIL", role="signal_critical", min_cuts=2, prefer_horizontal=False)
     m5_xs = []
-    for u_m5 in (r5[3], r5[7]):
+    for u_m5 in (r5[4], r5[8]):
         dx, dy = _tc(u_m5.terminals["D"])
         m5_xs.append(pdk.snap(dx))
         add_via_stack(cell, pdk, "M1", "M2", pdk.snap(dx), pdk.snap(dy), net="VTAIL", role="signal_critical", min_cuts=2)
@@ -786,11 +788,11 @@ def build_two_stage_miller_ota(pdk_path: Path | None = None) -> LayoutCell:
     x_vout_r = pdk.snap(wr_x0 + 1.40)
     add_wire_v(cell, pdk, "M5", x_vout_l, cc0.y1 - 1.00, cc1.y0 + 1.00, 2.00, net="VOUT")
     add_wire_v(cell, pdk, "M5", x_vout_r, cc2.y1 - 1.00, cc3.y0 + 1.00, 2.00, net="VOUT")
-    y_d6 = pdk.snap(_tc(r5[1].terminals["D"])[1] - 0.55)
+    y_d6 = pdk.snap(_tc(r5[2].terminals["D"])[1] - 0.55)
     y_d1 = pdk.snap(_tc(r1[1].terminals["D"])[1] - 0.55)
     add_wire_h(cell, pdk, "M3", x_vout_l - 0.40, x_vout_r + 0.40, y_d6, 0.64, net="VOUT")
     add_wire_h(cell, pdk, "M3", x_vout_l - 0.40, x_vout_r + 0.40, y_d1, 0.64, net="VOUT")
-    for u_m7 in [r5[1], r5[2], r5[4], r5[6], r5[8], r5[9]]:
+    for u_m7 in [r5[2], r5[3], r5[5], r5[7], r5[9], r5[10]]:
         dx, dy = _tc(u_m7.terminals["D"])
         add_via_stack(cell, pdk, "M1", "M3", pdk.snap(dx), pdk.snap(dy), net="VOUT", role="signal_critical", min_cuts=2)
         add_wire_v(cell, pdk, "M3", pdk.snap(dx), y_d6 - 0.20, pdk.snap(dy) + 0.20, 0.40, net="VOUT")

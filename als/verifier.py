@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .engines.geometry_extractor import extract_and_audit_geometry
+from .engines.resistive_network import audit_resistive_networks
 from .ir import BBox, DeviceInstance, LayoutCell, Rect
 from .pdk import PDKProfile
 
@@ -2420,6 +2421,39 @@ def verify_layout(
                 bd_score = round(100.0 * passed_c / max(len(sub), 1), 1)
                 g4.metrics["score"] = bd_score
                 g4.metrics["passed_items"] = f"{passed_c}/{len(sub)}"
+
+    # Engine 2 (Resistive Network MNA Solver: G·V = I): local EM, via bottleneck, crowding, IR drop, Source dV, Guard/Shield R_gnd
+    res_rep = audit_resistive_networks(cell, pdk)
+    g4.metrics["engine2_resistive"] = res_rep.metrics
+    g5.metrics["mna_r_eq_ohm"] = {
+        net: nr.r_eq_worst_ohm for net, nr in res_rep.net_results.items() if nr.r_eq_worst_ohm > 0
+    }
+    if res_rep.source_equipotential_mV:
+        g4.metrics["source_equipotential_mV"] = res_rep.source_equipotential_mV
+    if res_rep.diff_r_eq_ohm:
+        g4.metrics["diff_mna_r_eq_ohm"] = res_rep.diff_r_eq_ohm
+    for rv in res_rep.violations:
+        vv = Violation(rv.gate, rv.code, rv.severity, rv.message, rv.bbox)
+        g4.violations.append(vv)
+        g4.status = "FAIL"
+        sub = g4.metrics.get("subchecks")
+        if isinstance(sub, dict):
+            if rv.code in ("LOCAL_SEGMENT_EM_VIOLATION", "LOCAL_VIA_EM_BOTTLENECK", "CURRENT_CROWDING_RISK", "STATIC_IR_DROP_EXCEEDED"):
+                if "2_em_current_density" in sub:
+                    sub["2_em_current_density"]["status"] = "FAIL"
+            elif rv.code in ("GUARD_RING_HIGH_IMPEDANCE", "SHIELD_HIGH_IMPEDANCE"):
+                if "3_isolation_guard_rings" in sub:
+                    sub["3_isolation_guard_rings"]["status"] = "FAIL"
+            elif rv.code == "SOURCE_IR_MISMATCH":
+                if "4_matching_centroid_dummy_lod" in sub:
+                    sub["4_matching_centroid_dummy_lod"]["status"] = "FAIL"
+            elif rv.code == "DIFF_RESISTANCE_MISMATCH":
+                if "6_differential_route_symmetry" in sub:
+                    sub["6_differential_route_symmetry"]["status"] = "FAIL"
+            passed_c = sum(1 for s in sub.values() if s["status"] == "PASS")
+            bd_score = round(100.0 * passed_c / max(len(sub), 1), 1)
+            g4.metrics["score"] = bd_score
+            g4.metrics["passed_items"] = f"{passed_c}/{len(sub)}"
     g6, hashes, review = check_artifacts_and_visual_gate(
         cell,
         visual_preview_path=visual_preview_path,

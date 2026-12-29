@@ -813,10 +813,29 @@ def place_guard_ring(
         if kind == "NW":
             cell.add_rect("NW", pdk.snap(bx0 - 0.22), pdk.snap(by0 - 0.22), pdk.snap(bx1 + 0.22), pdk.snap(by1 + 0.22), net=net, role="guard")
 
-    # Continuous contact arrays along all 4 sides (guarantees low-impedance substrate/well tie)
-    pitch = pdk.snap_up(pdk.via("LICON")["cut_size_um"] + pdk.via("LICON")["cut_spacing_um"] + 0.10)
-    h_cols = max(4, min(20, int((ox1 - ox0 - 2 * rw) / (pitch * 1.5))))
-    v_rows = max(4, min(20, int((iy1 - iy0) / (pitch * 1.5))))
+    # Pitch-driven continuous contact arrays along ALL 4 sides (NO artificial cap like min(20,...)!)
+    v_licon = pdk.via("LICON")
+    licon_pitch = float(v_licon["cut_size_um"]) + float(v_licon["cut_spacing_um"])
+    licon_sp = float(v_licon["cut_spacing_um"])
+    if has_li1:
+        v_mcon = pdk.via("MCON")
+        eff_pitch = max(licon_pitch, float(v_mcon["cut_size_um"]) + float(v_mcon["cut_spacing_um"]))
+        eff_sp = max(licon_sp, float(v_mcon["cut_spacing_um"]))
+        eff_enc = max(
+            float(v_licon.get("enclosure_bottom_um", 0.08)),
+            float(v_licon.get("enclosure_top_um", 0.08)),
+            float(v_mcon.get("enclosure_bottom_um", 0.08)),
+            float(v_mcon.get("enclosure_top_um", 0.08)),
+        )
+    else:
+        eff_pitch = licon_pitch
+        eff_sp = licon_sp
+        eff_enc = max(float(v_licon.get("enclosure_bottom_um", 0.08)), float(v_licon.get("enclosure_top_um", 0.08)))
+    margin = max(0.12, eff_enc + 0.04)
+    h_span = max(0.20, (ox1 - ox0) - 2.0 * rw - 2.0 * margin)
+    v_span = max(0.20, (iy1 - iy0) - 2.0 * margin)
+    h_cols = max(2, int((h_span + eff_sp) / eff_pitch))
+    v_rows = max(2, int((v_span + eff_sp) / eff_pitch))
     for cy in (pdk.snap(0.5 * (oy0 + iy0)), pdk.snap(0.5 * (iy1 + oy1))):
         cx = pdk.snap(0.5 * (ox0 + ox1))
         add_via_array(cell, pdk, "LICON", cx, cy, rows=1, cols=h_cols, net=net, role="guard", add_metal_pads=False)
@@ -1614,15 +1633,30 @@ def add_well_tap_strip(
         cell.add_rect("LI1", x0, y0, x1, y1, net=net, role=role)
     cell.add_rect("M1", x0, y0, x1, y1, net=net, role=role)
 
-    cs = float(pdk.via("LICON")["cut_size_um"])
-    sp = float(pdk.via("LICON")["cut_spacing_um"])
-    pitch = pdk.snap_up(cs + sp + 0.08)
+    v_licon = pdk.via("LICON")
+    licon_pitch = float(v_licon["cut_size_um"]) + float(v_licon["cut_spacing_um"])
+    licon_sp = float(v_licon["cut_spacing_um"])
+    if has_li1:
+        v_mcon = pdk.via("MCON")
+        eff_pitch = max(licon_pitch, float(v_mcon["cut_size_um"]) + float(v_mcon["cut_spacing_um"]))
+        eff_sp = max(licon_sp, float(v_mcon["cut_spacing_um"]))
+        eff_enc = max(
+            float(v_licon.get("enclosure_bottom_um", 0.08)),
+            float(v_licon.get("enclosure_top_um", 0.08)),
+            float(v_mcon.get("enclosure_bottom_um", 0.08)),
+            float(v_mcon.get("enclosure_top_um", 0.08)),
+        )
+    else:
+        eff_pitch = licon_pitch
+        eff_sp = licon_sp
+        eff_enc = max(float(v_licon.get("enclosure_bottom_um", 0.08)), float(v_licon.get("enclosure_top_um", 0.08)))
+    margin = max(0.14, eff_enc + 0.05)
     w, h = x1 - x0, y1 - y0
     if w >= h:
-        cols = max(2, min(20, int((w - 0.24) / pitch)))
+        cols = max(2, int((max(0.20, w - 2.0 * margin) + eff_sp) / eff_pitch))
         rows = 1 if h < 0.72 else 2
     else:
-        rows = max(2, min(20, int((h - 0.24) / pitch)))
+        rows = max(2, int((max(0.20, h - 2.0 * margin) + eff_sp) / eff_pitch))
         cols = 1 if w < 0.72 else 2
     cx, cy = pdk.snap(0.5 * (x0 + x1)), pdk.snap(0.5 * (y0 + y1))
     add_via_array(cell, pdk, "LICON", cx, cy, rows=rows, cols=cols, net=net, role=role, add_metal_pads=False)
@@ -1645,6 +1679,8 @@ def place_abutted_mos_strip(
     gate_side: str = "top",
     double_sided_gate: bool = False,
     allow_uncontacted_cascode: bool = False,
+    external_connected_nets: Optional[Sequence[str]] = None,
+    allow_dummy_signal_share: bool = False,
     break_gap_um: Optional[float] = None,
     add_nwell: bool = False,
     add_nwell_tap: bool = False,
@@ -1662,15 +1698,18 @@ def place_abutted_mos_strip(
         "device_role": str (optional, "ACTIVE" | "TRUE_DUMMY" | "GATE_OFF_DUMMY"),
         "nets": {"S": ..., "D": ..., "G": ..., "B": ...},
         "switch_sd": bool (optional, default False; False => S-G-D-G-S, True => D-G-S-G-D),
+        "params": dict (optional; model/device_flavor/voltage_class/asymmetric_sd checked before sharing),
       }
 
-    Physics & abutment rules:
-    - Adjacent units whose touching outer S/D nets match automatically share ONE continuous
-      DIFF island and ONE shared S/D contact column (zero redundant endcap, zero duplicate CT!),
-      setting native PCell `right_abut=3` / `left_abut=3` (or `2` for uncontacted cascode sharing).
-    - Adjacent units with different outer S/D nets automatically receive a DRC-clean STI
-      Diffusion Break (`break_gap_um`) while preserving a continuous row NSDM/PSDM implant strip.
-    - Every unit preserves independent Gate (`G`) and inner Drain/Source (`D`/`S`) terminals.
+    Physics & abutment safety rules:
+    - Enforces pre-generation compatibility (identical bulk/well net, model/flavor/voltage class,
+      symmetric S/D permission, PDK abutment support, and safe dummy-to-active rail sharing).
+    - Adjacent compatible units whose touching outer S/D nets match share ONE continuous DIFF
+      island and ONE shared S/D contact column (`left_abut=3` / `right_abut=3`).
+    - Uncontacted cascode sharing (`abut=2`) is ONLY permitted when global fanout of that net
+      across the entire cell, current strip, pins, and `external_connected_nets` is strictly 2
+      (only the two abutting S/D terminals — zero gate taps or third-device connections!).
+    - Incompatible or distinct-net adjacent units receive a DRC-clean STI Diffusion Break.
     """
     if kind not in ("nmos", "pmos"):
         raise ValueError(f"Unsupported MOS kind: {kind}")
@@ -1683,6 +1722,7 @@ def place_abutted_mos_strip(
     imp_enc = float(dspec["imp_enc_um"])
     gate_bar_h = pdk.snap_up(max(0.38, pdk.min_width("POLY") + 0.24))
     has_li1 = _pdk_has_distinct_li1(pdk)
+    pdk_allows_abut = bool(dspec.get("allow_sd_abutment", True)) and (not bool(dspec.get("asymmetric_sd", False)))
 
     sd_uncontacted = pdk.snap_up(max(pdk.layer_spacing("POLY") + 0.05, 0.30))
     sti_gap = pdk.snap_up(
@@ -1695,22 +1735,73 @@ def place_abutted_mos_strip(
         is_even = (idx % 2 == 0)
         return ("D" if is_even else "S") if sw else ("S" if is_even else "D")
 
-    # 1. Determine abutment mode between consecutive units (i, i+1)
-    n_u = len(specs)
+    _asym_tokens = ("ldmos", "hv", "dem", "edmos", "asym")
+
+    def _spec_compat_key(s: Dict[str, Any]) -> Tuple[str, str, str, str, bool]:
+        sp = s.get("params") or {}
+        bulk = str(s["nets"].get("B", "VSS" if kind == "nmos" else "VDD"))
+        model = str(s.get("model") or sp.get("model") or dspec.get("virtuoso_cell", kind)).lower()
+        flavor = str(s.get("device_flavor") or sp.get("device_flavor") or "").lower()
+        vclass = str(s.get("voltage_class") or sp.get("voltage_class") or "").lower()
+        asym = bool(s.get("asymmetric_sd") or sp.get("asymmetric_sd") or any(tok in model or tok in flavor for tok in _asym_tokens))
+        return (bulk, model, flavor, vclass, asym)
+
+    # Build global net-to-terminal fanout map across existing cell devices + pins + ALL specs in this strip!
     port_set = set(cell.expected_ports) | {p.name for p in cell.pins}
-    # abut_between[i] in {"NONE", "CONTACTED", "CASCODE_UNCONTACTED"}
+    ext_net_set = set(external_connected_nets or ())
+    pwr_set = set(cell.power_nets)
+    global_net_terms: Dict[str, List[Tuple[str, str]]] = {}
+    for d_ex in cell.devices:
+        for tname, nname in d_ex.nets.items():
+            if nname:
+                global_net_terms.setdefault(nname, []).append((d_ex.name, tname))
+    for s_it in specs:
+        sname = str(s_it["name"])
+        for tname, nname in s_it["nets"].items():
+            if nname:
+                global_net_terms.setdefault(nname, []).append((sname, tname))
+
+    # 1. Determine abutment mode between consecutive units (i, i+1) with strict pre-gen compatibility!
+    n_u = len(specs)
     abut_between: List[str] = []
     for i in range(n_u - 1):
         sL, sR = specs[i], specs[i + 1]
+        bL, mL, fL, vL, asymL = _spec_compat_key(sL)
+        bR, mR, fR, vR, asymR = _spec_compat_key(sR)
+        compatible = (
+            pdk_allows_abut
+            and (not asymL) and (not asymR)
+            and (bL == bR)
+            and (mL == mR)
+            and (fL == fR)
+            and (vL == vR)
+        )
         swL = bool(sL.get("switch_sd", False))
         swR = bool(sR.get("switch_sd", False))
         tL = _edge_term(swL, nf_per_unit)
         tR = _edge_term(swR, 0)
         nL = str(sL["nets"].get(tL, ""))
         nR = str(sR["nets"].get(tR, ""))
-        if nL and nL == nR:
-            both_active = (not sL.get("is_dummy", False)) and (not sR.get("is_dummy", False))
-            if allow_uncontacted_cascode and both_active and (tL != tR) and (nL not in port_set):
+        dumL, dumR = bool(sL.get("is_dummy", False)), bool(sR.get("is_dummy", False))
+        # Guard dummy-to-active sharing: only share on bulk/power rail unless caller explicitly overrides
+        if compatible and (dumL != dumR) and (not allow_dummy_signal_share):
+            if nL not in (bL, "AVDD", "AVSS", "VDD", "VSS", "GND", "AGND") and (nL not in pwr_set):
+                compatible = False
+
+        if compatible and nL and nL == nR:
+            both_active = (not dumL) and (not dumR)
+            # Check strict global fanout == 2 (ONLY (sL.name, tL) and (sR.name, tR); NO 3rd gate/SD/pin/ext!)
+            owners = set(global_net_terms.get(nL, []))
+            expected_pair = {(str(sL["name"]), tL), (str(sR["name"]), tR)}
+            strict_internal_cascode = (
+                allow_uncontacted_cascode
+                and both_active
+                and (tL != tR)
+                and (nL not in port_set)
+                and (nL not in ext_net_set)
+                and (owners == expected_pair)
+            )
+            if strict_internal_cascode:
                 abut_between.append("CASCODE_UNCONTACTED")
             else:
                 abut_between.append("CONTACTED")

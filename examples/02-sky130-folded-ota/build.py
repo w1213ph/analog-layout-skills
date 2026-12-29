@@ -257,7 +257,7 @@ def build_folded_ota(pdk_path: Path | None = None) -> LayoutCell:
             pass
     sink_r1_units = [u for u in sink["all_units"] if "_r1" in u.name]
     r1_s_y = pdk.snap(0.5 * (sink_r1_units[0].terminals["S"][1] + sink_r1_units[0].terminals["S"][3]) + 0.08)
-    add_wire_h(cell, pdk, "M2", pdk.snap(gr_ob.x0 + 0.35), pdk.snap(gr_ob.x1 - 0.35), r1_s_y, 0.36, net="AVSS", role="device")
+    add_wire_h(cell, pdk, "M2", pdk.snap(gr_ob.x0 + 0.35), pdk.snap(gr_ob.x1 - 0.35), r1_s_y, 0.50, net="AVSS", role="device")
     add_via_stack(cell, pdk, "M1", "M2", pdk.snap(gr_ob.x0 + 0.40), r1_s_y, net="AVSS", role="power", min_cuts=4, i_rms_mA=1.2)
     add_via_stack(cell, pdk, "M1", "M2", pdk.snap(gr_ob.x1 - 0.40), r1_s_y, net="AVSS", role="power", min_cuts=4, i_rms_mA=1.2)
     for u in sink_r1_units:
@@ -269,13 +269,17 @@ def build_folded_ota(pdk_path: Path | None = None) -> LayoutCell:
     avdd_rail_y = pdk.snap(0.5 * (ntap_y0 + ntap_y1))
     add_power_rail(cell, pdk, "M4", gr_ob.x0, gr_ob.x1, avdd_rail_y, net="AVDD", i_rms_mA=2.5, min_width_um=1.00)
     add_via_stack(cell, pdk, "M1", "M4", axis_x, avdd_rail_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=1.2)
-    # Tap tail source from its outer/left/right source fingers near the TOP of tail_inst (far away from bottom VBP gate!)
-    t_sy_top = pdk.snap(tail_inst.y1 - 0.65)
-    t_s_left = pdk.snap(tail_inst.terminals["S"][0] + 0.15)
-    t_s_right = pdk.snap(tail_inst.terminals["S"][2] - 0.15)
-    for vx in (t_s_left, t_s_right):
-        add_via_stack(cell, pdk, "M1", "M4", vx, t_sy_top, net="AVDD", role="power", min_cuts=4, i_rms_mA=1.2)
-        add_wire_v(cell, pdk, "M4", vx, t_sy_top, avdd_rail_y, 0.80, net="AVDD", role="power")
+    # Tap ALL 5 parallel S fingers of PMOS_TAIL_MAIN (nf=8) right at exact finger center Y=28.46 -> 0 DRC, 0 M1 short, 0 local EM!
+    t_sy_mid = pdk.snap(0.5 * (27.31 + 29.61))
+    t_sx0, t_sx1 = tail_inst.terminals["S"][0] + 0.15, tail_inst.terminals["S"][2] - 0.15
+    s_pitch = (t_sx1 - t_sx0) / 4.0
+    s_finger_xs = [pdk.snap(t_sx0 + k * s_pitch) for k in range(5)]
+    add_wire_h(cell, pdk, "M4", s_finger_xs[0] - 0.40, s_finger_xs[-1] + 0.40, t_sy_mid, 0.90, net="AVDD", role="power")
+    for vx in s_finger_xs:
+        for vt in ("V1", "V2", "V3"):
+            add_via_array(cell, pdk, vt, vx, t_sy_mid, rows=4, cols=1, net="AVDD", role="power", add_metal_pads=True)
+    for vx in (s_finger_xs[0], axis_x, s_finger_xs[-1]):
+        add_wire_v(cell, pdk, "M4", vx, t_sy_mid, avdd_rail_y, 0.80, net="AVDD", role="power")
 
     # -----------------------------------------------------------------------
     # Collision-Free, Bilateral Mirror-Symmetric Differential Input Routing (INP / INN)

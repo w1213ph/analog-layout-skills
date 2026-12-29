@@ -6,7 +6,7 @@
 
 项目提供开源 **SKY130A** 示例与 **SMIC 0.18 µm RF/Analog (`smic18mmrf`)** 脱敏工程框架（含原生 PCell 映射、1P6M 正交分层规范、父子接口引脚契约与本地签核接入模板）。**内置检查用于版图设计阶段的快速风险筛查（`INTERNAL_CHECK_PASS`），不能替代目标工艺的独立 Foundry 物理验证（DRC / LVS / ERC / Antenna / Density）与分布式 PEX 全角后仿真。**
 
-> 首次上手推荐先读 **[电路设计负责人实战手册（docs/DESIGN_LEAD_PLAYBOOK.md）](docs/DESIGN_LEAD_PLAYBOOK.md)**：凝练自真实流片芯片的 25 条黄金工程律、负责人 5 项决策清单与按电路类型（OTA / Bandgap / LDO / SAR & Flash ADC / R-2R & PGA / DAC / RF / SoC）的保性能闭环指南。
+> 首次上手推荐先读 **[电路设计负责人实战手册（docs/DESIGN_LEAD_PLAYBOOK.md）](docs/DESIGN_LEAD_PLAYBOOK.md)**：凝练自工程实践的 27 条黄金工程律（含紧实度 U 型甜点区与顶层金属使用纪律）、负责人 5 项决策清单与按电路类型（OTA / Bandgap / LDO / SAR & Flash ADC / R-2R & PGA / DAC / RF / SoC）的保性能闭环指南。
 
 ---
 
@@ -62,10 +62,10 @@ python examples/04-smic18mmrf-pcell-mirror/build.py
 # 5. SMIC 0.18 µm 负责人全对称翼式示范宏：中央 1:8 共质心 + 双端栅差分 + 齐平 Decap，左右镜像 MIM 翼 + 双 InterfaceContract + 双保护环/DNW + 3 视图渲染
 python examples/05-smic18mmrf-design-lead-analog-macro/build.py
 
-# 6. SMIC 0.18 µm 紧实跨实例源漏共享两级 Miller OTA 端到端闭环基准（44 单元 / 28 处跨实例 S/D 共享 + 2×4 共质心差分 + ABBA 有源负载 + rpposab + 双翼 4×MIM）
+# 6. SMIC 0.18 µm 紧实跨实例源漏共享两级 Miller OTA 端到端闭环基准（44/44 精确对账 / 跨实例 S/D 共享 + 2×4 共质心差分 + ABBA 有源负载 + rpposab + 双翼 4×MIM）
 python examples/06-smic18mmrf-two-stage-miller-ota/build.py
 
-# 7. 运行 77 项故障注入、Engine 1 几何/指级/体端提取、跨实例源漏共享、三轮红队反例、120 组全分位电容矩阵与真实 EDA 兼容性单元测试
+# 7. 运行 86 项故障注入、Engine 1 物理几何/逐指/体端提取、Engine 2 真实 G·V=I 电阻网/局部EM/IR/压差求解、三轮红队反例、120 组全分位电容矩阵与真实 EDA 兼容性单元测试
 python -m unittest discover -s tests -v
 
 # 8. 工程模式端到端联合验收（强制绑定 CDL <-> intent.json <-> plan.json <-> Layout IR <-> GDS）
@@ -88,8 +88,8 @@ python scripts/run_virtuoso_signoff.py build-ledger --layout <cell>.layout.json 
 | 02 · Folded-Cascode OTA | `sky130A` | `22.03 × 32.17` | 60.6% | 68.4% | 98.6% | 0.4% | `INTERNAL_CHECK_PASS` |
 | 03 · 混合信号分段 DAC 架构 | `sky130A` | `44.51 × 23.56` | 56.5% | 60.6% | 89.6% | 5.0% | `INTERNAL_CHECK_PASS` |
 | 04 · 原生 PCell 2D ABBA 电流镜 | `smic18mmrf` | `22.99 × 14.45` | 65.9% | 76.6% | 100.0% | 0.0% | `INTERNAL_CHECK_PASS` |
-| 05 · 全对称翼式示范宏（1:8 + DSG + 镜像 MIM 翼 + DNW） | `smic18mmrf` | `62.91 × 40.96` | 44.8% | 64.0% | 95.6% | 1.2% (`DevVoid 4.2%`) | `INTERNAL_CHECK_PASS` |
-| 06 · 紧实源漏共享两级 Miller OTA 端到端基准（44 单元 / 28 处 S/D 共享 + 2×4 Quad + Rz + 4×MIM） | `smic18mmrf` | `68.20 × 61.07` | 48.7% | 54.8% | 87.6% | 2.0% (`DevVoid 10.5%`) | `INTERNAL_CHECK_PASS`（原生 S/D 共享实测 `51.62 × 63.52 µm` `-34.6%`，达 `PHYSICAL_VERIFICATION_PASS`） |
+| 05 · 全对称翼式示范宏（1:8 + DSG + 镜像 MIM 翼 + DNW） | `smic18mmrf` | `62.91 × 40.96` | 44.8% | 64.0% | 97.9% | 0.4% (`DevVoid 4.2%`) | `INTERNAL_CHECK_PASS` |
+| 06 · 紧实源漏共享两级 Miller OTA 端到端基准（44/44 对账 / 30 处 S/D 共享 + 2×4 Quad + Rz + 4×MIM） | `smic18mmrf` | `73.40 × 61.07` | 47.1% | 52.3% | 86.6% | 2.4% (`DevVoid 12.3%`) | `INTERNAL_CHECK_PASS`（原生 PCell Rev 5 实测 `47.66 × 62.62 µm` `-40.4%`，达 `PHYSICAL_VERIFICATION_PASS`） |
 
 | 01 · SKY130 2D ABBA 电流镜 | 02 · SKY130 Folded-Cascode OTA |
 |---|---|
@@ -105,7 +105,7 @@ python scripts/run_virtuoso_signoff.py build-ledger --layout <cell>.layout.json 
 |---|---|
 | ![SMIC18MMRF Design-Lead Hierarchical Macro](docs/images/05_smic18mmrf_design_lead_macro.png) | ![SMIC18MMRF Design-Lead Clean View](docs/images/05_smic18mmrf_design_lead_clean.png) |
 
-**06 · SMIC18MMRF 紧实源漏共享两级 Miller OTA 端到端实测闭环基准（1.8 V / 20 µA / 2 pF，全 5 行跨实例 S/D 共享 + 2×4 共质心输入对 + 1:2:6 偏置 + ABBA 负载 + `rpposab_ckt` 调零电阻 + 双翼 4×`mim2_ckt`；实测原生 PCell 面积直降 `-34.6%` 至 `51.62 × 63.52 µm`，Foundry DRC/LVS/Antenna/ERC/xRC 全清零，5 角 PVT 后仿 `|ΔAv0| ≤ 0.02 dB`、`|ΔUGB| ≤ 0.62%`、`|ΔPM| ≤ 1.02°`，100 次 MC `σ(Vos) = 1.99 mV`）**
+**06 · SMIC18MMRF 紧实源漏共享两级 Miller OTA（Foundry-Verified and Post-Layout Simulated 基准：1.8 V / 20 µA / 2 pF，全 5 行跨实例 S/D 共享 + 2×4 共质心输入对 + 1:2:6 偏置 + 零 LOD 成对共享负载 + `rpposab_ckt` + 翻转双翼 4×`mim2_ckt`；原生 PCell Rev 5 面积直降 `-40.4%` 至 `47.66 × 62.62 µm`、零冗余 `M6` 走线、高阻 `VCOMP` 寄生暴降 `-44.4%` 至 `8.13 fF`、`VINP↔VINN` 直耦 `0.000 fF`，Foundry DRC/LVS/Antenna/ERC/xRC 全清零，5 角 PVT 后仿 `|ΔAv0| ≤ 0.02 dB`、`Vos_sys = 43–81 µV`，同种子 `1000` 次配对 MC `Vos = +0.012 ± 1.827 mV` 与前仿基线 `+0.005 ± 1.818 mV` 统计一致；注：尚未投片进行硅后实测）**
 
 ![SMIC18MMRF Two-Stage Miller OTA Closed-Loop Benchmark](docs/images/06_smic18mmrf_miller_ota.png)
 
@@ -140,7 +140,8 @@ analog-layout-skills/
 │   └── tapeout-auditor/               # 独立对抗式流片风险审查（Critical/High 一票否决）
 ├── als/                               # 纯 Python 核心库（零重型外部依赖）
 │   ├── engines/
-│   │   └── geometry_extractor.py      # Engine 1：AA+POLY 逐指提取、寄生 FET 检测、跨实例 S/D 共享与网表冲突、Diffusion Break/LOD 匹配、真实体端/阱接触距离校验
+│   │   ├── geometry_extractor.py      # Engine 1：AA+POLY 逐指提取、寄生 FET、跨实例 S/D 共享与全局扇出安全校验、LOD/Diffusion Break、正交多边形并集阱覆盖与密网格 Tap 距离
+│   │   └── resistive_network.py       # Engine 2：多层正交电阻网提取与真实 MNA（G·V=I）求解器（局部段 EM、局部 Via 瓶颈、电流拥挤、静态 IR、匹配管源极等电位压差、保护环接地阻抗与差分 Thevenin R_eq）
 │   ├── pdk.py                         # PDK 校验、制造网格对齐、宽金属间距与器件边界预检
 │   ├── ir.py                          # 统一版图 IR（Cell / Device[role] / InterfaceContract / ChainSymmetry / Matching / DiffPair / FillKeepout）
 │   ├── primitives.py                  # 跨实例 S/D 共享条带 (place_abutted_mos_strip)、Well Tap 条、2D ABBA、1:N 共质心、双端栅 MOS、镜像二进制 MIM 阵、LDO 功率管、R-2R 梯阵、双保护环/DNW
@@ -174,7 +175,7 @@ analog-layout-skills/
 │   ├── BEGINNER.md                    # 模拟版图基础概念与工作流入门
 │   ├── PAPERS_AND_ECOSYSTEM.md        # 2024–2026 AI 模拟版图论文与开源生态综述
 │   └── VIRTUOSO_BRIDGE.md             # 商业 Cadence Virtuoso + Calibre/PEX 签核接入指南
-├── tests/                             # 77 项故障注入、Engine 1 逐指/S/D共享/体端红队、120 组矩阵、真实 EDA 兼容与双后端单测
+├── tests/                             # 86 项故障注入、Engine 1/2 物理提取与 MNA 求解、三轮红队反例、120 组电容矩阵、真实 EDA 兼容与双后端单测
 └── .github/workflows/ci.yml           # GitHub Actions CI（防泄密守卫 + 全量单测 + SKY130 Magic 模板）
 ```
 

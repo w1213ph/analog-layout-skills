@@ -201,19 +201,33 @@ def verify_project(
     cdl_groups: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
         lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "squares": 0.0, "models": set()}
     )
+    cdl_dummies: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
+        lambda: {"count": 0, "weff_um": 0.0, "models": set()}
+    )
+    active_cdl_count = 0
+    dummy_cdl_count = 0
     for d in circuit.devices:
-        if len(set(d.terminals.values())) <= 1:
-            continue
         k = _classify_cdl_kind(d.prefix, d.model)
         m_low = d.model.lower()
         mapped_m = model_map.get(m_low, m_low)
         flavor = _extract_model_flavor(mapped_m)
-        asym_sd = (m_low in asym_models) or bool(set(flavor.split("+")) & _ASYM_SD_TOKENS)
         m_val = float(d.params.get("m", d.params.get("mr", 1.0)))
         nf_val = float(d.params.get("nf", 1.0))
         w_um = float(d.params.get("w", d.params.get("wr", 0.0))) * 1e6
         l_um = float(d.params.get("l", d.params.get("lr", 0.0))) * 1e6
         l_key = round(l_um, 4) if (k in ("nmos", "pmos") and l_um > 0) else 0.0
+        if len(set(d.terminals.values())) <= 1:
+            dummy_cdl_count += 1
+            tie_net = next(iter(set(d.terminals.values())), "")
+            dkey = (k, flavor, l_key, tie_net)
+            dg = cdl_dummies[dkey]
+            dg["count"] += 1
+            dg["models"].add(mapped_m)
+            if k in ("nmos", "pmos"):
+                dg["weff_um"] += w_um * nf_val * m_val
+            continue
+        active_cdl_count += 1
+        asym_sd = (m_low in asym_models) or bool(set(flavor.split("+")) & _ASYM_SD_TOKENS)
         tkey = _topo_key_cdl(k, d.terminals, flavor, l_key, asym_sd=asym_sd, strict_cap_pol=strict_cap_pol)
         g = cdl_groups[tkey]
         g["count"] += 1
@@ -228,18 +242,34 @@ def verify_project(
     ir_groups: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
         lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "squares": 0.0, "models": set()}
     )
+    ir_dummies: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
+        lambda: {"count": 0, "weff_um": 0.0, "models": set()}
+    )
+    active_ir_count = 0
+    dummy_ir_count = 0
     for dev in cell.devices:
-        if dev.is_dummy:
-            continue
         raw_k = dev.kind.replace("dummy_", "")
         k = "resistor" if raw_k == "res" else ("nmos" if raw_k.endswith("nmos") else ("pmos" if raw_k.endswith("pmos") else raw_k))
         dspec_ir = pdk.devices.get(raw_k, pdk.devices.get(k, {}))
         ir_model = str(dev.params.get("model") or dspec_ir.get("virtuoso_cell", raw_k)).lower()
         flavor = _extract_model_flavor(ir_model, kind_hint=raw_k)
-        asym_sd = (ir_model in asym_models) or bool(set(flavor.split("+")) & _ASYM_SD_TOKENS)
         m_val = float(dev.params.get("m", 1.0))
         lv = float(dev.params.get("l_um", 0.0))
         l_key = round(lv, 4) if (k in ("nmos", "pmos") and lv > 0) else 0.0
+        if dev.is_dummy:
+            dummy_ir_count += 1
+            tie_net = dev.nets.get("B") or dev.nets.get("S") or next(iter(dev.nets.values()), "")
+            dkey = (k, flavor, l_key, tie_net)
+            dg = ir_dummies[dkey]
+            dg["count"] += 1
+            dg["models"].add(ir_model)
+            if k in ("nmos", "pmos"):
+                fw = float(dev.params.get("fw_um", 0.0))
+                nf = float(dev.params.get("nf", 1.0))
+                dg["weff_um"] += fw * nf * m_val
+            continue
+        active_ir_count += 1
+        asym_sd = (ir_model in asym_models) or bool(set(flavor.split("+")) & _ASYM_SD_TOKENS)
         tkey = _topo_key_ir(k, dev.nets, flavor, l_key, asym_sd=asym_sd, strict_cap_pol=strict_cap_pol)
         g = ir_groups[tkey]
         g["count"] += 1
@@ -258,6 +288,35 @@ def verify_project(
             segs = float(dev.params.get("segments", 1.0))
             if wu > 0 and lu > 0:
                 g["squares"] += (lu * segs / wu) * m_val
+
+    # Strict Dummy Reconciliation: if CDL explicitly declares shorted dummies, IR dummy count & W_eff MUST match 1:1!
+    dummy_mode = "explicit_cdl_dummies_reconciled" if dummy_cdl_count > 0 else "layout_only_dummies_lvs_filtered"
+    if dummy_cdl_count > 0:
+        for dkey in sorted(set(cdl_dummies.keys()) | set(ir_dummies.keys()), key=str):
+            cd_g = cdl_dummies.get(dkey)
+            ir_g = ir_dummies.get(dkey)
+            if cd_g is None or ir_g is None:
+                errors.append(
+                    f"SCHEMATIC_IR_DUMMY_MISMATCH: dummy group (kind,flavor,L,tie)={dkey} "
+                    f"CDL={cd_g['count'] if cd_g else 0} vs IR={ir_g['count'] if ir_g else 0}"
+                )
+            elif cd_g["count"] != ir_g["count"]:
+                errors.append(
+                    f"SCHEMATIC_IR_DUMMY_COUNT_MISMATCH({dkey}): CDL dummy count={cd_g['count']} != IR dummy count={ir_g['count']}"
+                )
+            elif dkey[0] in ("nmos", "pmos") and cd_g["weff_um"] > 0 and abs(ir_g["weff_um"] - cd_g["weff_um"]) / cd_g["weff_um"] > 0.01:
+                errors.append(
+                    f"SCHEMATIC_IR_DUMMY_DIM_MISMATCH({dkey}): IR dummy W_eff={ir_g['weff_um']:.3f}um != CDL dummy W_eff={cd_g['weff_um']:.3f}um"
+                )
+    device_reconciliation = {
+        "dummy_mode": dummy_mode,
+        "active_cdl_count": active_cdl_count,
+        "active_ir_count": active_ir_count,
+        "dummy_cdl_count": dummy_cdl_count,
+        "dummy_ir_count": dummy_ir_count,
+        "total_physical_cdl_count": active_cdl_count + dummy_cdl_count,
+        "total_physical_ir_count": active_ir_count + dummy_ir_count,
+    }
 
     for tkey in sorted(set(cdl_groups.keys()) | set(ir_groups.keys()), key=str):
         cg = cdl_groups.get(tkey)
@@ -419,6 +478,7 @@ def verify_project(
         "layout_sha256": rep.layout_sha256,
         "cdl_sha256": circuit.cdl_sha256,
         "plan_status": plan_res["status"],
+        "device_reconciliation": device_reconciliation,
         "errors": errors,
         "plan_report": plan_res,
         "layout_gates": {k: {"status": g.status, "violations": len(g.violations)} for k, g in rep.gates.items()},

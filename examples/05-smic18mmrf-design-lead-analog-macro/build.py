@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Example 05 (SMIC18MMRF Design-Lead Showcase): 100% Symmetric Differential Wing Analog Macro.
 
-True commercial silicon-proven floorplan topology (Zero Dead Corners, Full X=0 Mirror Symmetry):
+Commercial-style symmetric floorplan topology (Zero Dead Corners, Full X=0 Mirror Symmetry):
   [ LEFT WING: PROG MIM CAP BANK P ] <-> [ CENTER CORE (X=0): 1:8 Ratio + DSG Diff Pair + Flush Top Decap ] <-> [ RIGHT WING: PROG MIM CAP BANK N ]
 
-Demonstrates ALL silicon-proven capabilities in ONE compact, visually crisp smic18mmrf macro:
+Demonstrates ALL design-lead layout capabilities in ONE compact, visually crisp smic18mmrf macro:
 1. Full macro mirror symmetry around X = 0.00 um (flush top/bottom alignment across all 3 columns, 0% awkward voids);
 2. Center Bottom: 1:8 3x3 Common-Centroid Ratio Core (exact 0.000 um centroid error, symmetric L+R M1 ground straps);
 3. Center Middle: Double-Sided Gate Matched Diff Pair (4x lower Rg, aligned to same X=0 ChainSymmetrySpec);
@@ -37,6 +37,7 @@ from als.ir import (
 from als.pdk import load_pdk
 from als.primitives import (
     add_mos_unit,
+    add_via_array,
     add_via_stack,
     mos_unit_footprint,
     place_binary_cap_array,
@@ -361,11 +362,10 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
     for vx in (pdk.snap(out_ob[0] + 2.2), axis_x, pdk.snap(out_ob[2] - 2.2)):
         add_via_stack(cell, pdk, "M1", "M3", vx, vdd_y_top, net="AVDD", role="power", min_cuts=8, i_rms_mA=2.0)
 
-    # CORE-CONFINED symmetric M1 AVSS straps (ZERO M1 crossing underneath Left/Right MIM wings!)
-    # Vertical M1 AVSS side buses flank ONLY the active center core and tie cleanly to top & bottom AVSS inner rings!
-    x_vss_rail = pdk.snap(center_bb.x1 + 0.45)
+    # CORE-CONFINED symmetric M1 AVSS straps (w=0.90um EM-safe under Engine 2 G*V=I for 2.0mA!)
+    x_vss_rail = pdk.snap(center_bb.x1 + 0.55)
     for vx_rail in (-x_vss_rail, x_vss_rail):
-        add_wire_v(cell, pdk, "M1", vx_rail, in_ob[1] + 0.20, in_ob[3] - 0.20, 0.60, net="AVSS", role="guard")
+        add_wire_v(cell, pdk, "M1", vx_rail, in_ob[1] + 0.20, in_ob[3] - 0.20, 0.90, net="AVSS", role="guard")
     row_groups = [
         [u for u in ratio_core["all_units"] if "_r0" in u.name],
         [u for u in ratio_core["all_units"] if "_r1" in u.name],
@@ -380,6 +380,16 @@ def build_design_lead_macro(pdk_path: Path | None = None) -> LayoutCell:
                 gx0, gy0, gx1, gy1 = du.terminals["G"]
                 dx_edge = pdk.snap(du.terminals["S"][0] + 0.15)
                 add_wire_v(cell, pdk, "M1", dx_edge, min(sy0, gy0), max(sy1, gy1), 0.28, net="AVSS", role="guard")
+    # Parallel M2 AVSS reinforcement strap across diff_core S-bar & down ±x_vss_rail directly to bottom AVSS M3 rail!
+    df_sy = pdk.snap(0.5 * (diff_core["all_units"][0].terminals["S"][1] + diff_core["all_units"][0].terminals["S"][3]))
+    df_vy = pdk.snap(df_sy + 0.04)  # shifts M1 via pad +40nm upward -> 0.265um > 0.230um clear of VBIAS_G below!
+    add_wire_h(cell, pdk, "M2", -x_vss_rail - 0.65, x_vss_rail + 0.65, df_vy, 1.10, net="AVSS", role="guard")
+    for vx_rail in (-x_vss_rail, x_vss_rail):
+        add_wire_v(cell, pdk, "M2", vx_rail, vss_y_bot - 0.50, df_vy + 0.55, 0.90, net="AVSS", role="guard")
+        add_via_array(cell, pdk, "V2", vx_rail, vss_y_bot, rows=2, cols=3, net="AVSS", role="power", add_metal_pads=True)
+        add_via_array(cell, pdk, "V1", vx_rail, df_vy, rows=2, cols=3, net="AVSS", role="guard", add_metal_pads=True)
+    for vx_v in [pdk.snap(u.cx) for u in diff_core["all_units"]]:
+        add_via_array(cell, pdk, "V1", vx_v, df_vy, rows=1, cols=3, net="AVSS", role="guard", add_metal_pads=True)
 
     # Clean symmetric Decap ties: core-confined M1 AVSS S-bus (zero crossing under MIM!) + short top M3 AVDD stems!
     dc_sy = pdk.snap(0.5 * (decap_l_inst.terminals["S"][1] + decap_l_inst.terminals["S"][3]))

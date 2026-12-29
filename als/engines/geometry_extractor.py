@@ -138,20 +138,55 @@ def _point_to_bbox_dist(px: float, py: float, bb: BBox) -> float:
     return math.hypot(dx, dy)
 
 
-def _bbox_max_corner_to_nearest_tap(dev_bb: BBox, tap_bbs: List[BBox]) -> float:
-    """Foundry-style max distance from ANY corner of a MOS S/D region to its nearest valid well/sub tap."""
-    corners = [
-        (dev_bb.x0, dev_bb.y0),
-        (dev_bb.x0, dev_bb.y1),
-        (dev_bb.x1, dev_bb.y0),
-        (dev_bb.x1, dev_bb.y1),
-    ]
+def _bbox_max_corner_to_nearest_tap(dev_bb: BBox, tap_bbs: List[BBox], step_um: float = 1.0) -> float:
+    """Dense-grid max distance from ANY point inside a MOS active region to its nearest valid well/sub tap."""
+    nx = max(2, int(math.ceil(dev_bb.width / max(step_um, 0.25))) + 1)
+    ny = max(2, int(math.ceil(dev_bb.height / max(step_um, 0.25))) + 1)
+    xs = [dev_bb.x0 + dev_bb.width * i / (nx - 1) for i in range(nx)]
+    ys = [dev_bb.y0 + dev_bb.height * j / (ny - 1) for j in range(ny)]
     worst = 0.0
-    for cx, cy in corners:
-        nearest = min(_point_to_bbox_dist(cx, cy, tb) for tb in tap_bbs)
-        if nearest > worst:
-            worst = nearest
+    for px in xs:
+        for py in ys:
+            nearest = min(_point_to_bbox_dist(px, py, tb) for tb in tap_bbs)
+            if nearest > worst:
+                worst = nearest
     return worst
+
+
+def _rect_fully_covered_by_union(target: BBox, rects: List[Rect], tol: float = 0.005) -> bool:
+    """Exact orthogonal 2D rectangle-union containment test via X-strip decomposition."""
+    if not rects:
+        return False
+    xs_set: Set[float] = {target.x0, target.x1}
+    for r in rects:
+        if r.x1 > target.x0 - tol and r.x0 < target.x1 + tol and r.y1 > target.y0 - tol and r.y0 < target.y1 + tol:
+            if target.x0 < r.x0 < target.x1:
+                xs_set.add(r.x0)
+            if target.x0 < r.x1 < target.x1:
+                xs_set.add(r.x1)
+    xs = sorted(xs_set)
+    for x_a, x_b in zip(xs, xs[1:]):
+        if x_b - x_a <= 1e-6:
+            continue
+        xm = 0.5 * (x_a + x_b)
+        y_ivals: List[Tuple[float, float]] = []
+        for r in rects:
+            if r.x0 - tol <= xm <= r.x1 + tol and r.y1 > target.y0 - tol and r.y0 < target.y1 + tol:
+                y_ivals.append((max(target.y0, r.y0 - tol), min(target.y1, r.y1 + tol)))
+        if not y_ivals:
+            return False
+        y_ivals.sort()
+        cur_lo, cur_hi = y_ivals[0]
+        if cur_lo > target.y0 + tol:
+            return False
+        for lo, hi in y_ivals[1:]:
+            if lo > cur_hi + tol:
+                return False
+            if hi > cur_hi:
+                cur_hi = hi
+        if cur_hi < target.y1 - tol:
+            return False
+    return True
 
 
 def _cluster_bboxes(rects: List[Rect], tol: float = 0.005) -> List[List[Rect]]:
@@ -557,10 +592,10 @@ def extract_and_audit_geometry(
                     )
                 )
 
-            # Check 2F: Missing contact on active MOS S/D finger (allow ONLY intentional internal cascode shared diffusion!)
+            # Check 2F: Missing contact on active MOS S/D finger (allow ONLY strictly fanout==2 internal cascode!)
             has_active_owner = (left_dev is not None and not left_dev.is_dummy) or (right_dev is not None and not right_dev.is_dummy)
             if has_active_owner and c_count == 0:
-                is_legal_uncontacted_cascode = (
+                cand_cascode = (
                     is_cross
                     and left_dev is not None
                     and right_dev is not None
@@ -575,8 +610,29 @@ def extract_and_audit_geometry(
                         or bool(right_dev.params.get("cascode_shared", False))
                     )
                 )
-                if is_legal_uncontacted_cascode:
-                    uncontacted_cascode_junctions += 1
+                if cand_cascode:
+                    # Global fanout verification: check if ANY OTHER terminal (e.g. M3.G, another S/D, R/C, pin) uses this net!
+                    c_net = exp_nets_list[0]
+                    allowed_owners = {(left_dev.name, left_term), (right_dev.name, right_term)}
+                    ext_terms = [
+                        f"{d_any.name}.{t_any}"
+                        for d_any in cell.devices
+                        for t_any, n_any in d_any.nets.items()
+                        if n_any == c_net and (d_any.name, t_any) not in allowed_owners
+                    ]
+                    if ext_terms:
+                        unconnected_sd_fingers += 1
+                        viols.append(
+                            GeometryViolation(
+                                "gate2_lvs_lite",
+                                "UNCONTACTED_NODE_HAS_EXTERNAL_FANOUT",
+                                "CRITICAL",
+                                f"Uncontacted cascode diffusion ({left_dev.name}.{left_term}/{right_dev.name}.{right_term}, net='{c_net}') has external fanout {ext_terms} that cannot be reached without contacts!",
+                                sd_bb.to_list(),
+                            )
+                        )
+                    else:
+                        uncontacted_cascode_junctions += 1
                 else:
                     unconnected_sd_fingers += 1
                     owners_str = "/".join(
@@ -684,11 +740,10 @@ def extract_and_audit_geometry(
     dnw_islands = _cluster_bboxes(dnw_rects, tol=tol)
 
     def _find_containing_island(bb: BBox, islands: List[List[Rect]]) -> Optional[int]:
-        cx, cy = bb.cx, bb.cy
+        """Return island index ONLY when `bb` is 100% covered by the orthogonal union of that well island."""
         for idx_i, rects_i in enumerate(islands):
-            for rr in rects_i:
-                if rr.x0 - tol <= cx <= rr.x1 + tol and rr.y0 - tol <= cy <= rr.y1 + tol:
-                    return idx_i
+            if _rect_fully_covered_by_union(bb, rects_i, tol=tol):
+                return idx_i
         return None
 
     def _overlaps_any_island(bb: BBox, islands: List[List[Rect]]) -> Optional[int]:
@@ -761,15 +816,27 @@ def extract_and_audit_geometry(
                 nw_id = _find_containing_island(act_bb, nw_islands)
                 if nw_id is None:
                     bulk_tap_errs += 1
-                    viols.append(
-                        GeometryViolation(
-                            "gate2_lvs_lite",
-                            "PMOS_MISSING_NWELL",
-                            "CRITICAL",
-                            f"PMOS '{d.name}' active region is not enclosed by any NW polygon",
-                            act_bb.to_list(),
+                    partial_nw = _overlaps_any_island(act_bb, nw_islands)
+                    if partial_nw is not None:
+                        viols.append(
+                            GeometryViolation(
+                                "gate2_lvs_lite",
+                                "PMOS_DIFF_OUTSIDE_NWELL",
+                                "CRITICAL",
+                                f"PMOS '{d.name}' active diffusion partially extends outside NW island #{partial_nw} polygon union!",
+                                act_bb.to_list(),
+                            )
                         )
-                    )
+                    else:
+                        viols.append(
+                            GeometryViolation(
+                                "gate2_lvs_lite",
+                                "PMOS_MISSING_NWELL",
+                                "CRITICAL",
+                                f"PMOS '{d.name}' active region is not enclosed by any NW polygon",
+                                act_bb.to_list(),
+                            )
+                        )
                     continue
                 valid_taps = [
                     tbb for tbb, tnets in ntaps_by_nw.get(nw_id, [])

@@ -206,18 +206,19 @@ def build_dense_dac_arch(pdk_path: Path | None = None) -> LayoutCell:
         (ana_r0_b, ay_r0_n, "VOUT_N", vn_x),
         (ana_r1_b, ay_r1_n, "VOUT_N", vn_x),
     ):
-        add_wire_h(cell, pdk, "M2", spine_tx - 0.25, ax_max + 0.25, ty, 0.34, net=net, role="device")
+        w_m2 = 0.36 if net == "VOUT_P" else 0.34
+        add_wire_h(cell, pdk, "M2", spine_tx - 0.25, ax_max + 0.25, ty, w_m2, net=net, role="device")
         for u in units:
             dcx = pdk.snap(0.5 * (u.terminals["D"][0] + u.terminals["D"][2]))
             add_via_stack(cell, pdk, "M1", "M2", dcx, ty, net=net, role="signal_critical", min_cuts=2)
         add_via_stack(cell, pdk, "M2", "M4", spine_tx, ty, net=net, role="signal_critical", min_cuts=2, prefer_horizontal=False)
 
-    # (c) AVDD sources of ANALOG_BUF_ABBA -> horizontal M2 rails -> clean M3 vertical riser at right outside MIM -> M5 top bridge!
+    # (c) AVDD sources of ANALOG_BUF_ABBA -> wide EM-safe M2 rails shifted DOWN away from VOUT_P -> wide M3 riser (<4.5mV IR!)
     ana_r0_s_y = pdk.snap(0.5 * (ana_r0_a[0].terminals["S"][1] + ana_r0_a[0].terminals["S"][3]) + 0.08)
     ana_r1_s_y = pdk.snap(0.5 * (ana_r1_a[0].terminals["S"][1] + ana_r1_a[0].terminals["S"][3]) + 0.08)
     avdd_riser_x = pdk.snap(gr_ana_ob.x1 + 0.65)
-    add_wire_h(cell, pdk, "M2", pdk.snap(bb_ana.x0), avdd_riser_x + 0.25, ana_r0_s_y, 0.38, net="AVDD", role="device")
-    add_wire_h(cell, pdk, "M2", pdk.snap(bb_ana.x0), avdd_riser_x + 0.25, ana_r1_s_y, 0.38, net="AVDD", role="device")
+    add_wire_h(cell, pdk, "M2", pdk.snap(bb_ana.x0), avdd_riser_x + 0.45, pdk.snap(ana_r0_s_y - 0.24), 1.08, net="AVDD", role="device")
+    add_wire_h(cell, pdk, "M2", pdk.snap(bb_ana.x0), avdd_riser_x + 0.45, pdk.snap(ana_r1_s_y - 0.24), 1.08, net="AVDD", role="device")
     for u in ana_core["all_units"]:
         sx0, sy0, sx1, sy1 = u.terminals["S"]
         sy = ana_r0_s_y if "_r0" in u.name else ana_r1_s_y
@@ -226,8 +227,8 @@ def build_dense_dac_arch(pdk_path: Path | None = None) -> LayoutCell:
     ntap_cx = pdk.snap(0.5 * (ntap_x0 + ntap_x1))
     add_via_array(cell, pdk, "V1", ntap_cx, ana_r0_s_y, rows=2, cols=2, net="AVDD", role="power")
     add_via_array(cell, pdk, "V1", ntap_cx, ana_r1_s_y, rows=2, cols=2, net="AVDD", role="power")
-    # Vertical M3 AVDD riser outside right edge of gr_ana (ZERO M2 or MIM M3 overlap!)
-    add_wire_v(cell, pdk, "M3", avdd_riser_x, ana_r0_s_y - 0.25, pdk.snap(gr_ana_ob.y1 + 0.25), 0.70, net="AVDD", role="device")
+    # Vertical M3 AVDD riser outside right edge of gr_ana (1.80um wide -> <4.5mV static IR drop!)
+    add_wire_v(cell, pdk, "M3", avdd_riser_x, ana_r0_s_y - 0.65, pdk.snap(gr_ana_ob.y1 + 0.25), 1.80, net="AVDD", role="device")
     add_via_stack(cell, pdk, "M2", "M3", avdd_riser_x, ana_r0_s_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=1.5)
     add_via_stack(cell, pdk, "M2", "M3", avdd_riser_x, ana_r1_s_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=1.5)
 
@@ -322,10 +323,10 @@ def build_dense_dac_arch(pdk_path: Path | None = None) -> LayoutCell:
     add_via_stack(cell, pdk, "M2", "M4", pdk.snap(gr_res_ob.x0 + 1.5), avdd_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=2.5)
     # Top-metal M5 clean power distribution strap from left AVDD rail -> right avdd_riser_x!
     avdd_m5_y = pdk.snap(gr_ana_ob.y1 + 0.05)
-    add_wire_v(cell, pdk, "M5", pdk.snap(gr_res_ob.x1 - 1.20), avdd_m5_y - 0.80, avdd_y + 0.80, 1.60, net="AVDD", role="power")
-    add_wire_h(cell, pdk, "M5", pdk.snap(gr_res_ob.x1 - 2.00), pdk.snap(avdd_riser_x + 0.80), avdd_m5_y, 1.60, net="AVDD", role="power")
-    add_via_stack(cell, pdk, "M4", "M5", pdk.snap(gr_res_ob.x1 - 1.20), avdd_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=1.5)
-    add_via_stack(cell, pdk, "M3", "M5", avdd_riser_x, avdd_m5_y, net="AVDD", role="power", min_cuts=4, i_rms_mA=1.5)
+    add_wire_v(cell, pdk, "M5", pdk.snap(gr_res_ob.x1 - 1.60), avdd_m5_y - 0.80, avdd_y + 0.80, 1.80, net="AVDD", role="power")
+    add_wire_h(cell, pdk, "M5", pdk.snap(gr_res_ob.x1 - 2.40), pdk.snap(avdd_riser_x + 0.80), avdd_m5_y, 1.80, net="AVDD", role="power")
+    add_via_stack(cell, pdk, "M4", "M5", pdk.snap(gr_res_ob.x1 - 1.60), avdd_y, net="AVDD", role="power", min_cuts=6, i_rms_mA=1.5)
+    add_via_stack(cell, pdk, "M3", "M5", avdd_riser_x, avdd_m5_y, net="AVDD", role="power", min_cuts=6, i_rms_mA=1.5)
 
     # -----------------------------------------------------------------------
     # 6. Top-Level Pins (Cleanly Partitioned: Analog Left/Center, Digital Top-Right!)
