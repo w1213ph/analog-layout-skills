@@ -286,9 +286,19 @@ class TestEngines345Generalization(unittest.TestCase):
 
     def test_07_real_example06_miller_ota_cdl_first_pass_synthesis(self) -> None:
         """End-to-end zero-hardcoding synthesis directly on Example 06's real 44-device Miller OTA CDL."""
+        import importlib.util
+
         pdk = load_pdk(SMIC_PDK)
-        ota_cdl = ROOT / "examples" / "06-smic18mmrf-two-stage-miller-ota" / "out" / "smic18mmrf_miller_ota.cdl"
-        res = synthesize_from_cdl(ota_cdl, "smic18mmrf_miller_ota", pdk, n_sa_iters=140, seed=2026)
+        ex06_build = ROOT / "examples" / "06-smic18mmrf-two-stage-miller-ota" / "build.py"
+        spec = importlib.util.spec_from_file_location("ex06_build_mod", ex06_build)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            ota_cdl = Path(td) / "smic18mmrf_miller_ota.cdl"
+            mod.emit_ota_cdl(ota_cdl)
+            res = synthesize_from_cdl(ota_cdl, "smic18mmrf_miller_ota", pdk, n_sa_iters=140, seed=2026)
 
         btypes = {b.block_type for b in res.topology.blocks}
         self.assertIn("diff_pair", btypes)
