@@ -34,6 +34,28 @@ Instantiated with native Virtuoso IC618 PCells + live Stage-2 OA pin readback (`
 | **`TT_27` `PSRR+ / PSRR- / CMRR`** | — | — | `88.65 / 86.07 / 83.35 dB` | `88.98 / 86.09 / 83.52 dB` | **`88.98 / 86.09 / 83.52 dB`** |
 | **Paired `N=1000` MC `Vos` (`seed=2026`, `\|μ\|+3σ`)** | `+0.170 ± 1.800 mV` (`5.569 mV`) | `+0.235 ± 1.745 mV` (`5.470 mV`) | `+0.060 ± 1.768 mV` (`5.363 mV`) | `+0.060 ± 1.723 mV` (`5.228 mV`) | **`+0.060 ± 1.723 mV` (`5.228 mV`, beats schematic `5.460 mV`)** |
 
+### Same-Condition Benchmark: Dedicated Rev 6B vs. Unmodified Generic Auto-Synthesizer
+
+Using the **exact same frozen 44-device CDL**, commercial 180 nm PDK models, `V_DD = 1.8 V`, `I_bias = 20 µA`, `C_L = 2 pF`, and paired `seed=2026` 1,000-run Monte Carlo testbench, the unmodified generic `synthesize_from_cdl` + `emit_virtuoso_skill(mode="pcell")` pipeline (zero circuit-specific hardcoding) was run end-to-end through live Virtuoso OA, Calibre DRC/ANT/ERC/LVS/xRC, and Spectre:
+
+| Metric (`smic18mmrf_miller_ota`, Same Frozen 44-Device CDL) | Schematic Pre-Sim | Dedicated Hand-Crafted **Rev 6B** | Generic **Auto-Synthesizer** |
+|---|---:|---:|---:|
+| **Native OA Footprint (`W × H`, Area)** | — | `59.13 × 69.12 µm` (`4,086.9 µm²`) | `54.78 × 79.89 µm` (`4,376.4 µm²`, `+7.1%`) |
+| **Foundry DRC / ANT / ERC / LVS** | — | `407/407`, `15/15`, `8/8`, `CORRECT` | **`407/407`, `15/15`, `8/8`, `CORRECT`** |
+| **Routing `M1–M3` Share (IR / OA)** | — | `~99%` (`6 µm` M4 via pads) | `88.9%` |
+| **xRC `VINP / VINN` Cap** | — | `10.84 / 10.65 fF` | **`9.56 / 9.93 fF`** |
+| **xRC `VCOMP / VMID / VOUT` Cap** | — | `4.97 / 23.87 / 20.22 fF` | `8.48 / 26.86 / 22.91 fF` |
+| **xRC `VINP↔VOUT` / `VINN↔VOUT` Coupling** | — | `0.0000 / 0.0000 fF` | `0.0791 / 0.0701 fF` (`< 0.004%` of `C_L`) |
+| **DC-OP `AVDD` Drop / `AVSS` Bounce** | — | `176.6 / 160.6 µV` | `297.2 / 706.8 µV` |
+| **Mirror `MB0/M5/M7` Source Spread / `VTAIL` Spread** | — | `75.4 / 204.9 µV` | **`53.5 / 152.3 µV`** |
+| **`TT_27` `Av0 / UGB / PM / GM`** | `81.86 dB / 42.1 MHz / 81.4°` | `81.86 dB / 42.20 MHz / 81.35° / 22.47 dB` | **`81.84 dB / 42.51 MHz / 80.57° / 22.90 dB`** |
+| **`TT_27` `PSRR+ / PSRR-` & `CMRR (1 kHz / 1 MHz)`** | — | `88.98 / 86.09 dB`, `83.59 / 81.43 dB`\* | **`89.65 / 85.92 dB`, `84.05 / 83.26 dB`**\* |
+| **`TT_27` `t_settle (0.1%, +/-)` & Noise `@ 1 MHz`** | — | `55.52 / 34.92 ns`, `13.00 nV/√Hz` | **`54.52 / 34.14 ns`, `12.86 nV/√Hz`** |
+| **5-Corner PVT (`FF_-40`, `SS_125`, `FNSP`, `SNFP`)** | — | All 5 corners PASS (`Av0 ≥ 80.95 dB`, `PM ≥ 79.97°`) | **All 5 corners PASS (`Av0 ≥ 80.91 dB`, `PM ≥ 79.10°`)** |
+| **Paired `N=1000` MC `Vos` (`seed=2026`, `\|μ\|+3σ`)** | `+0.005 ± 1.818 mV` (`5.460 mV`) | `+0.060 ± 1.723 mV` (`5.228 mV`) | **`+0.111 ± 1.742 mV` (`5.335 mV`)** |
+
+\* *Testbench honesty note*: The legacy `L=1e9 / C=1e9` CM AC feedback loop triggered a 1 Hz sparse-matrix pivot artifact on the generic netlist in `TT_27` (`FF/SS/FNSP/SNFP` converged cleanly at `78.8–88.2 dB`); re-running BOTH Rev 6B and Generic Auto-Synthesizer in the well-conditioned `100 GΩ / 1 F` feedback testbench yields `83.59 / 81.43 dB` (Rev 6B) vs. `84.05 / 83.26 dB` (Auto-Synthesizer) at `1 kHz / 1 MHz`.
+
 ### Single-Ended MIM Ablation Takeaway (Rev 6A vs. Rev 6B)
 - **Rev 6A** kept twin-wing left/right MIM symmetry for visual aesthetics, which forced `345.4 µm` of `M4` buses over the active core and inflated `VOUT` (`28.52 fF`) and `VCOMP` (`7.58 fF`) parasitics.
 - **Rev 6B** concentrated the single-ended parallel Miller bank on the right behind a full-height `AVSS` P+ substrate isolation wall, rotated `RZ_0` to `R270`, and routed coaxial-shielded `VINP/VINN` out the left strictly on `M3`. Every signal net dropped in capacitance (`VCOMP -38.9%`, `VOUT -22.1%`, `VINP/N -33.5%`), `VOUT↔IN` & `VCOMP↔IN` coupling dropped to **`0.0000 fF`**, `M4` over the active core dropped to **`0.00 µm`** (only `6.00 µm` of vertical via landing pads into the MIM bank), and `PM` increased to **`81.35°`**.

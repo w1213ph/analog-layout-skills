@@ -304,15 +304,54 @@ procedure(als_verify_pcell_readback(inst expectedName @optional (expectedW 0.0) 
       pname = car(pspec)
       pval = caddr(pspec)
       prop = dbFindProp(inst pname)
+      when(and(null(prop) mcv~>parameters)
+        if(listp(mcv~>parameters) then
+          prop = car(setof(p mcv~>parameters p~>name == pname))
+        else
+          prop = dbFindProp(mcv~>parameters pname)
+          when(and(null(prop) listp(mcv~>parameters~>value))
+            prop = car(setof(p mcv~>parameters~>value p~>name == pname))
+          )
+        )
+      )
+      when(and(null(prop) mcv~>superMaster mcv~>superMaster~>parameters)
+        if(listp(mcv~>superMaster~>parameters) then
+          prop = car(setof(p mcv~>superMaster~>parameters p~>name == pname))
+        else
+          prop = dbFindProp(mcv~>superMaster~>parameters pname)
+        )
+      )
       if(null(prop) then
-        paramErrs = cons(sprintf(nil "%s=MISSING" pname) paramErrs)
+        let((icdf cp)
+          icdf = errset(cdfGetInstCDF(inst) nil)
+          when(and(icdf car(icdf))
+            cp = cdfFindParamByName(car(icdf) pname)
+          )
+          if(cp then
+            actualVal = cp~>value
+          else
+            paramErrs = cons(sprintf(nil "%s=MISSING" pname) paramErrs)
+            actualVal = nil
+          )
+        )
       else
         actualVal = prop~>value
+      )
+      when(or(prop actualVal != nil)
         when(and(numberp(pval) numberp(actualVal) abs(actualVal - pval) > max(1e-9 0.02 * abs(pval)))
           paramErrs = cons(sprintf(nil "%s=%g!=%g" pname actualVal pval) paramErrs)
         )
         when(and(stringp(pval) stringp(actualVal) actualVal != pval)
           paramErrs = cons(sprintf(nil "%s=%s!=%s" pname actualVal pval) paramErrs)
+        )
+        when(cadr(pspec) == "boolean"
+          let((expB actB)
+            expB = if(pval t nil)
+            actB = if(or(null(actualVal) actualVal == "FALSE" actualVal == "false" actualVal == "nil" actualVal == 0) nil t)
+            when(expB != actB
+              paramErrs = cons(sprintf(nil "%s=%L!=%L" pname actualVal pval) paramErrs)
+            )
+          )
         )
       )
     )
@@ -442,7 +481,7 @@ procedure(als_export_pcell_readback_json(cv outPath)
             unless(firstP fprintf(fp ", "))
             firstP = nil
             if(numberp(prop~>value) then
-              fprintf(fp "\"%s\": %g" prop~>name prop~>value)
+              fprintf(fp "\"%s\": %g" prop~>name float(prop~>value))
             else
               fprintf(fp "\"%s\": \"%s\"" prop~>name prop~>value)
             )

@@ -112,7 +112,13 @@ def _device_to_pcell_meta(dev: DeviceInstance, pdk: PDKProfile) -> Tuple[str, st
 
     plist_expr = f"list({' '.join(param_triples)})" if param_triples else "nil"
     align_mode = str(dspec.get("pcell_align_mode", "origin"))
-    if align_mode != "origin":
+    orig_xy = dev.params.get("pcell_origin_xy")
+    if align_mode == "gate0_origin" and isinstance(orig_xy, (list, tuple)) and len(orig_xy) == 2:
+        call_str = (
+            f'als_pcell_inst(cv "{dev.name}" "{pdk_lib}" "{pdk_cell}" '
+            f'{float(orig_xy[0]):.4f} {float(orig_xy[1]):.4f} "{dev.orientation}" {plist_expr})'
+        )
+    elif align_mode != "origin":
         call_str = (
             f'als_pcell_inst_aligned(cv "{dev.name}" "{pdk_lib}" "{pdk_cell}" '
             f'{dev.x0:.4f} {dev.y0:.4f} {dev.x1:.4f} {dev.y1:.4f} "{dev.orientation}" {plist_expr} "{align_mode}" {float(pdk.mfg_grid_um):.4f})'
@@ -197,6 +203,12 @@ def emit_virtuoso_skill(
                 base_kind = "resistor"
             _, dspec_r = pdk.resolve_device_pcell_spec(base_kind, model=str(dev.params.get("model") or "").strip())
             exp_w = max(0.01, (dev.x1 - dev.x0) + float(dspec_r.get("pcell_bbox_extra_w_um", 0.0)))
+            if base_kind in ("nmos", "pmos"):
+                imp_e = float(dspec_r.get("imp_enc_um", 0.0))
+                if int(dev.params.get("left_abut", 0)) == 3:
+                    exp_w += imp_e
+                if int(dev.params.get("right_abut", 0)) == 3:
+                    exp_w += imp_e
             exp_h = max(0.01, (dev.y1 - dev.y0) + float(dspec_r.get("pcell_bbox_extra_h_um", 0.0)))
             term_names = [t for t in ("S", "D", "G", "TOP", "BOT", "PLUS", "MINUS", "E", "B", "C") if t in dev.terminals]
             tlist_expr = ("list(" + " ".join(f'"{t}"' for t in term_names) + ")") if term_names else "nil"
@@ -210,7 +222,7 @@ def emit_virtuoso_skill(
         for r in cell.rects:
             if r.layer == "PRB":
                 lines.append(f"    als_pr_boundary(cv {r.x0:.4f} {r.y0:.4f} {r.x1:.4f} {r.y1:.4f})")
-            elif r.role == "well" or (r.layer in ("NW", "DNW") and r.role not in ("device_pad", "mim")) or r.role not in ("device", "device_pad", "mim"):
+            elif r.role == "well" or (r.layer in ("NW", "DNW") and r.role not in ("device_pad", "mim")) or r.role not in ("device", "device_pad", "device_strap", "mim"):
                 lines.append(
                     f'    als_rect(cv "{r.layer}" {r.x0:.4f} {r.y0:.4f} {r.x1:.4f} {r.y1:.4f} "{r.net}")'
                 )

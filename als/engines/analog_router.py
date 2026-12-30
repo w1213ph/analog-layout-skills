@@ -181,10 +181,10 @@ class _AnalogRoutingGrid:
             clr = self.pdk.snap_up(max(clearance_um, self.pdk.layer_spacing(r.layer) + 0.56))
             ex0, ey0 = r.x0 - clr, r.y0 - clr
             ex1, ey1 = r.x1 + clr, r.y1 + clr
-            i0 = max(0, int(math.floor((ex0 - self.x0) / self.pitch)))
-            i1 = min(self.nx - 1, int(math.ceil((ex1 - self.x0) / self.pitch)))
-            j0 = max(0, int(math.floor((ey0 - self.y0) / self.pitch)))
-            j1 = min(self.ny - 1, int(math.ceil((ey1 - self.y0) / self.pitch)))
+            i0 = max(0, int(math.ceil((ex0 - self.x0) / self.pitch)))
+            i1 = min(self.nx - 1, int(math.floor((ex1 - self.x0) / self.pitch)))
+            j0 = max(0, int(math.ceil((ey0 - self.y0) / self.pitch)))
+            j1 = min(self.ny - 1, int(math.floor((ey1 - self.y0) / self.pitch)))
             net_tag = r.net or "__HARD__"
             for ix in range(i0, i1 + 1):
                 for iy in range(j0, j1 + 1):
@@ -595,6 +595,28 @@ def _emit_voxels_to_cell(
                 return 2, not pref_h
         return cuts, pref_h
 
+    def _emit_via_or_reuse_same_net(b_l: str, t_l: str, cx: float, cy: float, cuts: int, pref_h: bool, v_role: str) -> bool:
+        """Emit via stack `(b_l -> t_l)` unless an existing SAME-NET via already sits within < 1.35um
+        (which would cause foundry V1_1/V2_1/V2_2 cut overlap DRC!); in that case, bridge flush on both
+        layers into the existing via array and reuse it cleanly!"""
+        vt_chk = pdk.via_between(b_l, t_l)
+        if vt_chk:
+            near_v = None
+            for ev in cell.vias:
+                if ev.via_type == vt_chk and ev.net == net and abs(ev.cx - cx) < 1.35 and abs(ev.cy - cy) < 1.35:
+                    near_v = ev
+                    break
+            if near_v is not None:
+                wb_r = max(width_um, 0.90) if role == "power" else max(width_um, 0.44)
+                for lyr_b in (b_l, t_l):
+                    if abs(near_v.cx - cx) > 0.01:
+                        add_wire_h(cell, pdk, lyr_b, min(cx, near_v.cx) - 0.35, max(cx, near_v.cx) + 0.35, cy, wb_r, net=net, role=role)
+                    if abs(near_v.cy - cy) > 0.01:
+                        add_wire_v(cell, pdk, lyr_b, near_v.cx, min(cy, near_v.cy) - 0.35, max(cy, near_v.cy) + 0.35, wb_r, net=net, role=role)
+                return False
+        add_via_stack(cell, pdk, b_l, t_l, cx, cy, net=net, role=v_role, min_cuts=cuts, prefer_horizontal=pref_h)
+        return True
+
     if emit_mode in ("all", "grid"):
         for ix, iy, li in sorted(vox_set):
             if (ix, iy, li + 1) in vox_set:
@@ -602,12 +624,9 @@ def _emit_voxels_to_cell(
                 b_lyr, t_lyr = _LAYER_ORDER[li], _LAYER_ORDER[li + 1]
                 def_pref_h = (_PREF_DIR.get(li, "H") == "H" and _PREF_DIR.get(li + 1, "V") == "H")
                 c_ok, use_pref_h = _pick_via_orient(b_lyr, t_lyr, cx, cy, min_cuts, def_pref_h)
-                add_via_stack(
-                    cell, pdk, b_lyr, t_lyr, cx, cy,
-                    net=net, role="power" if role == "power" else ("guard" if role == "shield" else ("signal_critical" if role != "route" else "signal")),
-                    min_cuts=c_ok, prefer_horizontal=use_pref_h,
-                )
-                via_count += 1
+                v_role_g = "power" if role == "power" else ("guard" if role == "shield" else ("signal_critical" if role != "route" else "signal"))
+                if _emit_via_or_reuse_same_net(b_lyr, t_lyr, cx, cy, c_ok, use_pref_h, v_role_g):
+                    via_count += 1
 
     if emit_mode == "grid":
         return dict(seg_len_by_lyr), via_count
@@ -741,19 +760,46 @@ def _emit_voxels_to_cell(
                 cur_li += 1
 
         pad_j = 0.5 * w_jog
+        # Eliminate narrow same-net metal step notches when a short jog (< 0.85um) connects
+        # a 2x1/1x2 via pad (~0.90um long axis) directly into an adjacent route/pad!
+        w_jog_h = w_jog
+        w_jog_v = w_jog
+        sp_j = pdk.layer_spacing(jog_lyr) + 0.02
+        if (not tp_pref_h) and jog_li >= 1 and 0.05 < abs(tp.cx - gx) < 0.85 and abs(tp.cy - gy) <= 0.65:
+            hy_c = tp.cy if use_hv else gy
+            hy0_f, hy1_f = hy_c - 0.45, hy_c + 0.45
+            hx0_f, hx1_f = min(tp.cx, gx) - pad_j, max(tp.cx, gx) + pad_j
+            if not any(
+                r.layer == jog_lyr and r.net and r.net != net
+                and r.x0 < hx1_f + sp_j and hx0_f < r.x1 + sp_j
+                and r.y0 < hy1_f + sp_j and hy0_f < r.y1 + sp_j
+                for r in cell.rects
+            ):
+                w_jog_h = max(w_jog, 0.90)
+        if tp_pref_h and jog_li >= 1 and 0.05 < abs(tp.cy - gy) < 0.85 and abs(tp.cx - gx) <= 0.65:
+            vx_c = gx if use_hv else tp.cx
+            vx0_f, vx1_f = vx_c - 0.45, vx_c + 0.45
+            vy0_f, vy1_f = min(tp.cy, gy) - pad_j, max(tp.cy, gy) + pad_j
+            if not any(
+                r.layer == jog_lyr and r.net and r.net != net
+                and r.x0 < vx1_f + sp_j and vx0_f < r.x1 + sp_j
+                and r.y0 < vy1_f + sp_j and vy0_f < r.y1 + sp_j
+                for r in cell.rects
+            ):
+                w_jog_v = max(w_jog, 0.90)
         if use_hv:
             if abs(tp.cx - gx) > 0.01:
-                add_wire_h(cell, pdk, jog_lyr, min(tp.cx, gx) - pad_j, max(tp.cx, gx) + pad_j, tp.cy, w_jog, net=net, role=role)
+                add_wire_h(cell, pdk, jog_lyr, min(tp.cx, gx) - pad_j, max(tp.cx, gx) + pad_j, tp.cy, w_jog_h, net=net, role=role)
                 seg_len_by_lyr[jog_lyr] += abs(tp.cx - gx)
             if abs(tp.cy - gy) > 0.01:
-                add_wire_v(cell, pdk, jog_lyr, gx, min(tp.cy, gy) - pad_j, max(tp.cy, gy) + pad_j, w_jog, net=net, role=role)
+                add_wire_v(cell, pdk, jog_lyr, gx, min(tp.cy, gy) - pad_j, max(tp.cy, gy) + pad_j, w_jog_v, net=net, role=role)
                 seg_len_by_lyr[jog_lyr] += abs(tp.cy - gy)
         else:
             if abs(tp.cy - gy) > 0.01:
-                add_wire_v(cell, pdk, jog_lyr, tp.cx, min(tp.cy, gy) - pad_j, max(tp.cy, gy) + pad_j, w_jog, net=net, role=role)
+                add_wire_v(cell, pdk, jog_lyr, tp.cx, min(tp.cy, gy) - pad_j, max(tp.cy, gy) + pad_j, w_jog_v, net=net, role=role)
                 seg_len_by_lyr[jog_lyr] += abs(tp.cy - gy)
             if abs(tp.cx - gx) > 0.01:
-                add_wire_h(cell, pdk, jog_lyr, min(tp.cx, gx) - pad_j, max(tp.cx, gx) + pad_j, gy, w_jog, net=net, role=role)
+                add_wire_h(cell, pdk, jog_lyr, min(tp.cx, gx) - pad_j, max(tp.cx, gx) + pad_j, gy, w_jog_h, net=net, role=role)
                 seg_len_by_lyr[jog_lyr] += abs(tp.cx - gx)
         if best_li != jog_li:
             lo_i, hi_i = min(best_li, jog_li), max(best_li, jog_li)
@@ -766,6 +812,85 @@ def _emit_voxels_to_cell(
                 via_count += 1
 
     return dict(seg_len_by_lyr), via_count
+
+
+def _fill_same_net_metal_notches(cell: LayoutCell, pdk: PDKProfile) -> int:
+    """Deterministic post-route cleanup: heal sub-min-spacing same-net metal slits/step-notches on M2..M6.
+
+    Only fills gaps strictly in `(0, min_spacing)` between same-net routing/via-pad rectangles whose
+    orthogonal overlap is `>= min_width`, and ONLY when the fill patch clears every OTHER net on that
+    layer by `>= min_spacing + 0.02 um` (mathematically impossible to create an inter-net short!).
+    """
+    added = 0
+    for lyr in ("M2", "M3", "M4", "M5", "M6"):
+        if lyr not in pdk.layers:
+            continue
+        sp = float(pdk.layer_spacing(lyr))
+        min_w = float(pdk.min_width(lyr))
+        clr = sp + 0.02
+        lyr_rects = [r for r in cell.rects if r.layer == lyr]
+        if len(lyr_rects) < 2:
+            continue
+        by_net: Dict[str, List[Any]] = defaultdict(list)
+        for r in lyr_rects:
+            if r.net and r.role not in ("device", "device_pad", "device_strap", "mim"):
+                by_net[r.net].append(r)
+
+        patches: List[Tuple[str, float, float, float, float]] = []
+        for net_k, nrects in by_net.items():
+            other_rects = [r for r in lyr_rects if r.net != net_k]
+            n = len(nrects)
+            for i in range(n):
+                a = nrects[i]
+                for j in range(i + 1, n):
+                    b = nrects[j]
+                    # 1. Vertical slit (0 < gap_y < sp) with >= min_w horizontal overlap
+                    ox0 = max(a.x0, b.x0)
+                    ox1 = min(a.x1, b.x1)
+                    if ox1 - ox0 >= min_w - 1e-4:
+                        lo_r, hi_r = (a, b) if a.y1 <= b.y0 else (b, a)
+                        gap_y = hi_r.y0 - lo_r.y1
+                        if 1e-4 < gap_y < sp - 1e-4:
+                            mid_y = 0.5 * (lo_r.y1 + hi_r.y0)
+                            half_y = max(0.5 * gap_y + 0.02, 0.5 * min_w + 0.01)
+                            py0 = pdk.snap(max(lo_r.y0, mid_y - half_y))
+                            py1 = pdk.snap(min(hi_r.y1, mid_y + half_y))
+                            if py1 - py0 < min_w:
+                                py1 = pdk.snap(min(hi_r.y1, py0 + min_w))
+                                py0 = pdk.snap(max(lo_r.y0, py1 - min_w))
+                            px0, px1 = pdk.snap(ox0), pdk.snap(ox1)
+                            if (px1 - px0) >= min_w - 1e-4 and (py1 - py0) >= min_w - 1e-4 and not any(
+                                o.x0 < px1 + clr and px0 < o.x1 + clr and o.y0 < py1 + clr and py0 < o.y1 + clr
+                                for o in other_rects
+                            ):
+                                patches.append((net_k, px0, py0, px1, py1))
+                    # 2. Horizontal slit (0 < gap_x < sp) with >= min_w vertical overlap
+                    oy0 = max(a.y0, b.y0)
+                    oy1 = min(a.y1, b.y1)
+                    if oy1 - oy0 >= min_w - 1e-4:
+                        lt_r, rt_r = (a, b) if a.x1 <= b.x0 else (b, a)
+                        gap_x = rt_r.x0 - lt_r.x1
+                        if 1e-4 < gap_x < sp - 1e-4:
+                            mid_x = 0.5 * (lt_r.x1 + rt_r.x0)
+                            half_x = max(0.5 * gap_x + 0.02, 0.5 * min_w + 0.01)
+                            px0 = pdk.snap(max(lt_r.x0, mid_x - half_x))
+                            px1 = pdk.snap(min(rt_r.x1, mid_x + half_x))
+                            if px1 - px0 < min_w:
+                                px1 = pdk.snap(min(rt_r.x1, px0 + min_w))
+                                px0 = pdk.snap(max(lt_r.x0, px1 - min_w))
+                            py0, py1 = pdk.snap(oy0), pdk.snap(oy1)
+                            if (px1 - px0) >= min_w - 1e-4 and (py1 - py0) >= min_w - 1e-4 and not any(
+                                o.x0 < px1 + clr and px0 < o.x1 + clr and o.y0 < py1 + clr and py0 < o.y1 + clr
+                                for o in other_rects
+                            ):
+                                patches.append((net_k, px0, py0, px1, py1))
+        seen_p: Set[Tuple[str, float, float, float, float]] = set()
+        for pk in patches:
+            if pk not in seen_p:
+                seen_p.add(pk)
+                cell.add_rect(lyr, pk[1], pk[2], pk[3], pk[4], net=pk[0], role="notch_fill")
+                added += 1
+    return added
 
 
 def _emit_grounded_companion_shields(
@@ -1251,6 +1376,8 @@ def route_analog_nets(
             "shield_length_um": round(shield_len, 3),
             "width_um": sp.width_um,
         }
+
+    _fill_same_net_metal_notches(cell, pdk)
 
     # Explicit differential pair match metrics (zero silent degradation!)
     diff_pair_metrics: Dict[str, Dict[str, Any]] = {}

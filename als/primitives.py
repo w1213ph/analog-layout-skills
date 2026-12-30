@@ -114,7 +114,9 @@ def mos_unit_footprint(
     diff_w = nf * l_um + (nf + 1) * sd
     gate_bar_h = max(0.38, pdk.min_width("POLY") + 0.24)
     total_w = pdk.snap_up(diff_w + 2.0 * imp_enc)
-    if double_sided_gate:
+    if str(dspec.get("mos_sd_style", "internal")) == "external_both":
+        total_h = pdk.snap_up(fw_um + 1.46)
+    elif double_sided_gate:
         total_h = pdk.snap_up(fw_um + 2.0 * poly_ext + 2.0 * gate_bar_h + 0.16)
     else:
         total_h = pdk.snap_up(fw_um + 2.0 * poly_ext + gate_bar_h + 0.16)
@@ -171,9 +173,22 @@ def add_mos_unit(
     diff_w = pdk.snap(nf * l_um + (nf + 1) * sd)
     diff_x0 = pdk.snap(x0 + imp_enc)
     diff_x1 = pdk.snap(diff_x0 + diff_w)
+    ext_both = (str(dspec.get("mos_sd_style", "internal")) == "external_both") and (not double_sided_gate)
     bot_gate_bar_y0 = None
     bot_gate_bar_y1 = None
-    if double_sided_gate:
+    if ext_both and gate_side == "top":
+        diff_y0 = pdk.snap(y0 + 0.43)
+        diff_y1 = pdk.snap(diff_y0 + fw_um)
+        gate_bar_y0 = pdk.snap(diff_y1 + 0.61)
+        gate_bar_y1 = pdk.snap(diff_y1 + 1.03)
+        total_y1 = pdk.snap(diff_y1 + 1.03)
+    elif ext_both:
+        gate_bar_y0 = pdk.snap(y0)
+        gate_bar_y1 = pdk.snap(y0 + 0.42)
+        diff_y0 = pdk.snap(y0 + 1.03)
+        diff_y1 = pdk.snap(diff_y0 + fw_um)
+        total_y1 = pdk.snap(diff_y1 + 0.43)
+    elif double_sided_gate:
         bot_gate_bar_y0 = pdk.snap(y0 + 0.08)
         bot_gate_bar_y1 = pdk.snap(bot_gate_bar_y0 + gate_bar_h)
         diff_y0 = pdk.snap(bot_gate_bar_y1 + poly_ext)
@@ -283,8 +298,8 @@ def add_mos_unit(
     sd_w_li1 = pdk.snap_up(max(pdk.via_footprint("LICON", 1, 1)[2], pdk.via_footprint("MCON", 1, 1)[0], 0.34))
     sd_w_m1 = pdk.snap_up(max(pdk.via_footprint("MCON", 1, 1)[2], 0.30))
     m1_sp = pdk.layer_spacing("M1", sd_w_m1, sd_w_m1) + 0.08
-    has_multi_s = (((nf + 1 + 1) // 2) > 1) and (not external_source_bus)
-    has_multi_d = ((nf + 1) // 2) > 1
+    has_multi_s = (not ext_both) and (((nf + 1 + 1) // 2) > 1) and (not external_source_bus)
+    has_multi_d = (not ext_both) and (((nf + 1) // 2) > 1)
     bus_h = pdk.snap_up(max(pdk.min_width("M1") + 0.08, 0.24))
 
     # Pre-compute exact clean Y bounds for S and D straps so contacts sit dead-center with full enclosure!
@@ -324,16 +339,34 @@ def add_mos_unit(
 
     s_term = s_boxes[0]
     d_term = d_boxes[0] if d_boxes else s_boxes[0]
-    if has_multi_s:
-        s_bus_y0 = pdk.snap(diff_y0)
-        s_bus_y1 = pdk.snap(diff_y0 + bus_h)
+    if ext_both:
+        # Match native Foundry PCell connectSD="Both": external S top bar [diff_y1+0.19..0.42], D bottom bar [diff_y0-0.42..-0.19]
+        s_bus_y0, s_bus_y1 = pdk.snap(diff_y1 + 0.19), pdk.snap(diff_y1 + 0.42)
+        for sb in s_boxes:
+            cell.add_rect("M1", sb.x0, pdk.snap(diff_y1 - 0.04), sb.x1, s_bus_y1, net=net_s, role="device")
         cell.add_rect("M1", s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1, net=net_s, role="device")
-        s_term = BBox(s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1)
-    if has_multi_d:
-        d_bus_y1 = pdk.snap(diff_y1)
-        d_bus_y0 = pdk.snap(diff_y1 - bus_h)
+        d_bus_y0, d_bus_y1 = pdk.snap(diff_y0 - 0.42), pdk.snap(diff_y0 - 0.19)
+        for db in d_boxes:
+            cell.add_rect("M1", db.x0, d_bus_y0, db.x1, pdk.snap(diff_y0 + 0.04), net=net_d, role="device")
         cell.add_rect("M1", d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1, net=net_d, role="device")
-        d_term = BBox(d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1)
+        # Expose router-safe terminal tap boxes squarely on real PCell M1 pin shapes, well-clear of Gate bar!
+        if gate_side == "top":
+            s_term = BBox(s_boxes[0].x0, pdk.snap(diff_y0 + 0.25), s_boxes[0].x1, pdk.snap(min(diff_y0 + 0.85, diff_y1 - 0.25)))
+            d_term = BBox(d_boxes[0].x0, pdk.snap(diff_y0 + 0.35), d_boxes[-1].x1, pdk.snap(diff_y1 - 0.35))
+        else:
+            s_term = BBox(s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1)
+            d_term = BBox(d_boxes[0].x0, pdk.snap(diff_y0 + 0.35), d_boxes[-1].x1, pdk.snap(diff_y1 - 0.35))
+    else:
+        if has_multi_s:
+            s_bus_y0 = pdk.snap(diff_y0)
+            s_bus_y1 = pdk.snap(diff_y0 + bus_h)
+            cell.add_rect("M1", s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1, net=net_s, role="device_strap")
+            s_term = BBox(s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1)
+        if has_multi_d:
+            d_bus_y1 = pdk.snap(diff_y1)
+            d_bus_y0 = pdk.snap(diff_y1 - bus_h)
+            cell.add_rect("M1", d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1, net=net_d, role="device_strap")
+            d_term = BBox(d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1)
 
     terms_dict = {
         "S": s_term.to_list(),
@@ -358,7 +391,7 @@ def add_mos_unit(
         group=group,
         member=member,
         device_role=device_role or ("TRUE_DUMMY" if is_dummy else "ACTIVE"),
-        params={"fw_um": fw_um, "l_um": l_um, "nf": nf, "double_sided_gate": double_sided_gate, "s_bar_xs": [round(b.cx, 4) for b in s_boxes]},
+        params={"fw_um": fw_um, "l_um": l_um, "nf": nf, "gate_side": gate_side, "double_sided_gate": double_sided_gate, "pcell_origin_xy": [round(first_gx0, 4), round(diff_y0, 4)], "s_bar_xs": [round(b.cx, 4) for b in s_boxes]},
         terminals=terms_dict,
         nets=nets_dict,
     )
@@ -1835,8 +1868,21 @@ def place_abutted_mos_strip(
 
     # Vertical geometry (matches add_mos_unit exact convention)
     y0 = pdk.snap(y0)
+    ext_both = (str(dspec.get("mos_sd_style", "internal")) == "external_both") and (not double_sided_gate)
     bot_gate_bar_y0 = bot_gate_bar_y1 = None
-    if double_sided_gate:
+    if ext_both and gate_side == "top":
+        diff_y0 = pdk.snap(y0 + 0.43)
+        diff_y1 = pdk.snap(diff_y0 + fw_um)
+        gate_bar_y0 = pdk.snap(diff_y1 + 0.61)
+        gate_bar_y1 = pdk.snap(diff_y1 + 1.03)
+        total_y1 = pdk.snap(diff_y1 + 1.03)
+    elif ext_both:
+        gate_bar_y0 = pdk.snap(y0)
+        gate_bar_y1 = pdk.snap(y0 + 0.42)
+        diff_y0 = pdk.snap(y0 + 1.03)
+        diff_y1 = pdk.snap(diff_y0 + fw_um)
+        total_y1 = pdk.snap(diff_y1 + 0.43)
+    elif double_sided_gate:
         bot_gate_bar_y0 = pdk.snap(y0 + 0.08)
         bot_gate_bar_y1 = pdk.snap(bot_gate_bar_y0 + gate_bar_h)
         diff_y0 = pdk.snap(bot_gate_bar_y1 + poly_ext)
@@ -1888,7 +1934,7 @@ def place_abutted_mos_strip(
         pdk.snap(row_diff_x1 + imp_enc),
         pdk.snap(diff_y1 + imp_enc),
         net=row_bulk,
-        role="device",
+        role="well" if ext_both else "device",
     )
 
     # Precompute S/D contact sizing (exact DRC-clean vertical arrays)
@@ -1902,8 +1948,8 @@ def place_abutted_mos_strip(
     m1_sp = pdk.layer_spacing("M1", sd_w_m1, sd_w_m1) + 0.08
     bus_h = pdk.snap_up(max(pdk.min_width("M1") + 0.08, 0.24))
 
-    has_multi_s = (((nf_per_unit + 2) // 2) > 1) and (not external_source_bus)
-    has_multi_d = ((nf_per_unit + 1) // 2) > 1
+    has_multi_s = (not ext_both) and (((nf_per_unit + 2) // 2) > 1) and (not external_source_bus)
+    has_multi_d = (not ext_both) and (((nf_per_unit + 1) // 2) > 1)
     s_my0 = pdk.snap(diff_y0 + 0.04)
     s_my1 = pdk.snap(diff_y1 - bus_h - m1_sp) if has_multi_d else pdk.snap(diff_y1 - 0.04)
     d_my0 = pdk.snap(diff_y0 + bus_h + m1_sp) if has_multi_s else pdk.snap(diff_y0 + 0.04)
@@ -2018,17 +2064,33 @@ def place_abutted_mos_strip(
 
         s_term = s_boxes[0]
         d_term = d_boxes[0] if d_boxes else s_boxes[0]
-        if len(s_boxes) > 1 and not any((si == 0 and left_ab == 2) or (si == nf_per_unit and right_ab == 2) for si in range(nf_per_unit + 1) if _edge_term(sw, si) == "S"):
-            if not external_source_bus:
-                s_bus_y0 = pdk.snap(diff_y0)
-                s_bus_y1 = pdk.snap(diff_y0 + bus_h)
-                cell.add_rect("M1", s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1, net=net_s, role="device")
-                s_term = BBox(s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1)
-        if len(d_boxes) > 1 and not any((si == 0 and left_ab == 2) or (si == nf_per_unit and right_ab == 2) for si in range(nf_per_unit + 1) if _edge_term(sw, si) == "D"):
-            d_bus_y1 = pdk.snap(diff_y1)
-            d_bus_y0 = pdk.snap(diff_y1 - bus_h)
+        if ext_both and not any((si == 0 and left_ab == 2) or (si == nf_per_unit and right_ab == 2) for si in range(nf_per_unit + 1)):
+            s_bus_y0, s_bus_y1 = pdk.snap(diff_y1 + 0.19), pdk.snap(diff_y1 + 0.42)
+            for sb in s_boxes:
+                cell.add_rect("M1", sb.x0, pdk.snap(diff_y1 - 0.04), sb.x1, s_bus_y1, net=net_s, role="device")
+            cell.add_rect("M1", s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1, net=net_s, role="device")
+            d_bus_y0, d_bus_y1 = pdk.snap(diff_y0 - 0.42), pdk.snap(diff_y0 - 0.19)
+            for db in d_boxes:
+                cell.add_rect("M1", db.x0, d_bus_y0, db.x1, pdk.snap(diff_y0 + 0.04), net=net_d, role="device")
             cell.add_rect("M1", d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1, net=net_d, role="device")
-            d_term = BBox(d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1)
+            if gate_side == "top":
+                s_term = BBox(s_boxes[0].x0, pdk.snap(diff_y0 + 0.25), s_boxes[0].x1, pdk.snap(min(diff_y0 + 0.85, diff_y1 - 0.25)))
+                d_term = BBox(d_boxes[0].x0, pdk.snap(diff_y0 + 0.35), d_boxes[-1].x1, pdk.snap(diff_y1 - 0.35))
+            else:
+                s_term = BBox(s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1)
+                d_term = BBox(d_boxes[0].x0, pdk.snap(diff_y0 + 0.35), d_boxes[-1].x1, pdk.snap(diff_y1 - 0.35))
+        else:
+            if len(s_boxes) > 1 and not any((si == 0 and left_ab == 2) or (si == nf_per_unit and right_ab == 2) for si in range(nf_per_unit + 1) if _edge_term(sw, si) == "S"):
+                if not external_source_bus:
+                    s_bus_y0 = pdk.snap(diff_y0)
+                    s_bus_y1 = pdk.snap(diff_y0 + bus_h)
+                    cell.add_rect("M1", s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1, net=net_s, role="device_strap")
+                    s_term = BBox(s_boxes[0].x0, s_bus_y0, s_boxes[-1].x1, s_bus_y1)
+            if len(d_boxes) > 1 and not any((si == 0 and left_ab == 2) or (si == nf_per_unit and right_ab == 2) for si in range(nf_per_unit + 1) if _edge_term(sw, si) == "D"):
+                d_bus_y1 = pdk.snap(diff_y1)
+                d_bus_y0 = pdk.snap(diff_y1 - bus_h)
+                cell.add_rect("M1", d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1, net=net_d, role="device_strap")
+                d_term = BBox(d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1)
 
         ux0 = pdk.snap(g0_x - (0.5 * sd if left_ab == 3 else (0.5 * sd_uncontacted if left_ab == 2 else sd)))
         ux1 = pdk.snap(last_gx1 + (0.5 * sd if right_ab == 3 else (0.5 * sd_uncontacted if right_ab == 2 else sd)))
@@ -2043,7 +2105,9 @@ def place_abutted_mos_strip(
             "fw_um": fw_um,
             "l_um": l_um,
             "nf": nf_per_unit,
+            "gate_side": gate_side,
             "double_sided_gate": double_sided_gate,
+            "pcell_origin_xy": [round(first_gx0, 4), round(diff_y0, 4)],
             "left_abut": left_ab,
             "right_abut": right_ab,
             "s_bar_xs": [round(b.cx, 4) for b in s_boxes],

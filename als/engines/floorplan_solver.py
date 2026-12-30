@@ -188,12 +188,22 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
             _add(f"mos_r{r}c{cols_tot}_nf{nf}", w, h, r, cols_tot, "R0", uw, uh, can_share_est, False)
 
     elif blk.flavor == "resistor":
+        r_pdk = pdk.devices.get("resistor", {})
+        res_oa_style = str(r_pdk.get("resistor_pcell_style", "standard"))
         uw = float(blk.unit_params.get("unit_w_um", 2.0))
         ul = float(blk.unit_params.get("unit_l_um", 10.0))
         n_act = max(1, int(blk.unit_params.get("total_units", len(blk.devices))))
-        add_r_dum = bool(blk.requires_dummies and n_act >= 2)
-        pitch_w = uw + 0.55
-        pitch_l = ul + 1.20
+        if res_oa_style == "centered_with_dummies":
+            # Native PDK resistor PCell includes built-in left/right dummy bars & endcaps!
+            eff_w = uw + float(r_pdk.get("oa_pad_w_um", 4.94))
+            eff_l = ul + float(r_pdk.get("oa_pad_h_um", 1.44))
+            add_r_dum = False
+            pitch_w = eff_w + 0.60
+            pitch_l = eff_l + 1.40
+        else:
+            add_r_dum = bool(blk.requires_dummies and n_act >= 2)
+            pitch_w = uw + 0.55
+            pitch_l = ul + 1.20
         # Explore ALL reasonable 2D folded (rows, cols) in BOTH R0 (vertical strips) and R90 (horizontal strips)!
         for r in range(1, min(n_act, 10) + 1):
             c_act = int(math.ceil(n_act / r))
@@ -211,18 +221,32 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
             _add(f"res_R90_{r90_rows}x{r}", w_r90, h_r90, r90_rows, r, "R90", ul, uw)
 
     elif blk.flavor == "capacitor":
-        # Match auto_synthesizer exact MIM tile footprint (cw + 0.60, cl + 3.40) so cap blocks NEVER overflow!
-        uw = float(blk.unit_params.get("unit_w_um", 8.0)) + 0.60
-        ul = float(blk.unit_params.get("unit_l_um", 18.0)) + 3.40
+        mim_pdk = pdk.devices.get("mim_cap", {})
+        mim_style = str(mim_pdk.get("mim_style", "standard"))
+        cw_u = float(blk.unit_params.get("unit_w_um", 8.0))
+        cl_u = float(blk.unit_params.get("unit_l_um", 18.0))
+        if mim_style == "both_top_metal_pins":
+            uw = cw_u + float(mim_pdk.get("oa_pad_w_um", 1.46))
+            ul = cl_u + float(mim_pdk.get("oa_pad_h_um", 5.92))
+            gap_x = max(3.00, pdk.layer_spacing(str(mim_pdk.get("top_plate_layer", "M6"))) + 0.50)
+            gap_y = max(3.00, pdk.layer_spacing(str(mim_pdk.get("top_plate_layer", "M6"))) + 0.50)
+            extra_r_w = 2.00  # Outer M5 bus spine room
+            extra_r_h = 2.60  # Single-row external M6->M3 via room
+        else:
+            # Match auto_synthesizer exact MIM tile footprint (cw + 0.60, cl + 3.40) so cap blocks NEVER overflow!
+            uw = cw_u + 0.60
+            ul = cl_u + 3.40
+            gap_x = 1.60
+            gap_y = 1.60
+            extra_r_w = 0.40
+            extra_r_h = 0.50
         n_tot = max(1, int(blk.unit_params.get("total_units", len(blk.devices))))
-        gap_x = 1.60
-        gap_y = 1.60
         for r in range(1, min(n_tot, 6) + 1):
             c = int(math.ceil(n_tot / r))
             if r * c != n_tot and n_tot <= 8:
                 continue
-            w = pdk.snap_up(c * uw + (c - 1) * gap_x + 0.40)
-            h = pdk.snap_up(r * ul + (r - 1) * gap_y + 0.50)
+            w = pdk.snap_up(c * uw + (c - 1) * gap_x + extra_r_w)
+            h = pdk.snap_up(r * ul + (r - 1) * gap_y + (extra_r_h if r == 1 else 0.80))
             _add(f"cap_single_{r}x{c}", w, h, r, c, "R0", uw, ul, False, False)
         # Also offer split twin wings (each wing holds n_tot/2) when even!
         if n_tot >= 2 and n_tot % 2 == 0:
@@ -231,8 +255,8 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
                 if half % r != 0:
                     continue
                 c = half // r
-                w_wing = pdk.snap_up(c * uw + (c - 1) * gap_x + 0.40)
-                h_wing = pdk.snap_up(r * ul + (r - 1) * gap_y + 0.50)
+                w_wing = pdk.snap_up(c * uw + (c - 1) * gap_x + extra_r_w)
+                h_wing = pdk.snap_up(r * ul + (r - 1) * gap_y + (extra_r_h if r == 1 else 0.80))
                 _add(f"cap_twin_{r}x{c}", w_wing, h_wing, r, c, "R0", uw, ul, False, True)
 
     elif blk.flavor == "bjt":
