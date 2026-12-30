@@ -53,6 +53,11 @@ from .geometry_extractor import (
     GeometryExtractionReport,
     extract_and_audit_geometry,
 )
+from .layout_critic import (
+    CriticFinding,
+    StructuralCriticReport,
+    audit_layout_structure,
+)
 from .resistive_network import (
     NetElectricalResult,
     ResistiveAuditReport,
@@ -74,6 +79,9 @@ __all__ = [
     "ExtractedSDRegion",
     "GeometryExtractionReport",
     "extract_and_audit_geometry",
+    "CriticFinding",
+    "StructuralCriticReport",
+    "audit_layout_structure",
     "NetElectricalResult",
     "ResistiveAuditReport",
     "ResistiveNetGraph",

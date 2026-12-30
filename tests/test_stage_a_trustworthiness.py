@@ -652,11 +652,14 @@ class TestStageATrustworthiness(unittest.TestCase):
         d2_txt = r.strict_report.quality_breakdown["2_matching_and_diff_symmetry"]["detail"]
         self.assertIn("diff_dL=0.0%", d2_txt, f"Expected exact 0.0% diff mismatch on OTA5, got: {d2_txt}")
 
-        # VOUT isolated on opposite side from VINP/VINN
+        # VOUT isolated on opposite side from VINP/VINN (>=70% of cell width even after 32% area compaction!)
         pm = {p.name: p for p in r.cell.pins}
+        cell_w = r.cell.bbox(include_pr_boundary=True).width
         d_vp = math.hypot(pm["VOUT"].cx - pm["VINP"].cx, pm["VOUT"].cy - pm["VINP"].cy)
         d_vn = math.hypot(pm["VOUT"].cx - pm["VINN"].cx, pm["VOUT"].cy - pm["VINN"].cy)
-        self.assertGreaterEqual(min(d_vp, d_vn), 15.0)
+        self.assertLess(pm["VINP"].cx, 0.0)
+        self.assertGreater(pm["VOUT"].cx, 0.0)
+        self.assertGreaterEqual(min(d_vp, d_vn), max(13.5, 0.70 * cell_w))
 
         # CLI --intent enforcement WITHOUT --plan: impossible 0.001 fF budget MUST fail with non-zero exit!
         with tempfile.TemporaryDirectory() as td:

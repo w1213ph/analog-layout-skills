@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .engines.geometry_extractor import extract_and_audit_geometry
+from .engines.layout_critic import StructuralCriticReport, audit_layout_structure
 from .engines.resistive_network import audit_resistive_networks
 from .ir import BBox, DeviceInstance, LayoutCell, Rect
 from .pdk import PDKProfile
@@ -1265,7 +1266,7 @@ def _estimate_net_rc(cell: LayoutCell, pdk: PDKProfile, net_name: str, is_power:
     for r in cell.rects:
         if r.net != net_name or r.layer not in ROUTING_METAL_LAYERS:
             continue
-        if r.role in ("device", "guard", "mim", "mim_route", "shield") or r.role.endswith("_pad"):
+        if r.role in ("device", "guard", "mim", "mim_route", "shield", "notch_fill") or r.role.endswith("_pad"):
             continue
         wire_rects.append(r)
         layers_used.add(r.layer)
@@ -1616,18 +1617,32 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
                 )
             )
         elif active_devs_mg:
-            act_x0 = min(d.x0 for d in active_devs_mg)
-            act_x1 = max(d.x1 for d in active_devs_mg)
-            dum_x0 = min(d.x0 for d in dum_insts)
-            dum_x1 = max(d.x1 for d in dum_insts)
-            if not (dum_x0 < act_x0 - 1e-4 and dum_x1 > act_x1 + 1e-4):
+            # Horizontal resistor strips (R90/R270) share long-edge etching neighbors along Y (bottom/top dummies);
+            # vertical MOS fingers and R0 resistors share long-edge etching neighbors along X (left/right dummies).
+            is_horiz_strips = all(
+                d.kind in ("resistor", "dummy_resistor") and d.orientation in ("R90", "R270")
+                for d in active_devs_mg
+            )
+            if is_horiz_strips:
+                act_lo = min(d.y0 for d in active_devs_mg)
+                act_hi = max(d.y1 for d in active_devs_mg)
+                dum_lo = min(d.y0 for d in dum_insts)
+                dum_hi = max(d.y1 for d in dum_insts)
+                axis_lbl = "bottom and top"
+            else:
+                act_lo = min(d.x0 for d in active_devs_mg)
+                act_hi = max(d.x1 for d in active_devs_mg)
+                dum_lo = min(d.x0 for d in dum_insts)
+                dum_hi = max(d.x1 for d in dum_insts)
+                axis_lbl = "left and right"
+            if not (dum_lo < act_lo - 1e-4 and dum_hi > act_hi + 1e-4):
                 match_fail += 1
                 viols.append(
                     Violation(
                         "gate4_beyond_drc",
                         "DUMMIES_NOT_FLANKING",
                         "HIGH",
-                        f"Matching group '{mg.name}' dummies do not flank both left and right active boundaries",
+                        f"Matching group '{mg.name}' dummies do not flank both {axis_lbl} active boundaries",
                     )
                 )
             for dm in dum_insts:
@@ -2447,6 +2462,7 @@ def _compute_engineering_quality_score(
     pdk: PDKProfile,
     gates: Dict[str, GateResult],
     external_signoff: Dict[str, str],
+    critic: Optional[StructuralCriticReport] = None,
 ) -> Tuple[float, Dict[str, Dict[str, Any]]]:
     """Compute a continuous, discriminative 7-dimension analog layout engineering quality score (0-100).
 
@@ -2684,11 +2700,19 @@ def _compute_engineering_quality_score(
         if not has_local_bjt_gr:
             p3 -= 3.5
 
+    # Silicon-IP structural isolation penalties (power-under-passive & M4 over sensitive diff/latch MOS)
+    pwr_under_cnt = critic.power_under_passive_count if critic else 0
+    sens_m4_um = critic.sensitive_mos_m4_overflight_um if critic else 0.0
+    if pwr_under_cnt > 0:
+        p3 -= min(4.5, 1.5 * pwr_under_cnt)
+    if sens_m4_um > 2.0:
+        p3 -= min(3.5, (sens_m4_um - 2.0) * 0.25)
+
     # Cap isolation score when a multi-port/multi-device circuit has ZERO aggressor-victim pairs audited!
     if len(active_devs) >= 4 and len(cell.pins) >= 5 and av_pairs_checked == 0:
         p3 = min(p3, 11.0)
     p3 = round(max(0.0, min(max_p3, p3)), 2)
-    d3 = f"av_pairs={av_pairs_checked}, av_gap={min_av_gap if min_av_gap < 90 else -1:.1f}um, av_asym={max_av_asym:.1f}um, passive_ov={overflight_ratio:.1f}%, bjt_lgr={has_local_bjt_gr}"
+    d3 = f"av_pairs={av_pairs_checked}, av_gap={min_av_gap if min_av_gap < 90 else -1:.1f}um, av_asym={max_av_asym:.1f}um, passive_ov={overflight_ratio:.1f}%, pwr_under_pas={pwr_under_cnt}, sens_M4={sens_m4_um:.1f}um, bjt_lgr={has_local_bjt_gr}"
 
     # ------------------------------------------------------------------
     # 4. Routing Quality & Complexity (15 pts)
@@ -2718,8 +2742,12 @@ def _compute_engineering_quality_score(
                 escaped_routes += 1
         p4 -= min(5.0, 2.5 * escaped_routes)
 
+    avg_detour = critic.avg_critical_detour_ratio if critic else 1.0
+    if avg_detour > 1.85:
+        p4 -= min(2.5, (avg_detour - 1.85) * 1.6)
+
     p4 = round(max(0.0, min(max_p4, p4)), 2)
-    d4 = f"sig_M4+={m4p_pct:.1f}%, vias/net={vias_per_net:.1f}, escaped={escaped_routes}"
+    d4 = f"sig_M4+={m4p_pct:.1f}%, vias/net={vias_per_net:.1f}, detour={avg_detour:.2f}x, escaped={escaped_routes}"
 
     # ------------------------------------------------------------------
     # 5. Power & Substrate Integrity (10 pts)
@@ -2734,11 +2762,17 @@ def _compute_engineering_quality_score(
     p5 -= min(4.0, max(0.0, worst_ir - 1.0) * 0.80)
     p5 -= min(3.0, max(0.0, worst_em - 0.40) * 5.0)
     p5 -= min(3.0, max(0.0, worst_tap - 10.0) * 0.30)
+    well_interl = critic.well_interleaving_um if critic else 0.0
+    nw_isl = critic.nwell_island_count if critic else 0
+    if well_interl > 0.5:
+        p5 -= min(4.0, 2.0 + 0.25 * well_interl)
+    if critic and critic.pmos_row_count >= 2 and nw_isl > 2:
+        p5 -= min(1.5, 0.5 * (nw_isl - 1))
     # Unverified estimated currents cap power confidence at 8.5/10 so estimated runs never claim 10/10!
     if cur_src not in ("DC_OP_VERIFIED", "TRANSIENT_VERIFIED"):
         p5 = min(p5, 8.5)
     p5 = round(max(0.0, min(max_p5, p5)), 2)
-    d5 = f"IR={worst_ir:.2f}mV, EM={worst_em*100:.0f}%, tap={worst_tap:.1f}um, cur={cur_src}"
+    d5 = f"IR={worst_ir:.2f}mV, EM={worst_em*100:.0f}%, tap={worst_tap:.1f}um, well_intlv={well_interl:.1f}um, NW_isl={nw_isl}, cur={cur_src}"
 
     # ------------------------------------------------------------------
     # 6. Area & Density Efficiency (10 pts — uses TRUE Device Footprint, NOT halo EffOcc!)
@@ -2755,8 +2789,18 @@ def _compute_engineering_quality_score(
     # Aspect Ratio (2.5 pts): <=1.35 -> 2.5, 1.80 -> 0.9, >=2.2 -> 0.0
     ar_eff = max(ar_val, 1.0 / max(ar_val, 1e-6))
     ar_pts = max(0.0, min(2.5, 2.5 * (2.20 - ar_eff) / 0.85))
-    p6 = round(max(0.0, min(max_p6, fp_pts + void_pts + ar_pts)), 2)
-    d6 = f"DevFP={dev_fp:.1f}%, DevVoid={dev_void:.1f}%, AR={ar_eff:.2f}:1"
+    p6_raw = fp_pts + void_pts + ar_pts
+    quad_sp = critic.quadrant_density_spread_pct if critic else 0.0
+    inter_dead = critic.inter_block_dead_void_pct if critic else 0.0
+    row_cv = critic.row_width_cv if critic else 0.0
+    if quad_sp > 28.0:
+        p6_raw -= min(1.5, (quad_sp - 28.0) * 0.06)
+    if inter_dead > 22.0:
+        p6_raw -= min(1.5, (inter_dead - 22.0) * 0.12)
+    if row_cv > 0.35:
+        p6_raw -= min(1.0, (row_cv - 0.35) * 2.5)
+    p6 = round(max(0.0, min(max_p6, p6_raw)), 2)
+    d6 = f"DevFP={dev_fp:.1f}%, DevVoid={dev_void:.1f}%, Dead={inter_dead:.1f}%, QSpread={quad_sp:.1f}pp, RowCV={row_cv:.2f}, AR={ar_eff:.2f}:1"
 
     # ------------------------------------------------------------------
     # 7. Engineering Polish & Port Ergonomics (5 pts)
@@ -3137,7 +3181,12 @@ def verify_layout(
     else:
         level = "INTERNAL_CHECK_PASS"
 
-    q_score, q_breakdown = _compute_engineering_quality_score(cell, pdk, gates, ext)
+    # Silicon-IP Structural Critic (well coherence, power-under-passive, 6-bucket space, M4 over diff, detour)
+    critic_rep = audit_layout_structure(cell, pdk)
+    g3.metrics["structural_critic"] = critic_rep.to_dict()
+    g4.metrics["structural_critic_findings"] = [asdict(f) for f in critic_rep.findings]
+
+    q_score, q_breakdown = _compute_engineering_quality_score(cell, pdk, gates, ext, critic=critic_rep)
 
     return SignoffReport(
         cell_name=cell.name,

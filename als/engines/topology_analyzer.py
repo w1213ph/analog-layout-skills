@@ -161,6 +161,16 @@ class NetConstraint:
 
 
 @dataclass
+class SymmetryConstraint:
+    """Explicit topology-derived placement symmetry constraint (never blind geometric pairing!)."""
+
+    kind: str  # SELF_AXIS | MIRROR_PAIR | COAXIAL_ADJACENT
+    block_ids: List[str]
+    weight: float = 1.0
+    reason: str = ""
+
+
+@dataclass
 class TopologyAnalysis:
     top_cell: str
     cdl_sha256: str
@@ -179,6 +189,7 @@ class TopologyAnalysis:
     cascode_uncontacted_nodes: List[str]
     block_affinities: List[BlockAffinity] = field(default_factory=list)
     aggressor_victim_pairs: List[AggressorVictimPair] = field(default_factory=list)
+    symmetry_constraints: List[SymmetryConstraint] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -461,7 +472,7 @@ def analyze_circuit_topology(
                         symmetry_self=True,
                         well_domain="NW_AVDD" if a.flavor == "pmos" else "PSUB",
                         stage_index=1,
-                        nets=sorted({a.d_net, a.g_net, a.s_net, b.d_net, b.g_net}),
+                        nets=sorted({a.d_net, a.g_net, a.s_net, b.d_net, b.g_net, b.s_net}),
                     )
                 )
                 regen_nets.update([a.d_net, b.d_net])
@@ -512,7 +523,7 @@ def analyze_circuit_topology(
                         symmetry_self=True,
                         well_domain="NW_AVDD" if a.flavor == "pmos" else "PSUB",
                         stage_index=1,
-                        nets=sorted({a.d_net, a.g_net, a.s_net, b.d_net, b.g_net}),
+                        nets=sorted({a.d_net, a.g_net, a.s_net, b.d_net, b.g_net, b.s_net}),
                     )
                 )
                 gp = tuple(sorted([a.g_net, b.g_net]))
@@ -1046,6 +1057,32 @@ def analyze_circuit_topology(
     # ------------------------------------------------------------------
     # 9. Net Classification, High-Z Detection, Shielding & M1-M3 Layer Policy
     # ------------------------------------------------------------------
+    # Promote topologically isomorphic differential-pair drain pairs (e.g., StrongARM N_DN/N_DP,
+    # Double-Tail N_FN/N_FP, fully-differential / cascode internal drain pairs) into diff_net_pairs
+    # so Engine 5 applies exact mirror co-routing (eliminating dynamic Vos from xRC imbalance!).
+    # Single-ended diode-mirror drains (e.g. OTA ND vs VOUT) naturally differ in signature and are NOT promoted.
+    def _net_topo_sig(n_chk: str) -> Tuple[Tuple[str, str, int], ...]:
+        cnt_t: Dict[Tuple[str, str], int] = defaultdict(int)
+        for d_c in active_devs:
+            dk_c = f"{flavors.get(d_c.inst_path, '')}:{d_c.model.lower()}"
+            for tk_c, tn_c in d_c.terminals.items():
+                if tn_c == n_chk:
+                    cnt_t[(dk_c, tk_c)] += 1
+        return tuple(sorted((k[0], k[1], v) for k, v in cnt_t.items()))
+
+    existing_diff_flat = {n for pair in diff_net_pairs for n in pair}
+    for da_n, db_n, _ in diff_drain_pairs:
+        if (
+            da_n and db_n and da_n != db_n
+            and da_n not in supply_set and db_n not in supply_set
+            and da_n not in existing_diff_flat and db_n not in existing_diff_flat
+            and _net_topo_sig(da_n) == _net_topo_sig(db_n)
+        ):
+            dpair = tuple(sorted([da_n, db_n]))
+            if dpair not in diff_net_pairs:
+                diff_net_pairs.append(dpair)
+                existing_diff_flat.update(dpair)
+
     diff_partner_map: Dict[str, str] = {}
     for na, nb in diff_net_pairs:
         diff_partner_map[na] = nb
@@ -1305,6 +1342,49 @@ def analyze_circuit_topology(
             seen_av.add((agg_n, v_n))
             aggressor_victim_pairs.append(AggressorVictimPair(agg_n, v_n, "INTENT_AGGRESSOR_VICTIM", min_sep_um=4.2))
 
+    # Populate exact terminal-role net maps (`pin_nets`) and `common_supply_source` on every FunctionalBlock
+    # so Engine 4 Pin-Aware Placement uses real G/D/S/PLUS/MINUS/E/B/C edge locations instead of block centers!
+    for blk in blocks:
+        p_by_role: Dict[str, List[str]] = defaultdict(list)
+        s_nets_blk: Set[str] = set()
+        for dn in blk.devices:
+            d_o = dev_map.get(dn)
+            if not d_o:
+                continue
+            for tname, tnet in d_o.terminals.items():
+                if tname == "B" and blk.flavor in ("nmos", "pmos"):
+                    continue
+                if tnet and tnet not in p_by_role[tname]:
+                    p_by_role[tname].append(tnet)
+                if tname == "S" and tnet:
+                    s_nets_blk.add(tnet)
+        blk.unit_params["pin_nets"] = {k: sorted(v) for k, v in p_by_role.items()}
+        if blk.flavor in ("nmos", "pmos"):
+            tie_expected = primary_vdd if blk.flavor == "pmos" else primary_vss
+            blk.unit_params["common_supply_source"] = (len(s_nets_blk) == 1 and next(iter(s_nets_blk)) == tie_expected)
+
+    # Explicit topology-derived symmetry constraints for Engine 4 & joint compaction!
+    symmetry_constraints: List[SymmetryConstraint] = []
+    seen_sym_pairs: Set[Tuple[str, str]] = set()
+    for blk in blocks:
+        if blk.symmetry_self and not blk.is_auxiliary:
+            wt = 3.0 if blk.block_type in ("diff_pair", "cross_coupled") else (2.0 if blk.block_type in ("active_load", "bjt_array") else 1.2)
+            symmetry_constraints.append(
+                SymmetryConstraint("SELF_AXIS", [blk.block_id], weight=wt, reason=f"{blk.block_type} self-symmetric on X=0")
+            )
+        if blk.symmetric_partner_block:
+            sp = tuple(sorted([blk.block_id, blk.symmetric_partner_block]))
+            if sp not in seen_sym_pairs:
+                seen_sym_pairs.add(sp)
+                symmetry_constraints.append(
+                    SymmetryConstraint("MIRROR_PAIR", [sp[0], sp[1]], weight=2.5, reason="isomorphic matched twin blocks")
+                )
+    for aff in block_affinities:
+        if aff.kind == "REGEN_FEEDBACK_LOOP":
+            symmetry_constraints.append(
+                SymmetryConstraint("COAXIAL_ADJACENT", [aff.block_a, aff.block_b], weight=3.5, reason="tight regeneration loop")
+            )
+
     power_guard_policy = {
         "decouple_core_supply_from_guard_ring": True,
         "core_power_rail_layer": "M3",
@@ -1336,4 +1416,5 @@ def analyze_circuit_topology(
         cascode_uncontacted_nodes=sorted(cascode_uncontacted_nodes),
         block_affinities=block_affinities,
         aggressor_victim_pairs=aggressor_victim_pairs,
+        symmetry_constraints=symmetry_constraints,
     )

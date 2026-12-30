@@ -230,7 +230,9 @@ def emit_virtuoso_skill(
         lines.append("    ;; 3. Native PDK redundant multi-cut via arrays (strict: aborts on missing ViaDef!)")
         sv_flag = "t" if strict_vias else "nil"
         for va in cell.vias:
-            if va.role != "device" or va.via_type not in ("LICON", "MCON", "CONT"):
+            # In native PCell mode, skip ONLY internal PCell contact/MIM-top-via models (role=='device' on LICON/MCON/CONT/V5)
+            # — NEVER skip V1/V2/V3 interconnect vias!
+            if va.role != "device" or va.via_type not in ("LICON", "MCON", "CONT", "V5", "VIA5"):
                 lines.append(
                     f'    als_via_array(cv "{va.via_type}" {va.cx:.4f} {va.cy:.4f} {va.rows} {va.cols} "{va.net}" {sv_flag})'
                 )

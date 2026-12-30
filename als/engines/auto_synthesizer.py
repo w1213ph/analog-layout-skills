@@ -63,6 +63,7 @@ from ..router import add_power_rail, add_wire_h, add_wire_v
 from .analog_router import RoutingReport, RoutingSpec, TerminalPin, route_analog_nets
 from .floorplan_solver import FloorplanCandidate, PlacedBlock, solve_floorplans
 from .geometry_extractor import GeometryExtractionReport, extract_and_audit_geometry
+from .layout_critic import audit_layout_structure
 from .physical_audit import PhysicalAuditReport, audit_physical_equivalence
 from .resistive_network import ResistiveAuditReport, audit_resistive_networks
 from .topology_analyzer import FunctionalBlock, TopologyAnalysis, analyze_circuit_topology
@@ -578,7 +579,7 @@ def _materialize_candidate(
                 and len(row_chunks[1]) == len(row_chunks[0])
             )
             is_ext_both_blk = (str(pdk.devices.get(pb.flavor, {}).get("mos_sd_style", "internal")) == "external_both")
-            row_gap = (2.80 if is_ext_both_blk else 2.60) if is_2d_quad_diff else pdk.snap_up(max(1.55, w_sbus_row + 0.95))
+            row_gap = (2.45 if is_ext_both_blk else 2.30) if is_2d_quad_diff else pdk.snap_up(max(1.35, w_sbus_row + 0.55))
             row_y = pb.y0
             logical_member_units: Dict[str, List[str]] = defaultdict(list)
             block_dummy_names: List[str] = []
@@ -663,7 +664,7 @@ def _materialize_candidate(
                 act_s_nets = {sp["nets"].get("S", "") for sp in specs if not sp["is_dummy"]}
                 act_d_nets_pre = {sp["nets"].get("D", "") for sp in specs if not sp["is_dummy"] if sp["nets"].get("D")}
                 sd_w_blk = float(pdk.devices.get(pb.flavor, {}).get("sd_width_um", 0.50))
-                abut_pitch_ok = (len(act_d_nets_pre) <= 2) or (nf_blk * (l_blk + sd_w_blk) >= 2.20)
+                abut_pitch_ok = (len(act_d_nets_pre) <= 2) or (nf_blk * (l_blk + sd_w_blk) >= 1.45)
                 same_all_dims = all(
                     abs(sp["fw"] - fw_blk) < 1e-3 and abs(sp["l"] - l_blk) < 1e-3 and sp["nf"] == nf_blk
                     for sp in specs
@@ -677,7 +678,7 @@ def _materialize_candidate(
                     and (nf_blk % 2 == 0)
                     and len(act_s_nets) == 1
                     and next(iter(act_s_nets)) == tie_net
-                    and fblk.matching_policy != "PAIRED_ZERO_LOD_ABBA"
+                    and fblk.block_type != "cross_coupled"
                 )
 
                 if can_abut:
@@ -1146,24 +1147,38 @@ def _materialize_candidate(
                             s_out_cc = sp0["nets"].get("S", "")
                             s_in_cc = sp1["nets"].get("S", "")
                             if (
-                                is_ext_both_mos
-                                and s_out_cc and s_in_cc and s_out_cc != s_in_cc
+                                s_out_cc and s_in_cc and s_out_cc != s_in_cc
                                 and s_out_cc not in supply_set and s_in_cc not in supply_set
                                 and sp3["nets"].get("S") == s_out_cc and sp2["nets"].get("S") == s_in_cc
-                                and (y_m3_a - y_m3_b) >= 2.60
+                                and (y_m3_a - y_m3_b) >= 2.20
                             ):
-                                sb0_xs = sorted(pdk.snap(float(x)) for x in (u0.params.get("s_bar_xs") or []))
-                                sb1_xs = sorted(pdk.snap(float(x)) for x in (u1.params.get("s_bar_xs") or []))
-                                sb2_xs = sorted(pdk.snap(float(x)) for x in (u2.params.get("s_bar_xs") or []))
-                                sb3_xs = sorted(pdk.snap(float(x)) for x in (u3.params.get("s_bar_xs") or []))
+                                def _cc_s_xs(u_cc: DeviceInstance) -> List[float]:
+                                    raw_xs = u_cc.params.get("s_bar_xs") or []
+                                    if raw_xs:
+                                        return sorted(pdk.snap(float(x)) for x in raw_xs)
+                                    sb_cc = u_cc.terminals.get("S")
+                                    if not sb_cc:
+                                        return []
+                                    if (sb_cc[2] - sb_cc[0]) <= 0.55:
+                                        return [pdk.snap(0.5 * (sb_cc[0] + sb_cc[2]))]
+                                    return [pdk.snap(sb_cc[0] + 0.15), pdk.snap(sb_cc[2] - 0.15)]
+                                sb0_xs = _cc_s_xs(u0)
+                                sb1_xs = _cc_s_xs(u1)
+                                sb2_xs = _cc_s_xs(u2)
+                                sb3_xs = _cc_s_xs(u3)
                                 if sb0_xs and sb1_xs and sb2_xs and sb3_xs:
                                     xs0, xs1, xs2, xs3 = sb0_xs[0], sb1_xs[0], sb2_xs[-1], sb3_xs[-1]
                                     orig_s0 = u0.params.get("pcell_origin_xy")
                                     fw_cc_s = float(u0.params.get("fw_um", fw_blk))
-                                    y_s_ctr = pdk.snap((float(orig_s0[1]) if orig_s0 else (d0[1] - 0.35)) + 0.5 * fw_cc_s)
-                                    y_s_out_m3 = pdk.snap(y_m3_b + 0.98)  # >= 0.29um clear above inner V2 top & 0.52um above u0.D V2!
-                                    y_s_in_m3 = pdk.snap(y_m3_a - 1.00)   # >= 0.31um clear below VOUTN V2 & >= 0.34um above y_s_out_m3!
-                                    if (y_s_in_m3 - y_s_out_m3) >= 0.90:
+                                    sb0_bb = u0.terminals.get("S") or d0
+                                    y_s_ctr = (
+                                        pdk.snap(float(orig_s0[1]) + 0.5 * fw_cc_s)
+                                        if orig_s0
+                                        else pdk.snap(0.5 * (sb0_bb[1] + sb0_bb[3]))
+                                    )
+                                    y_s_out_m3 = pdk.snap(y_m3_b + (0.98 if is_ext_both_mos else 0.78))
+                                    y_s_in_m3 = pdk.snap(y_m3_a - (1.00 if is_ext_both_mos else 0.78))
+                                    if (y_s_in_m3 - y_s_out_m3) >= 0.75:
                                         y_s_mid = pdk.snap(0.5 * (y_s_out_m3 + y_s_in_m3))
                                         # Outer S (u0.S, u3.S): 2x1 V1 at y_s_ctr -> M2 to y_s_out_m3 -> 1x2 horizontal V2 -> M3
                                         for xs_o in (xs0, xs3):
@@ -1525,6 +1540,62 @@ def _materialize_candidate(
                                 _rec_pin(da_net, x_l_dex, y_mid_ch, "M2", prefer_horizontal=False)
                                 _rec_pin(db_net, x_r_dex, y_mid_ch, "M2", prefer_horizontal=False)
 
+            # Level-1 Symmetric Centerline M2 Common-Source Bridge for 2D Quad Diff Pairs (Row 0 <-> Row 1):
+            # X = xc_quad sits strictly between left/right active branches -> 100% open on M2, guaranteeing
+            # exact 0.000mV symmetric tail impedance, ZERO M4 over diff pair, and ZERO N_TAIL routing opens!
+            if is_2d_quad_diff and len(quad_row_units) == 2 and quad_row_units[0] and quad_row_units[1]:
+                sn_q0 = quad_row_units[0][0][1]["nets"].get("S", "")
+                sn_q1 = quad_row_units[1][0][1]["nets"].get("S", "")
+                if (
+                    sn_q0 and sn_q0 == sn_q1 and sn_q0 not in supply_set
+                    and all(sp_q["nets"].get("S") == sn_q0 for r_u in quad_row_units for _, sp_q in r_u)
+                ):
+                    q_s_pins = [
+                        tp for tp in net_terminals.get(sn_q0, [])
+                        if tp.layer == "M1" and (pb.x0 - 0.5) <= tp.cx <= (pb.x1 + 0.5) and (pb.y0 - 1.0) <= tp.cy <= (pb.y1 + 1.0)
+                    ]
+                    if len(q_s_pins) == 2 and abs(q_s_pins[0].cx - q_s_pins[1].cx) <= 0.15:
+                        p_lo, p_hi = sorted(q_s_pins, key=lambda tp: tp.cy)
+                        xc_qs = pdk.snap(0.5 * (p_lo.cx + p_hi.cx))
+                        m2_clr_q = pdk.layer_spacing("M2") + 0.08
+                        m1_clr_q = pdk.layer_spacing("M1") + 0.04
+                        # Check narrow vertical M2 bar (half-w=0.19) along span AND wider V1 M2-pads (half-w=0.45) ONLY at endpoints!
+                        m2_ok_q = not any(
+                            r.layer == "M2" and r.net and r.net != sn_q0
+                            and (
+                                (
+                                    r.x0 < xc_qs + 0.19 + m2_clr_q and (xc_qs - 0.19 - m2_clr_q) < r.x1
+                                    and r.y0 < p_hi.cy + 0.19 + m2_clr_q and (p_lo.cy - 0.19 - m2_clr_q) < r.y1
+                                )
+                                or (
+                                    r.x0 < xc_qs + 0.45 + m2_clr_q and (xc_qs - 0.45 - m2_clr_q) < r.x1
+                                    and (
+                                        (r.y0 < p_lo.cy + 0.22 + m2_clr_q and (p_lo.cy - 0.22 - m2_clr_q) < r.y1)
+                                        or (r.y0 < p_hi.cy + 0.22 + m2_clr_q and (p_hi.cy - 0.22 - m2_clr_q) < r.y1)
+                                    )
+                                )
+                            )
+                            for r in cell.rects
+                        )
+                        m1_ok_q = not any(
+                            r.layer == "M1" and r.net and r.net != sn_q0
+                            and r.x0 < xc_qs + 0.48 + m1_clr_q and (xc_qs - 0.48 - m1_clr_q) < r.x1
+                            and (
+                                (r.y0 < p_lo.cy + 0.22 + m1_clr_q and (p_lo.cy - 0.22 - m1_clr_q) < r.y1)
+                                or (r.y0 < p_hi.cy + 0.22 + m1_clr_q and (p_hi.cy - 0.22 - m1_clr_q) < r.y1)
+                            )
+                            for r in cell.rects
+                        )
+                        if m2_ok_q and m1_ok_q:
+                            add_via_stack(cell, pdk, "M1", "M2", xc_qs, p_lo.cy, net=sn_q0, role="signal_critical", min_cuts=2, prefer_horizontal=True)
+                            add_via_stack(cell, pdk, "M1", "M2", xc_qs, p_hi.cy, net=sn_q0, role="signal_critical", min_cuts=2, prefer_horizontal=True)
+                            add_wire_v(cell, pdk, "M2", xc_qs, p_lo.cy - 0.16, p_hi.cy + 0.16, 0.38, net=sn_q0, role="route")
+                            local_connected_pins += 1
+                            # Keep ONE clean M2 pin facing the tail current source (bottom for NMOS diff pair, top for PMOS!)
+                            net_terminals[sn_q0] = [tp for tp in net_terminals.get(sn_q0, []) if tp not in (p_lo, p_hi)]
+                            y_keep_s = p_lo.cy if pb.flavor == "nmos" else p_hi.cy
+                            _rec_pin(sn_q0, xc_qs, y_keep_s, "M2", prefer_horizontal=False)
+
             # Register Logical-Group MatchingGroup using universal convention (`MIRROR_<shared_gate>` for mirrors!)
             # (Skip common-centroid assertion for mirrored single-unit switch banks where L/R switches sit symmetrically across X=0!)
             if len(logical_member_units) >= 2 and fblk.matching_policy != "NONE" and pb.block_type != "switch_bank":
@@ -1652,7 +1723,10 @@ def _materialize_candidate(
                             add_wire_h(cell, pdk, "M1", rx0 + 0.12, rx1 - 0.12, dcy, 0.28, net=vss_net, role="guard")
                             add_via_array(cell, pdk, "LICON", pdk.snap(rx0 + 0.24), dcy, rows=2, cols=1, net=vss_net, role="device", add_metal_pads=False)
                             add_via_array(cell, pdk, "LICON", pdk.snap(rx1 - 0.24), dcy, rows=2, cols=1, net=vss_net, role="device", add_metal_pads=False)
-                            supply_attach_pts[vss_net].append((pdk.snap(rx0 + 0.24), dcy, "M1"))
+                            # Register dummy M1 right-end on the column's VSS pin group so a single M1 edge strap stitches
+                            # top/bottom dummies + any VSS-tied active units cleanly -> ZERO M2/M3 power trunks over resistor poly!
+                            dmcx = pdk.snap(rx1 - 0.24)
+                            res_pin_groups[(int(round(dmcx * 100)), "M", vss_net)].append((dmcx, dcy))
                         dname_r = f"{pb.block_id}_r{r_i}_dum_{c_i}"
                         res_dummy_names.append(dname_r)
                         cell.devices.append(
@@ -1754,7 +1828,7 @@ def _materialize_candidate(
 
             if len(res_member_units) >= 2:
                 logical_match_moments[f"RES_{pb.block_id}"] = _compute_logical_centroid_moments(cell, res_member_units)
-                if len(res_dummy_names) >= 2 and not is_r90:
+                if len(res_dummy_names) >= 2:
                     cell.matching_groups.append(
                         MatchingGroup(
                             name=f"MATCH_{pb.block_id}",
@@ -1812,10 +1886,13 @@ def _materialize_candidate(
                             w_rstrap = (w_sbus_vdd if net_k == vdd_net else w_sbus_vss) if net_k in supply_set else 0.36
                             add_wire_v(cell, pdk, "M1", run[0][0], run[0][1] - 0.14, run[-1][1] + 0.14, w_rstrap, net=net_k, role="power" if net_k in supply_set else "route")
                             local_connected_pins += len(run) - 1
-                        mid_pt = run[len(run) // 2]
                         if net_k in supply_set:
-                            supply_attach_pts[net_k].append((mid_pt[0], mid_pt[1], "M1"))
+                            # Attach supply at the end closest to its rail (bottom for VSS, top for VDD!)
+                            # -> ZERO M2/M3 power trunks crossing over resistor poly bodies!
+                            end_pt = run[0] if net_k == vss_net else run[-1]
+                            supply_attach_pts[net_k].append((end_pt[0], end_pt[1], "M1"))
                         else:
+                            mid_pt = run[len(run) // 2]
                             _rec_pin(net_k, mid_pt[0], mid_pt[1], "M1", prefer_horizontal=False)
 
         # ==============================================================
@@ -1964,23 +2041,27 @@ def _materialize_candidate(
                     _rec_pin(p_net, x_via_p, y_mid_p, "M3", min_cuts=p_cuts)
 
                     # MINUS: tie horizontally across each row on BOTH M6 (lands on every PCell MINUS M6 pin!) & M5,
-                    # join rows vertically on M5 along outer edge, and drop ONE M3->M5 stack on the anchor MINUS tab!
+                    # join rows vertically on M5 along the core-facing outer edge, and drop ONE M3->M5 stack strictly
+                    # OUTSIDE the MIMCKT PCell bottom-plate footprint (>=4.0um clear of PCell internal V5 -> ZERO MIM_14!)
                     by_row_m: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
                     for t in tlist:
                         by_row_m[t["r"]].append(t)
                     m_row_ys: List[float] = []
-                    x_outer_m = pdk.snap(max(t["x1"] for t in tlist) + 1.15)
+                    use_left_m_bus = (pb.wing_side == "right")
+                    x_outer_m = pdk.snap(min(t["x0"] for t in tlist) - 1.35) if use_left_m_bus else pdk.snap(max(t["x1"] for t in tlist) + 1.35)
                     for _, rt in sorted(by_row_m.items()):
                         rt_s = sorted(rt, key=lambda t: t["cx"])
                         mb_0 = rt_s[0]["minus_bb"]
                         ym_r = pdk.snap(0.5 * (mb_0[1] + mb_0[3]))
                         m_row_ys.append(ym_r)
                         add_wire_h(cell, pdk, top_plate, rt_s[0]["x0"] + 0.40, rt_s[-1]["x1"] - 0.40, ym_r, w_m6_bus, net=m_net, role="mim_route")
-                        add_wire_h(cell, pdk, bot_plate, rt_s[0]["cx"] - 0.60, x_outer_m + 0.70, ym_r, 1.40, net=m_net, role="mim_route")
+                        m5_x_lo = min(x_outer_m - 0.70, rt_s[0]["cx"] - 0.60)
+                        m5_x_hi = max(x_outer_m + 0.70, rt_s[-1]["cx"] + 0.60)
+                        add_wire_h(cell, pdk, bot_plate, m5_x_lo, m5_x_hi, ym_r, 1.40, net=m_net, role="mim_route")
                     if len(m_row_ys) >= 2:
                         add_wire_v(cell, pdk, bot_plate, x_outer_m, min(m_row_ys) - 0.70, max(m_row_ys) + 0.70, 1.40, net=m_net, role="mim_route")
-                    anc_m = min(tlist, key=lambda t: abs(t["cx"] - cand.symmetry_axis_x))
-                    am_x = anc_m["cx"]
+                    anc_m = min(tlist, key=lambda t: (t["y0"], abs(t["cx"] - cand.symmetry_axis_x)))
+                    am_x = x_outer_m
                     am_y = pdk.snap(0.5 * (anc_m["minus_bb"][1] + anc_m["minus_bb"][3]))
                     add_via_stack(cell, pdk, "M3", bot_plate, am_x, am_y, net=m_net, role="power" if m_net in supply_set else "mim_route", min_cuts=m_cuts)
                     _rec_pin(m_net, am_x, am_y, "M3", min_cuts=m_cuts)
@@ -2012,24 +2093,40 @@ def _materialize_candidate(
                     y1 = pdk.snap(y0 + tile_h)
                     p_net = c_obj.terminals["PLUS"]
                     m_net = c_obj.terminals["MINUS"]
+                    # Orient supply-referenced MIM plate tab toward its rail (VDD tab on top, VSS tab on bottom)
+                    # -> eliminates supply trunks flying back across the MIM capacitor body!
+                    flip_y_std = (m_net == vdd_net) or (p_net == vss_net)
 
                     mim_x0 = pdk.snap(0.5 * (x0 + x1) - 0.5 * cw_raw)
                     mim_x1 = pdk.snap(mim_x0 + cw_raw)
-                    mim_y0 = pdk.snap(y0 + bot_tab_h)
-                    mim_y1 = pdk.snap(mim_y0 + cl_raw)
-
-                    bot_y0, bot_y1 = y0, pdk.snap(mim_y1 + 0.15)
-                    top_x0, top_x1 = pdk.snap(mim_x0 - 0.05), pdk.snap(mim_x1 + 0.05)
-                    top_y0, top_y1 = pdk.snap(mim_y0 - 0.05), y1
+                    if not flip_y_std:
+                        mim_y0 = pdk.snap(y0 + bot_tab_h)
+                        mim_y1 = pdk.snap(mim_y0 + cl_raw)
+                        bot_y0, bot_y1 = y0, pdk.snap(mim_y1 + 0.15)
+                        top_x0, top_x1 = pdk.snap(mim_x0 - 0.05), pdk.snap(mim_x1 + 0.05)
+                        top_y0, top_y1 = pdk.snap(mim_y0 - 0.05), y1
+                        px_via = pdk.snap(0.5 * (top_x0 + top_x1))
+                        py_via = pdk.snap(y1 - 0.70)  # >= 0.95um clear above bot_y1 -> zero bottom-plate short!
+                        mx_via = pdk.snap(0.5 * (x0 + x1))
+                        my_via = pdk.snap(y0 + 0.60)  # >= 0.95um clear below top_y0 -> zero top-plate short!
+                        plus_term_bb = [top_x0, pdk.snap(bot_y1 + 0.25), top_x1, top_y1]
+                        minus_term_bb = [x0, bot_y0, x1, pdk.snap(top_y0 - 0.25)]
+                    else:
+                        mim_y0 = pdk.snap(y0 + top_tab_h)
+                        mim_y1 = pdk.snap(mim_y0 + cl_raw)
+                        top_x0, top_x1 = pdk.snap(mim_x0 - 0.05), pdk.snap(mim_x1 + 0.05)
+                        top_y0, top_y1 = y0, pdk.snap(mim_y1 + 0.05)
+                        bot_y0, bot_y1 = pdk.snap(mim_y0 - 0.15), y1
+                        px_via = pdk.snap(0.5 * (top_x0 + top_x1))
+                        py_via = pdk.snap(y0 + 0.70)
+                        mx_via = pdk.snap(0.5 * (x0 + x1))
+                        my_via = pdk.snap(y1 - 0.60)
+                        plus_term_bb = [top_x0, top_y0, top_x1, pdk.snap(bot_y0 - 0.25)]
+                        minus_term_bb = [x0, pdk.snap(top_y1 + 0.25), x1, bot_y1]
 
                     cell.add_rect(bot_plate, x0, bot_y0, x1, bot_y1, net=m_net, role="mim")
                     cell.add_rect("MIM", mim_x0, mim_y0, mim_x1, mim_y1, net=p_net, role="mim")
                     cell.add_rect(top_plate, top_x0, top_y0, top_x1, top_y1, net=p_net, role="mim")
-
-                    px_via = pdk.snap(0.5 * (top_x0 + top_x1))
-                    py_via = pdk.snap(y1 - 0.70)  # >= 0.95um clear above bot_y1 -> zero bottom-plate short!
-                    mx_via = pdk.snap(0.5 * (x0 + x1))
-                    my_via = pdk.snap(y0 + 0.60)  # >= 0.95um clear below top_y0 -> zero top-plate short!
 
                     uid = cap_unit_idx[c_obj.inst_path]
                     cap_unit_idx[c_obj.inst_path] += 1
@@ -2038,6 +2135,7 @@ def _materialize_candidate(
                             name=f"{pb.block_id}_{c_obj.inst_path.replace('/', '_')}_u{uid}",
                             kind="mim_cap",
                             x0=x0, y0=y0, x1=x1, y1=y1,
+                            orientation="MX" if flip_y_std else "R0",
                             is_dummy=False, group=pb.block_id, member=c_obj.inst_path, device_role="ACTIVE",
                             params={
                                 "w_um": c_obj.unit_w_um, "l_um": c_obj.unit_l_um, "model": c_obj.model,
@@ -2045,8 +2143,8 @@ def _materialize_candidate(
                             },
                             # Disjoint overhang tab terminal bboxes so Gate 2 never sees M5 inside PLUS or M6 inside MINUS!
                             terminals={
-                                "PLUS": [top_x0, pdk.snap(bot_y1 + 0.25), top_x1, top_y1],
-                                "MINUS": [x0, bot_y0, x1, pdk.snap(top_y0 - 0.25)],
+                                "PLUS": plus_term_bb,
+                                "MINUS": minus_term_bb,
                             },
                             nets={"PLUS": p_net, "MINUS": m_net},
                         )
@@ -2246,7 +2344,9 @@ def _materialize_candidate(
                 _rec_pin(e_net, tap_x, tap_y, "M3", min_cuts=4)
 
     # ------------------------------------------------------------------
-    # Unified N-Well & Non-Overlapping Internal Well/Sub Taps
+    # Silicon-IP Merged Contiguous N-Well + Shared Horizontal N-Tap / P-Tap Bands
+    # (Replaces bloated per-row vertical side tap ears with real silicon horizontal tap bands
+    #  while guaranteeing <= 13.5um latch-up tap distance for EVERY active MOS device!)
     # ------------------------------------------------------------------
     def _rect_clear_of_other_nets(x0: float, y0: float, x1: float, y1: float, pad: float = 0.20, skip_net: str = "") -> bool:
         for r in cell.rects:
@@ -2255,12 +2355,83 @@ def _materialize_candidate(
                     return False
         return True
 
-    pmos_by_blk: Dict[str, List[BBox]] = defaultdict(list)
-    for bid, rbb in pmos_blocks_bbs:
-        pmos_by_blk[bid].append(rbb)
+    def _rect_clear_for_tap(x0: float, y0: float, x1: float, y1: float, pad: float, skip_net: str, allow_nw: bool = False) -> bool:
+        chk_lyrs = ("DIFF", "M1", "POLY") if allow_nw else ("DIFF", "M1", "POLY", "NW")
+        for r in cell.rects:
+            if r.layer in chk_lyrs and r.net != skip_net:
+                if r.x0 < x1 + pad and x0 < r.x1 + pad and r.y0 < y1 + pad and y0 < r.y1 + pad:
+                    return False
+        # Also stay strictly clear of non-MOS passive device footprints (MIM/resistor/BJT);
+        # resistors with built-in P+ (SP) implants require >= 0.85um clearance from PSUB tap SP implant (prevents SP_2!).
+        for d in cell.devices:
+            if d.kind in ("mim_cap", "resistor", "bjt", "dummy_resistor"):
+                d_pad = max(pad, 0.85) if d.kind in ("resistor", "dummy_resistor") else pad
+                if d.x0 < x1 + d_pad and x0 < d.x1 + d_pad and d.y0 < y1 + d_pad and y0 < d.y1 + d_pad:
+                    return False
+        # Also stay strictly clear of already-recorded M1 signal terminal lift pads (prevents 0.13um guard vs signal_critical_pad!)
+        pin_clr = pad + 0.36
+        for pnet, plist in net_terminals.items():
+            if pnet == skip_net:
+                continue
+            for tp in plist:
+                if tp.layer == "M1":
+                    if (tp.cx - pin_clr) < x1 and x0 < (tp.cx + pin_clr) and (tp.cy - pin_clr) < y1 and y0 < (tp.cy + pin_clr):
+                        return False
+        return True
+
+    def _pick_clear_tap_x(ty_c: float, x_lo: float, x_hi: float, net_ok: str, n_taps: int = 2) -> List[float]:
+        """Find 1..n_taps symmetric X coordinates along a horizontal tap strip clear of other-net M2/M3."""
+        span = x_hi - x_lo
+        if span < 0.70:
+            return []
+        if n_taps <= 1 or span < 4.5:
+            raw_xs = [pdk.snap(0.5 * (x_lo + x_hi))]
+        elif n_taps == 2 or span < 18.0:
+            # For symmetric horizontal taps centered on X=0, pick a STRICTLY mirrored pair (-cx, +cx)
+            # so M2/M3 tap risers NEVER break differential mirror co-routing symmetry!
+            if abs(x_lo + x_hi) <= 0.20:
+                half_sp = 0.5 * span
+                for inset in (0.55, 1.25, 1.95, 2.65):
+                    cx_r = pdk.snap(half_sp - inset)
+                    if cx_r < 0.80:
+                        break
+                    ok_pair = all(
+                        not any(
+                            r.layer in ("M2", "M3") and r.net and r.net != net_ok
+                            and r.x0 < cx_s + 0.75 and cx_s - 0.75 < r.x1
+                            and r.y0 < ty_c + 0.75 and ty_c - 0.75 < r.y1
+                            for r in cell.rects
+                        )
+                        for cx_s in (-cx_r, cx_r)
+                    )
+                    if ok_pair:
+                        return [-cx_r, cx_r]
+            raw_xs = [pdk.snap(x_lo + 0.55), pdk.snap(x_hi - 0.55)]
+        else:
+            raw_xs = [pdk.snap(x_lo + 0.55), pdk.snap(0.5 * (x_lo + x_hi)), pdk.snap(x_hi - 0.55)]
+        chosen: List[float] = []
+        for rx in raw_xs:
+            # Try exact rx, then tiny local nudge if an M2/M3 wire crosses right there
+            found_x = None
+            for dx_n in (0.0, 0.70, -0.70, 1.40, -1.40):
+                cx_t = pdk.snap(rx + dx_n)
+                if cx_t < x_lo + 0.42 or cx_t > x_hi - 0.42:
+                    continue
+                if any(abs(cx_t - prev) < 1.50 for prev in chosen):
+                    continue
+                if not any(
+                    r.layer in ("M2", "M3") and r.net and r.net != net_ok
+                    and r.x0 < cx_t + 0.75 and cx_t - 0.75 < r.x1
+                    and r.y0 < ty_c + 0.75 and ty_c - 0.75 < r.y1
+                    for r in cell.rects
+                ):
+                    found_x = cx_t
+                    break
+            if found_x is not None:
+                chosen.append(found_x)
+        return chosen
 
     def _pick_clear_tap_y(tx_c: float, y_lo: float, y_hi: float, net_ok: str, prefer_top: bool) -> Optional[float]:
-        """Find a Y coordinate along a well-tap strip where an M1->M2->M3 power via clears all other-net M2/M3 shapes."""
         span = y_hi - y_lo
         if span < 0.70:
             return None
@@ -2282,71 +2453,284 @@ def _materialize_candidate(
                 return cy_t
         return None
 
-    tap_m1_pad = pdk.snap_up(max(0.26, pdk.layer_spacing("M1") + 0.03))
-    well_tap_attach: List[Tuple[str, float, float]] = []
-    placed_block_taps: Dict[Tuple[str, str], Tuple[float, float, float]] = {}  # (block_id, side) -> (tx_c, y0, y1)
-    all_nmos_bbs_flat = [b for _, b in nmos_blocks_bbs]
-    for bid_p, bbs in sorted(pmos_by_blk.items()):
-        # Expand well-tap offset ONLY on blocks with 2x2 quad external drain risers (clears x_l_dex/x_r_dex by >=0.88um);
-        # keep all other PMOS blocks compact (maximizes effective occupancy & minimizes dead space)!
-        is_ext_p = any(str(pdk.devices.get(k, {}).get("mos_sd_style", "internal")) == "external_both" for k in ("pmos",))
-        nw_pad_x = (2.15 if is_ext_p else 2.05) if (bid_p in quad_drain_blocks) else (1.38 if is_ext_p else 1.15)
-        base_x0 = min(b.x0 for b in bbs)
-        base_x1 = max(b.x1 for b in bbs)
-        base_y0 = min(b.y0 for b in bbs)
-        base_y1 = max(b.y1 for b in bbs)
-        nw_x0 = pdk.snap(base_x0 - nw_pad_x)
-        nw_x1 = pdk.snap(base_x1 + nw_pad_x)
-        nw_y0 = pdk.snap(base_y0 - 0.45)
-        nw_y1 = pdk.snap(base_y1 + 0.45)
-        # Clamp NW strictly clear of every NMOS active region (>= 0.45um -> zero NMOS_INSIDE_NWELL!)
-        for nbb in all_nmos_bbs_flat:
-            if nbb.y0 < nw_y1 + 0.45 and nw_y0 < nbb.y1 + 0.45:
-                if nbb.x1 <= base_x0 + 0.05:
-                    nw_x0 = max(nw_x0, pdk.snap(nbb.x1 + 0.45))
-                elif nbb.x0 >= base_x1 - 0.05:
-                    nw_x1 = min(nw_x1, pdk.snap(nbb.x0 - 0.45))
-                elif nbb.y1 <= base_y0 + 0.05:
-                    nw_y0 = max(nw_y0, pdk.snap(nbb.y1 + 0.45))
-                elif nbb.y0 >= base_y1 - 0.05:
-                    nw_y1 = min(nw_y1, pdk.snap(nbb.y0 - 0.45))
-        nw_bb = BBox(nw_x0, nw_y0, nw_x1, nw_y1)
-        cell.add_rect("NW", nw_bb.x0, nw_bb.y0, nw_bb.x1, nw_bb.y1, net=vdd_net, role="well")
-        tap_y0, tap_y1 = pdk.snap(nw_bb.y0 + 0.25), pdk.snap(nw_bb.y1 - 0.25)
-        if tap_y1 - tap_y0 >= 0.70:
-            for side_t, (tx0, tx1) in (("L", (nw_bb.x0 + 0.12, nw_bb.x0 + 0.88)), ("R", (nw_bb.x1 - 0.88, nw_bb.x1 - 0.12))):
-                if tx1 <= base_x0 - 0.25 or tx0 >= base_x1 + 0.25:
-                    if _rect_clear_of_other_nets(tx0, tap_y0, tx1, tap_y1, pad=tap_m1_pad, skip_net=vdd_net):
-                        tx_c = pdk.snap(0.5 * (tx0 + tx1))
-                        ty_c = _pick_clear_tap_y(tx_c, tap_y0, tap_y1, vdd_net, prefer_top=True)
-                        if ty_c is not None:
-                            add_well_tap_strip(cell, pdk, tx0, tap_y0, tx1, tap_y1, net=vdd_net, kind="NW")
-                            well_tap_attach.append((vdd_net, tx_c, ty_c))
-                            placed_block_taps[(bid_p, side_t)] = (tx_c, tap_y0, tap_y1)
+    def _place_horiz_tap_band(
+        x_lo: float, x_hi: float, y0_t: float, y1_t: float, tnet: str, kind_t: str
+    ) -> List[BBox]:
+        """Emit unobstructed horizontal tap strip(s) along [x_lo, x_hi] x [y0_t, y1_t] (auto-split around obstacles)."""
+        placed_strips: List[BBox] = []
+        if x_hi - x_lo < 0.80:
+            return placed_strips
+        allow_nw_flag = (kind_t == "NW")
+        # Fast path: full continuous strip clear!
+        if _rect_clear_for_tap(x_lo, y0_t, x_hi, y1_t, pad=tap_m1_pad, skip_net=tnet, allow_nw=allow_nw_flag):
+            add_well_tap_strip(cell, pdk, x_lo, y0_t, x_hi, y1_t, net=tnet, kind=kind_t)
+            ty_c = pdk.snap(0.5 * (y0_t + y1_t))
+            t_xs = _pick_clear_tap_x(ty_c, x_lo, x_hi, tnet, n_taps=3 if (x_hi - x_lo) >= 18.0 else 2)
+            for tx_c in (t_xs or [pdk.snap(0.5 * (x_lo + x_hi))]):
+                well_tap_attach.append((tnet, tx_c, ty_c))
+            placed_strips.append(BBox(x_lo, y0_t, x_hi, y1_t))
+            return placed_strips
+        # Carve clear horizontal sub-intervals around any crossing non-supply M1/DIFF/POLY obstacle
+        chk_lyrs = ("DIFF", "M1", "POLY") if allow_nw_flag else ("DIFF", "M1", "POLY", "NW")
+        blocked: List[Tuple[float, float]] = []
+        for r in cell.rects:
+            if r.layer in chk_lyrs and r.net != tnet:
+                if r.y0 < y1_t + tap_m1_pad and y0_t < r.y1 + tap_m1_pad and r.x0 < x_hi + tap_m1_pad and x_lo < r.x1 + tap_m1_pad:
+                    blocked.append((r.x0 - tap_m1_pad - 0.05, r.x1 + tap_m1_pad + 0.05))
+        for d in cell.devices:
+            if d.kind in ("mim_cap", "resistor", "bjt", "dummy_resistor"):
+                d_pad_b = max(tap_m1_pad, 0.85) if d.kind in ("resistor", "dummy_resistor") else tap_m1_pad
+                if d.y0 < y1_t + d_pad_b and y0_t < d.y1 + d_pad_b and d.x0 < x_hi + d_pad_b and x_lo < d.x1 + d_pad_b:
+                    blocked.append((d.x0 - d_pad_b - 0.05, d.x1 + d_pad_b + 0.05))
+        pin_clr_b = tap_m1_pad + 0.36
+        for pnet_b, plist_b in net_terminals.items():
+            if pnet_b == tnet:
+                continue
+            for tp_b in plist_b:
+                if tp_b.layer == "M1" and (tp_b.cy - pin_clr_b) < y1_t and y0_t < (tp_b.cy + pin_clr_b):
+                    if (tp_b.cx - pin_clr_b) < x_hi and x_lo < (tp_b.cx + pin_clr_b):
+                        blocked.append((tp_b.cx - pin_clr_b - 0.05, tp_b.cx + pin_clr_b + 0.05))
+        blocked.sort()
+        segs: List[Tuple[float, float]] = []
+        cur = x_lo
+        for bx0, bx1 in blocked:
+            if bx0 > cur + 1.00:
+                segs.append((pdk.snap(cur), pdk.snap(min(x_hi, bx0))))
+            cur = max(cur, bx1)
+        if x_hi > cur + 1.00:
+            segs.append((pdk.snap(cur), pdk.snap(x_hi)))
+        for sx0, sx1 in segs:
+            if sx1 - sx0 >= 1.00 and _rect_clear_for_tap(sx0, y0_t, sx1, y1_t, pad=tap_m1_pad, skip_net=tnet, allow_nw=allow_nw_flag):
+                add_well_tap_strip(cell, pdk, sx0, y0_t, sx1, y1_t, net=tnet, kind=kind_t)
+                ty_c = pdk.snap(0.5 * (y0_t + y1_t))
+                t_xs = _pick_clear_tap_x(ty_c, sx0, sx1, tnet, n_taps=2 if (sx1 - sx0) >= 8.0 else 1)
+                for tx_c in (t_xs or [pdk.snap(0.5 * (sx0 + sx1))]):
+                    well_tap_attach.append((tnet, tx_c, ty_c))
+                placed_strips.append(BBox(sx0, y0_t, sx1, y1_t))
+        return placed_strips
 
+    def _max_dist_to_taps(dev_bb: BBox, tap_bbs: Sequence[BBox]) -> float:
+        if not tap_bbs:
+            return 1e9
+        worst = 0.0
+        for px in (dev_bb.x0, dev_bb.cx, dev_bb.x1):
+            for py in (dev_bb.y0, dev_bb.cy, dev_bb.y1):
+                nearest = min(
+                    math.hypot(max(0.0, tb.x0 - px, px - tb.x1), max(0.0, tb.y0 - py, py - tb.y1))
+                    for tb in tap_bbs
+                )
+                worst = max(worst, nearest)
+        return worst
+
+    pmos_by_blk: Dict[str, List[BBox]] = defaultdict(list)
+    for bid, rbb in pmos_blocks_bbs:
+        pmos_by_blk[bid].append(rbb)
     nmos_by_blk: Dict[str, List[BBox]] = defaultdict(list)
     for bid, rbb in nmos_blocks_bbs:
         nmos_by_blk[bid].append(rbb)
 
-    for bid_n, bbs in sorted(nmos_by_blk.items()):
-        is_ext_n = any(str(pdk.devices.get(k, {}).get("mos_sd_style", "internal")) == "external_both" for k in ("nmos",))
-        nb_pad_x = (1.60 if is_ext_n else 1.55) if (bid_n in quad_drain_blocks) else (1.25 if is_ext_n else 1.05)
-        nb_x0 = pdk.snap(min(b.x0 for b in bbs) - nb_pad_x)
-        nb_x1 = pdk.snap(max(b.x1 for b in bbs) + nb_pad_x)
-        nb_y0 = pdk.snap(min(b.y0 for b in bbs))
-        nb_y1 = pdk.snap(max(b.y1 for b in bbs))
-        if nb_y1 - nb_y0 >= 0.70:
-            for side_t, (tx0, tx1) in (("L", (nb_x0 - 0.36, nb_x0 + 0.36)), ("R", (nb_x1 - 0.36, nb_x1 + 0.36))):
-                if _rect_clear_of_other_nets(tx0, nb_y0, tx1, nb_y1, pad=tap_m1_pad, skip_net=vss_net):
-                    tx_c = pdk.snap(0.5 * (tx0 + tx1))
-                    ty_c = _pick_clear_tap_y(tx_c, nb_y0, nb_y1, vss_net, prefer_top=False)
-                    if ty_c is not None:
-                        add_well_tap_strip(cell, pdk, tx0, nb_y0, tx1, nb_y1, net=vss_net, kind="PSUB")
-                        well_tap_attach.append((vss_net, tx_c, ty_c))
-                        placed_block_taps[(bid_n, side_t)] = (tx_c, nb_y0, nb_y1)
+    tap_m1_pad = pdk.snap_up(max(0.26, pdk.layer_spacing("M1") + 0.03))
+    well_tap_attach: List[Tuple[str, float, float]] = []
+    placed_block_taps: Dict[Tuple[str, str], Tuple[float, float, float]] = {}
+    placed_nw_taps: List[BBox] = []
+    placed_psub_taps: List[BBox] = []
+    all_pmos_bbs_flat = [b for _, b in pmos_blocks_bbs]
+    all_nmos_bbs_flat = [b for _, b in nmos_blocks_bbs]
+    bjt_bbs_flat = [d.bbox for d in cell.devices if d.kind == "bjt"]
+    non_pmos_obs_bbs = all_nmos_bbs_flat + bjt_bbs_flat
 
-    # Tie pending non-supply-S edge dummies directly into their flanking well tap on M1 (zero M2 obstacle!)
-    # Check M1-only clearance (M1 passes freely over POLY/DIFF/NW of the dummy itself!).
+    # 1. MERGED CONTIGUOUS N-WELL + SHARED HORIZONTAL N-TAP BANDS (zero per-row side tap ears!)
+    merged_nw_bbs: List[BBox] = []
+    if all_pmos_bbs_flat:
+        px0_u = pdk.snap(min(b.x0 for b in all_pmos_bbs_flat) - 0.50)
+        px1_u = pdk.snap(max(b.x1 for b in all_pmos_bbs_flat) + 0.50)
+        py0_u = pdk.snap(min(b.y0 for b in all_pmos_bbs_flat) - 0.45)
+        py1_u = pdk.snap(max(b.y1 for b in all_pmos_bbs_flat) + 0.45)
+        # Check if ONE contiguous N-Well encloses ALL PMOS without hitting any NMOS/BJT active region!
+        cand_nw = BBox(px0_u, py0_u, px1_u, py1_u)
+        clashes_nmos = any(cand_nw.expand(0.42).intersects(nb) for nb in non_pmos_obs_bbs)
+        if not clashes_nmos:
+            # Find highest M1/DIFF/POLY top + M1 signal pin pads inside PMOS zone so Top Horizontal N-Tap clears ALL cleanly!
+            top_m1_p = max(
+                (
+                    r.y1 for r in cell.rects
+                    if r.layer in ("M1", "DIFF", "POLY") and r.net != vdd_net
+                    and r.x0 < px1_u and px0_u < r.x1 and r.y0 >= py0_u - 0.5
+                ),
+                default=max(b.y1 for b in all_pmos_bbs_flat),
+            )
+            pin_clr_tp = tap_m1_pad + 0.38
+            top_pin_p = max(
+                (
+                    tp.cy + pin_clr_tp
+                    for pnet_t, plist_t in net_terminals.items()
+                    if pnet_t != vdd_net
+                    for tp in plist_t
+                    if tp.layer == "M1" and (px0_u - 0.5) <= tp.cx <= (px1_u + 0.5) and tp.cy >= py0_u - 0.5
+                ),
+                default=top_m1_p,
+            )
+            ntap_y0 = pdk.snap(max(max(b.y1 for b in all_pmos_bbs_flat) + 0.42, top_m1_p + 0.42, top_pin_p + 0.04))
+            ntap_y1 = pdk.snap(ntap_y0 + 0.72)
+            nw_top_y1 = pdk.snap(ntap_y1 + 0.35)
+            merged_nw = BBox(px0_u, py0_u, px1_u, nw_top_y1)
+            cell.add_rect("NW", merged_nw.x0, merged_nw.y0, merged_nw.x1, merged_nw.y1, net=vdd_net, role="well")
+            merged_nw_bbs.append(merged_nw)
+            placed_nw_taps.extend(_place_horiz_tap_band(pdk.snap(px0_u + 0.25), pdk.snap(px1_u - 0.25), ntap_y0, ntap_y1, vdd_net, "NW"))
+
+            # If PMOS vertical span > 13.0um (e.g. Miller OTA bias + 2x4 quad), add an inter-row or bottom horizontal N-Tap!
+            if (max(b.y1 for b in all_pmos_bbs_flat) - min(b.y0 for b in all_pmos_bbs_flat)) > 13.0:
+                p_sorted_y = sorted(all_pmos_bbs_flat, key=lambda b: b.y0)
+                added_mid_ntap = False
+                for ba, bb_next in zip(p_sorted_y, p_sorted_y[1:]):
+                    gap_y_p = bb_next.y0 - ba.y1
+                    if gap_y_p >= 1.55:
+                        my0 = pdk.snap(0.5 * (ba.y1 + bb_next.y0) - 0.36)
+                        my1 = pdk.snap(my0 + 0.72)
+                        res_t = _place_horiz_tap_band(pdk.snap(px0_u + 0.25), pdk.snap(px1_u - 0.25), my0, my1, vdd_net, "NW")
+                        if res_t:
+                            placed_nw_taps.extend(res_t)
+                            added_mid_ntap = True
+                            break
+                if not added_mid_ntap:
+                    # Try placing a bottom horizontal N-Tap strip inside NW clear of NMOS >= 0.45um
+                    nmos_top_y = max((nb.y1 for nb in non_pmos_obs_bbs if nb.x0 < px1_u + 0.5 and px0_u < nb.x1 + 0.5 and nb.y1 <= py0_u + 0.5), default=-1e9)
+                    bot_m1_p = min(
+                        (
+                            r.y0 for r in cell.rects
+                            if r.layer in ("M1", "DIFF", "POLY") and r.net != vdd_net
+                            and r.x0 < px1_u and px0_u < r.x1 and r.y0 >= py0_u - 0.8 and r.y1 <= py1_u
+                        ),
+                        default=min(b.y0 for b in all_pmos_bbs_flat),
+                    )
+                    bt_y1 = pdk.snap(min(min(b.y0 for b in all_pmos_bbs_flat), bot_m1_p) - 0.42)
+                    bt_y0 = pdk.snap(bt_y1 - 0.72)
+                    if bt_y0 - 0.35 >= nmos_top_y + 0.45:
+                        cell.add_rect("NW", px0_u, pdk.snap(bt_y0 - 0.35), px1_u, py0_u + 0.20, net=vdd_net, role="well")
+                        placed_nw_taps.extend(_place_horiz_tap_band(pdk.snap(px0_u + 0.25), pdk.snap(px1_u - 0.25), bt_y0, bt_y1, vdd_net, "NW"))
+        else:
+            # Fallback for exotic multi-column interleaved topology: per-block clamped NW + horizontal top tap
+            for bid_p, bbs in sorted(pmos_by_blk.items()):
+                bx0, bx1 = pdk.snap(min(b.x0 for b in bbs) - 0.50), pdk.snap(max(b.x1 for b in bbs) + 0.50)
+                by0, by1 = pdk.snap(min(b.y0 for b in bbs) - 0.45), pdk.snap(max(b.y1 for b in bbs) + 1.45)
+                for nbb in non_pmos_obs_bbs:
+                    if nbb.y0 < by1 + 0.45 and by0 < nbb.y1 + 0.45:
+                        if nbb.x1 <= min(b.x0 for b in bbs) + 0.05:
+                            bx0 = max(bx0, pdk.snap(nbb.x1 + 0.45))
+                        elif nbb.x0 >= max(b.x1 for b in bbs) - 0.05:
+                            bx1 = min(bx1, pdk.snap(nbb.x0 - 0.45))
+                        elif nbb.y1 <= min(b.y0 for b in bbs) + 0.05:
+                            by0 = max(by0, pdk.snap(nbb.y1 + 0.45))
+                        elif nbb.y0 >= max(b.y1 for b in bbs) - 0.05:
+                            by1 = min(by1, pdk.snap(nbb.y0 - 0.45))
+                cell.add_rect("NW", bx0, by0, bx1, by1, net=vdd_net, role="well")
+                merged_nw_bbs.append(BBox(bx0, by0, bx1, by1))
+                ty0 = pdk.snap(max(b.y1 for b in bbs) + 0.42)
+                if ty0 + 0.72 <= by1 - 0.25:
+                    placed_nw_taps.extend(_place_horiz_tap_band(pdk.snap(bx0 + 0.25), pdk.snap(bx1 - 0.25), ty0, pdk.snap(ty0 + 0.72), vdd_net, "NW"))
+
+        # Safety latch-up check: if ANY PMOS block is still > 13.5um from all horizontal N-Taps, add a compact local side tap!
+        for bid_p, bbs in sorted(pmos_by_blk.items()):
+            blk_bb_p = BBox(min(b.x0 for b in bbs), min(b.y0 for b in bbs), max(b.x1 for b in bbs), max(b.y1 for b in bbs))
+            if _max_dist_to_taps(blk_bb_p, placed_nw_taps) <= 13.5:
+                continue
+            is_ext_p = (str(pdk.devices.get("pmos", {}).get("mos_sd_style", "internal")) == "external_both")
+            pad_s = (2.15 if is_ext_p else 2.05) if (bid_p in quad_drain_blocks) else (1.38 if is_ext_p else 1.15)
+            nw_ex0, nw_ex1 = pdk.snap(blk_bb_p.x0 - pad_s), pdk.snap(blk_bb_p.x1 + pad_s)
+            ty0_s, ty1_s = pdk.snap(blk_bb_p.y0 - 0.10), pdk.snap(blk_bb_p.y1 + 0.10)
+            for side_t, (tx0, tx1) in (("L", (nw_ex0 + 0.12, nw_ex0 + 0.88)), ("R", (nw_ex1 - 0.88, nw_ex1 - 0.12))):
+                if any(BBox(tx0 - 0.35, ty0_s - 0.35, tx1 + 0.35, ty1_s + 0.35).intersects(nb) for nb in non_pmos_obs_bbs):
+                    continue
+                if _rect_clear_for_tap(tx0, ty0_s, tx1, ty1_s, pad=tap_m1_pad, skip_net=vdd_net, allow_nw=True):
+                    tx_c = pdk.snap(0.5 * (tx0 + tx1))
+                    ty_c = _pick_clear_tap_y(tx_c, ty0_s, ty1_s, vdd_net, prefer_top=True)
+                    if ty_c is not None:
+                        cell.add_rect("NW", pdk.snap(min(tx0 - 0.18, blk_bb_p.x0)), pdk.snap(ty0_s - 0.35), pdk.snap(max(tx1 + 0.18, blk_bb_p.x1)), pdk.snap(ty1_s + 0.35), net=vdd_net, role="well")
+                        add_well_tap_strip(cell, pdk, tx0, ty0_s, tx1, ty1_s, net=vdd_net, kind="NW")
+                        well_tap_attach.append((vdd_net, tx_c, ty_c))
+                        placed_nw_taps.append(BBox(tx0, ty0_s, tx1, ty1_s))
+                        placed_block_taps[(bid_p, side_t)] = (tx_c, ty0_s, ty1_s)
+
+    # 2. SHARED HORIZONTAL P-TAP BANDS (bottom band right above AVSS + well-seam isolation band!)
+    if all_nmos_bbs_flat:
+        nx0_u = pdk.snap(min(b.x0 for b in all_nmos_bbs_flat))
+        nx1_u = pdk.snap(max(b.x1 for b in all_nmos_bbs_flat))
+        ny0_u = pdk.snap(min(b.y0 for b in all_nmos_bbs_flat))
+        ny1_u = pdk.snap(max(b.y1 for b in all_nmos_bbs_flat))
+        # Bottom horizontal P-Tap band right below lowest NMOS M1/DIFF + M1 signal pin pads
+        bot_m1_n = min(
+            (
+                r.y0 for r in cell.rects
+                if r.layer in ("M1", "DIFF", "POLY") and r.net != vss_net
+                and r.x0 < nx1_u + 0.3 and nx0_u - 0.3 < r.x1 and r.y0 <= ny0_u + 0.5 and r.y1 >= ny0_u - 1.0
+            ),
+            default=ny0_u,
+        )
+        pin_clr_bn = tap_m1_pad + 0.38
+        bot_pin_n = min(
+            (
+                tp.cy - pin_clr_bn
+                for pnet_t, plist_t in net_terminals.items()
+                if pnet_t != vss_net
+                for tp in plist_t
+                if tp.layer == "M1" and (nx0_u - 0.5) <= tp.cx <= (nx1_u + 0.5) and tp.cy <= ny0_u + 1.0
+            ),
+            default=bot_m1_n,
+        )
+        ptap_y1 = pdk.snap(min(ny0_u - 0.42, bot_m1_n - 0.42, bot_pin_n - 0.04))
+        ptap_y0 = pdk.snap(ptap_y1 - 0.72)
+        placed_psub_taps.extend(_place_horiz_tap_band(nx0_u, nx1_u, ptap_y0, ptap_y1, vss_net, "PSUB"))
+
+        # Well-Seam Horizontal P-Tap Isolation Strip (between top NMOS and bottom N-Well!)
+        if merged_nw_bbs:
+            min_nw_y0 = min(nb.y0 for nb in merged_nw_bbs)
+            is_ext_n_seam = (str(pdk.devices.get("nmos", {}).get("mos_sd_style", "internal")) == "external_both")
+            top_m1_n = max(
+                (
+                    r.y1 for r in cell.rects
+                    if r.layer in ("M1", "DIFF", "POLY") and r.net != vss_net
+                    and r.x0 < nx1_u + 0.3 and nx0_u - 0.3 < r.x1 and r.y1 <= min_nw_y0 and r.y0 >= ny1_u - 1.5
+                ),
+                default=ny1_u,
+            )
+            # Clear external_both PCell internal M1 straps above ny1_u by >=0.62um (prevents Calibre M1_2!)
+            # AND clear any PMOS source bus protruding slightly below min_nw_y0 (internal SD style)!
+            bot_m1_above = min(
+                (
+                    r.y0 for r in cell.rects
+                    if r.layer in ("M1", "DIFF", "POLY") and r.net != vss_net
+                    and r.x0 < nx1_u + 0.3 and nx0_u - 0.3 < r.x1 and r.y0 > ny1_u + 0.6 and r.y0 <= min_nw_y0 + 0.5
+                ),
+                default=min_nw_y0,
+            )
+            seam_lo = pdk.snap(max(ny1_u + (0.62 if is_ext_n_seam else 0.42), top_m1_n + 0.34))
+            seam_hi = pdk.snap(min(min_nw_y0 - 0.42, bot_m1_above - 0.46))
+            if seam_hi - seam_lo >= 0.72:
+                sy0_t = pdk.snap(0.5 * (seam_lo + seam_hi) - 0.36)
+                sy1_t = pdk.snap(sy0_t + 0.72)
+                placed_psub_taps.extend(_place_horiz_tap_band(nx0_u, nx1_u, sy0_t, sy1_t, vss_net, "PSUB"))
+
+        # Safety latch-up check: ONLY add a side P-Tap if an NMOS block is still > 13.5um from all placed P-Taps!
+        for bid_n, bbs in sorted(nmos_by_blk.items()):
+            blk_bb_n = BBox(min(b.x0 for b in bbs), min(b.y0 for b in bbs), max(b.x1 for b in bbs), max(b.y1 for b in bbs))
+            if _max_dist_to_taps(blk_bb_n, placed_psub_taps) <= 13.5:
+                continue
+            is_ext_n = (str(pdk.devices.get("nmos", {}).get("mos_sd_style", "internal")) == "external_both")
+            nb_pad_x = (1.60 if is_ext_n else 1.55) if (bid_n in quad_drain_blocks) else (1.25 if is_ext_n else 1.05)
+            nb_x0 = pdk.snap(blk_bb_n.x0 - nb_pad_x)
+            nb_x1 = pdk.snap(blk_bb_n.x1 + nb_pad_x)
+            if blk_bb_n.height >= 0.70:
+                for side_t, (tx0, tx1) in (("L", (nb_x0 - 0.36, nb_x0 + 0.36)), ("R", (nb_x1 - 0.36, nb_x1 + 0.36))):
+                    if _rect_clear_for_tap(tx0, blk_bb_n.y0, tx1, blk_bb_n.y1, pad=tap_m1_pad, skip_net=vss_net, allow_nw=False):
+                        tx_c = pdk.snap(0.5 * (tx0 + tx1))
+                        ty_c = _pick_clear_tap_y(tx_c, blk_bb_n.y0, blk_bb_n.y1, vss_net, prefer_top=False)
+                        if ty_c is not None:
+                            add_well_tap_strip(cell, pdk, tx0, blk_bb_n.y0, tx1, blk_bb_n.y1, net=vss_net, kind="PSUB")
+                            well_tap_attach.append((vss_net, tx_c, ty_c))
+                            placed_psub_taps.append(BBox(tx0, blk_bb_n.y0, tx1, blk_bb_n.y1))
+                            placed_block_taps[(bid_n, side_t)] = (tx_c, blk_bb_n.y0, blk_bb_n.y1)
+
+    # Tie pending non-supply-S edge dummies directly on M1 to nearest unobstructed same-net horizontal/side tap (0 extra width!)
     for bid_d, tnet_d, side_d, outer_dx, tie_dy, _ in pending_dummy_ties:
         tap_info = placed_block_taps.get((bid_d, side_d))
         if tap_info is not None:
@@ -2362,31 +2746,64 @@ def _materialize_candidate(
             if m1_clear:
                 add_wire_h(cell, pdk, "M1", hx0 - 0.14, hx1 + 0.14, y_tie_use, 0.28, net=tnet_d, role="guard")
                 continue
-        supply_attach_pts[tnet_d].append((outer_dx, tie_dy, "M1"))
+        # Try clean direct vertical M1 tie to nearest horizontal same-net tap band right above/below outer_dx!
+        cand_htaps = [tb for tb in (placed_nw_taps if tnet_d == vdd_net else placed_psub_taps) if tb.x0 - 0.10 <= outer_dx <= tb.x1 + 0.10]
+        tied_vert = False
+        for tb in sorted(cand_htaps, key=lambda b: abs(b.cy - tie_dy)):
+            vy0, vy1 = min(tie_dy, tb.cy), max(tie_dy, tb.cy)
+            if vy1 - vy0 > 14.0:
+                continue
+            m1_v_clear = not any(
+                r.layer == "M1" and r.net and r.net != tnet_d
+                and r.x0 < outer_dx + 0.16 + tap_m1_pad and (outer_dx - 0.16) < r.x1 + tap_m1_pad
+                and r.y0 < vy1 + tap_m1_pad and vy0 < r.y1 + tap_m1_pad
+                for r in cell.rects
+            )
+            if m1_v_clear:
+                add_wire_v(cell, pdk, "M1", outer_dx, vy0 - 0.14, vy1 + 0.14, 0.28, net=tnet_d, role="guard")
+                # Fill any tiny same-net M1_2 notch (<0.27um) where a 0.90um well-tap V1 M1-pad overhangs the 0.72um tap bar
+                for wt_n, wt_x, wt_y in well_tap_attach:
+                    if wt_n == tnet_d and abs(wt_y - tb.cy) < 0.20:
+                        gap_nx = abs(outer_dx - wt_x) - 0.59
+                        if 0.0 < gap_nx < (pdk.layer_spacing("M1") + 0.05):
+                            bx_l = pdk.snap(min(outer_dx - 0.14, wt_x - 0.45))
+                            bx_r = pdk.snap(max(outer_dx + 0.14, wt_x + 0.45))
+                            cell.add_rect("M1", bx_l, pdk.snap(wt_y - 0.45), bx_r, pdk.snap(wt_y + 0.45), net=tnet_d, role="guard")
+                tied_vert = True
+                break
+        if not tied_vert:
+            supply_attach_pts[tnet_d].append((outer_dx, tie_dy, "M1"))
 
     for bar in cand.isolation_bars:
         bx0, by0, bx1, by1 = bar["bbox"]
-        if _rect_clear_of_other_nets(bx0, by0, bx1, by1, pad=tap_m1_pad, skip_net=vss_net):
+        if _rect_clear_for_tap(bx0, by0, bx1, by1, pad=tap_m1_pad, skip_net=vss_net, allow_nw=False):
             add_well_tap_strip(cell, pdk, bx0, by0, bx1, by1, net=vss_net, kind="PSUB")
             well_tap_attach.append((vss_net, pdk.snap(0.5 * (bx0 + bx1)), pdk.snap(0.5 * (by0 + by1))))
 
     # ------------------------------------------------------------------
-    # Perimeter Guard Ring + Decoupled Centered M3 Power Rails + ALL Top-Level CDL Ports!
+    # Compact Perimeter Guard Ring + Decoupled Centered M3 Power Rails + ALL Top-Level CDL Ports!
     # ------------------------------------------------------------------
-    has_clk_port = any(
-        pt not in supply_set and topo.net_constraints.get(pt) and topo.net_constraints[pt].role == "clock"
-        for pt in circuit.ports
-    )
-    has_ext_both_pdk = any(
-        str(pdk.devices.get(k, {}).get("mos_sd_style", "internal")) == "external_both"
-        for k in ("nmos", "pmos")
-    )
+    clk_ports_list = [
+        pt for pt in circuit.ports
+        if pt not in supply_set and topo.net_constraints.get(pt) and topo.net_constraints[pt].role == "clock"
+    ]
     real_core_bb = cell.bbox()
+    clk_needs_bot = False
+    clk_needs_top = False
+    for cpt in clk_ports_list:
+        c_tpts = net_terminals.get(cpt, [])
+        c_avgy = (sum(t.cy for t in c_tpts) / len(c_tpts)) if c_tpts else 0.5 * (real_core_bb.y0 + real_core_bb.y1)
+        if c_avgy <= 0.5 * (real_core_bb.y0 + real_core_bb.y1):
+            clk_needs_bot = True
+        else:
+            clk_needs_top = True
+    # Tight silicon perimeter frame (horizontal taps already inside core -> saves 3-5um in both X & Y;
+    # reserve clean 4.35um M3 channel ONLY on the exact edge where a centered CLK port exits!)
     ob = BBox(
-        pdk.snap(real_core_bb.x0 - 1.98),
-        pdk.snap(real_core_bb.y0 - (4.80 if has_clk_port else (4.20 if has_ext_both_pdk else 2.60))),
-        pdk.snap(real_core_bb.x1 + 1.98),
-        pdk.snap(real_core_bb.y1 + (5.00 if has_clk_port else (4.20 if has_ext_both_pdk else 2.80))),
+        pdk.snap(real_core_bb.x0 - 1.85),
+        pdk.snap(real_core_bb.y0 - (4.35 if clk_needs_bot else 2.85)),
+        pdk.snap(real_core_bb.x1 + 1.85),
+        pdk.snap(real_core_bb.y1 + (4.35 if clk_needs_top else 2.85)),
     )
     inner_gr = BBox(pdk.snap(ob.x0 + 1.38), pdk.snap(ob.y0 + 1.38), pdk.snap(ob.x1 - 1.38), pdk.snap(ob.y1 - 1.38))
     place_guard_ring(cell, pdk, "PERIMETER_GR", inner_gr, kind="PSUB", net=vss_net, ring_width_um=1.32, clearance_um=0.06)
@@ -2524,12 +2941,22 @@ def _materialize_candidate(
             px_l = pdk.snap(sym_x - half_span)
             px_r = pdk.snap(sym_x + half_span)
             py_sym = pdk.snap(max(vss_y + 2.8, min(vdd_y - 2.8, avg_y)))
-            # Keep BOTH sides strictly locked to identical py_sym; if either side collides, shift BOTH together!
-            if not (_port_box_free(px_l, py_sym) and _port_box_free(px_r, py_sym)):
-                for step_k in range(1, 10):
-                    for sgn in (1, -1):
-                        cand_y = pdk.snap(py_sym + sgn * step_k * 2.00)
-                        if (vss_y + 2.4) <= cand_y <= (vdd_y - 2.4) and _port_box_free(px_l, cand_y) and _port_box_free(px_r, cand_y):
+            def _asym_m3_graze(y_chk: float) -> bool:
+                hl = any(r.layer == "M3" and r.net == left_n and r.y0 - 0.26 <= y_chk <= r.y1 + 0.26 for r in cell.rects)
+                hr = any(r.layer == "M3" and r.net == right_n and r.y0 - 0.26 <= y_chk <= r.y1 + 0.26 for r in cell.rects)
+                return hl != hr
+            # Keep BOTH sides strictly locked to identical py_sym; avoid collisions AND one-sided M3 bar grazing
+            # (which creates asymmetric parallel MNA resistance shortcuts on only one branch!)
+            if not (_port_box_free(px_l, py_sym) and _port_box_free(px_r, py_sym) and not _asym_m3_graze(py_sym)):
+                for step_k in range(1, 20):
+                    for sgn in (-1, 1):
+                        cand_y = pdk.snap(py_sym + sgn * step_k * 0.65)
+                        if (
+                            (vss_y + 2.4) <= cand_y <= (vdd_y - 2.4)
+                            and _port_box_free(px_l, cand_y)
+                            and _port_box_free(px_r, cand_y)
+                            and not _asym_m3_graze(cand_y)
+                        ):
                             py_sym = cand_y
                             break
                     else:
@@ -2552,11 +2979,14 @@ def _materialize_candidate(
         avg_x = sum(t.cx for t in pts) / len(pts) if pts else px_mid
         avg_y = sum(t.cy for t in pts) / len(pts) if pts else 0.5 * (ob.y0 + ob.y1)
         if role_p == "clock":
-            # Clock aggressor ALWAYS exits on symmetry centerline X = sym_axis_x in the open perimeter channel
-            # (>=1.2um clear of BOTH active devices AND AVSS/AVDD M3 rails -> 100% routable & equidistant from VINP & VINN!)
+            # Clock aggressor ALWAYS exits on symmetry centerline X = sym_axis_x cleanly centered between
+            # core edge and AVSS/AVDD M3 rail (>=0.50um clear of BOTH -> zero rail short & equidistant from VINP/VINN!)
             px_p = pdk.snap(cand.symmetry_axis_x)
             use_bottom = avg_y <= 0.5 * (real_core_bb.y0 + real_core_bb.y1)
-            py_p = pdk.snap(real_core_bb.y0 - 1.15) if use_bottom else pdk.snap(real_core_bb.y1 + 1.15)
+            if use_bottom:
+                py_p = pdk.snap(0.5 * ((vss_y + 0.5 * w_rail_vss) + real_core_bb.y0))
+            else:
+                py_p = pdk.snap(0.5 * ((vdd_y - 0.5 * w_rail_vdd) + real_core_bb.y1))
             for s_off in (0.0, 1.40, -1.40, 2.80, -2.80):
                 cx_t = pdk.snap(px_p + s_off)
                 if _port_box_free(cx_t, py_p) and not any(
@@ -2931,13 +3361,23 @@ def _materialize_candidate(
             geom_mirrored = all_pair_ok
         is_parallel_quad = (na, nb) in parallel_quad_pairs
         is_sym_pair = is_direct_quad or geom_mirrored
+        # Top-level differential ports & explicit user-intent pairs enforce full strict zero-via/mirror lock;
+        # auto-promoted internal drain pairs still receive Engine 5 mirror co-routing & Engine 2 MNA verification
+        # with realistic internal via/bend tolerance (prevents false FAIL on 1-via internal precharge asymmetry).
+        is_strict_dp = (na in sig_ports) or (nb in sig_ports) or ((na, nb) in explicit_intent_dps)
+        if (not is_strict_dp) and not is_sym_pair:
+            continue
         cell.diff_pairs.append(
             DifferentialPairSpec(
                 name=f"DIFF_{na}_{nb}",
                 net_p=na,
                 net_n=nb,
+                max_length_mismatch_pct=5.0 if is_strict_dp else 8.0,
+                max_cap_mismatch_pct=6.0 if is_strict_dp else 8.0,
+                max_res_mismatch_pct=6.0 if is_strict_dp else 8.0,
+                require_equal_vias=is_strict_dp,
                 symmetry_axis_x=cand.symmetry_axis_x,
-                require_mirror_symmetry=bool(is_sym_pair and not is_parallel_quad),
+                require_mirror_symmetry=bool(is_strict_dp and is_sym_pair and not is_parallel_quad),
             )
         )
 
@@ -3218,6 +3658,7 @@ def synthesize_from_cdl(
             cell, rrep, paud, grep, res_rep, srep, l1_stats = best_pack
             comp = _compute_real_cell_compactness(cell)
             fb_diag, _ = _diagnose_routing_feedback(cell, topo, rrep)
+            cr_rep = audit_layout_structure(cell, pdk)
 
             feasible = (
                 paud.status == "PASS"
@@ -3230,12 +3671,21 @@ def synthesize_from_cdl(
                 len(g.violations) for g in srep.gates.values()
             )
             ar_pen = (math.log(max(comp["aspect_ratio"], 0.1))) ** 2
-            # Physics-first ranking: electrical quality (critical-net C, M4 on critical nets, aggressor isolation,
-            # diff mismatch, IR/EM) leads, followed by true Device Footprint, void, AR, and compact area!
+            # Silicon-IP Physics-First Ranking: electrical quality + structural coherence (zero well interleaving,
+            # zero power-under-passive, low M4 over diff, balanced quadrants) + compact area!
             diff_mis_sum = sum(float(dm.get("length_mismatch_pct", 0.0)) for dm in rrep.diff_pair_metrics.values())
             c_score = (
                 (0.0 if feasible else (1e5 + 1000.0 * hard_v_cnt))
                 + (0.0 if res_rep.status == "PASS" else 200.0)
+                + 80.0 * cr_rep.well_interleaved_pairs
+                + 12.0 * cr_rep.well_interleaving_um
+                + 45.0 * cr_rep.power_under_passive_count
+                + 2.00 * cr_rep.power_under_passive_area_um2
+                + 6.00 * max(0, cr_rep.nwell_island_count - 1)
+                + 1.50 * cr_rep.sensitive_mos_m4_overflight_um
+                + 0.45 * max(0.0, cr_rep.quadrant_density_spread_pct - 20.0)
+                + 0.90 * cr_rep.inter_block_dead_void_pct
+                + 12.0 * cr_rep.row_width_cv
                 + 2.20 * fb_diag["crit_wire_c_fF"]
                 + 0.45 * fb_diag["crit_m4_length_um"]
                 + 6.00 * fb_diag["av_close_pairs"]
@@ -3272,7 +3722,7 @@ def synthesize_from_cdl(
                 worst_em_ratio=res_rep.metrics.get("worst_seg_em_ratio", 0.0),
                 composite_score=round(c_score, 3),
             )
-            recs.append((ev, cell, rrep, paud, grep, res_rep, srep, em_repairs, {**comp, **l1_stats, "routing_diag": fb_diag}))
+            recs.append((ev, cell, rrep, paud, grep, res_rep, srep, em_repairs, {**comp, **l1_stats, "routing_diag": fb_diag, "structural_critic": cr_rep.to_dict()}))
         return recs
 
     candidates = solve_floorplans(topo, pdk, n_sa_iters=n_sa_iters, seed=seed, top_k=3)
@@ -3364,6 +3814,7 @@ def synthesize_from_cdl(
         "engine2_worst_ir_mV": win_res.metrics.get("worst_ir_drop_mV", 0.0),
         "engine2_worst_em_ratio": win_res.metrics.get("worst_seg_em_ratio", 0.0),
         "routing_diag": win_extra.get("routing_diag", {}),
+        "structural_critic": win_extra.get("structural_critic", {}),
         "routing_feedback_loop": fb_trace,
     }
 

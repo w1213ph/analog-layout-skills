@@ -190,8 +190,14 @@ class _AnalogRoutingGrid:
                 for iy in range(j0, j1 + 1):
                     self.obstacles[(ix, iy, li)].add(net_tag)
 
-        # Net-aware overflight keepout across ALL routing layers (M2..M4+) over matched passive/BJT arrays:
-        # prevents unrelated signal/high-Z/startup M4 lines from flying over resistor/BJT/MIM arrays!
+        # Net-aware overflight keepout:
+        #   - Matched passive/BJT arrays: strong keepout across M2..M5 for non-owned nets
+        #   - Sensitive diff-pair / cross-coupled MOS: strong M4/M5 overflight keepout (blocks vertical M4 highways over diff pairs!)
+        sens_mos_names: Set[str] = set()
+        for mg in cell.matching_groups:
+            if any(k in mg.pattern.upper() for k in ("COMMON_CENTROID", "DIFF", "QUAD")) or any(k in mg.name.upper() for k in ("DIFF", "XCPL")):
+                for dlist in mg.members.values():
+                    sens_mos_names.update(dlist)
         for dev in cell.devices:
             if dev.is_dummy:
                 continue
@@ -200,6 +206,7 @@ class _AnalogRoutingGrid:
             j0 = max(0, int(math.floor((dev.y0 - self.y0) / self.pitch)))
             j1 = min(self.ny - 1, int(math.ceil((dev.y1 - self.y0) / self.pitch)))
             is_passive = dev.kind in ("resistor", "mim_cap", "bjt")
+            is_sens_mos = (not is_passive) and (dev.name in sens_mos_names or dev.group.startswith(("DIFF_", "XCPL_")))
             pen = 10.0 if is_passive else 0.5
             dev_nets = {n for n in dev.nets.values() if n}
             for ix in range(i0, i1 + 1):
@@ -208,6 +215,11 @@ class _AnalogRoutingGrid:
                         self.overflight_pen[(ix, iy, li)] = max(self.overflight_pen.get((ix, iy, li), 0.0), pen)
                         if is_passive and dev_nets:
                             self.overflight_owners[(ix, iy, li)].update(dev_nets)
+                    if is_sens_mos:
+                        for li in range(3, self.n_layers):
+                            self.overflight_pen[(ix, iy, li)] = max(self.overflight_pen.get((ix, iy, li), 0.0), 14.0)
+                            if dev_nets:
+                                self.overflight_owners[(ix, iy, li)].update(dev_nets)
 
     def allocate_pin_voxel(
         self,
@@ -428,6 +440,13 @@ def _astar_to_targets(
                 if grid.is_blocked(mv, mirror_spec.net, allowed_lyrs):
                     continue
                 step_c = 0.5 * (step_c + grid.voxel_cost(mv, mirror_spec, sdir, p_fac))
+                # Prevent one-sided asymmetric shortcut merge into pre-existing non-mirrored metal
+                # (e.g. ABBA latch top M3 strap vs bottom M3 strap -> keeps true MNA R_P == R_N!)
+                if nb not in targets:
+                    own_a = spec.net in grid.obstacles.get(nb, ())
+                    own_b = mirror_spec.net in grid.obstacles.get(mv, ())
+                    if own_a != own_b:
+                        step_c += 250.0
 
             ng = g_score[cur] + step_c
             if ng < g_score.get(nb, 1e18):
@@ -582,11 +601,41 @@ def _emit_voxels_to_cell(
             return True
         return False
 
+    def _has_same_net_notch(lyr: str, x0: float, y0: float, x1: float, y1: float) -> bool:
+        """True if placing `(x0,y0,x1,y1)` creates a tiny `< min_spacing` same-net notch against existing metal."""
+        sp = pdk.layer_spacing(lyr) - 1e-4
+        for r in cell.rects:
+            if r.layer != lyr or r.net != net:
+                continue
+            gx = max(0.0, max(r.x0 - x1, x0 - r.x1))
+            gy = max(0.0, max(r.y0 - y1, y0 - r.y1))
+            if (gx == 0.0 and 0.005 < gy < sp) or (gy == 0.0 and 0.005 < gx < sp):
+                return True
+        return False
+
+    def _via_orient_notch(bot_lyr: str, top_lyr: str, cx: float, cy: float, cuts: int, pref_h: bool) -> bool:
+        v_map = {("M1", "M2"): "V1", ("M2", "M3"): "V2", ("M3", "M4"): "V3", ("M4", "M5"): "V4", ("M5", "M6"): "V5"}
+        vt = v_map.get((bot_lyr, top_lyr))
+        if not vt or vt not in pdk.vias:
+            return False
+        rows, cols = (1, max(1, cuts)) if pref_h else (max(1, cuts), 1)
+        bw, bh, tw, th = pdk.via_footprint(vt, rows, cols)
+        return (
+            _has_same_net_notch(bot_lyr, cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh)
+            or _has_same_net_notch(top_lyr, cx - 0.5 * tw, cy - 0.5 * th, cx + 0.5 * tw, cy + 0.5 * th)
+        )
+
     def _pick_via_orient(bot_lyr: str, top_lyr: str, cx: float, cy: float, cuts: int, pref_h: bool) -> Tuple[int, bool]:
-        """Return conflict-free `(cuts_use, prefer_horizontal)` (falls back from 4->2 cuts on non-power lifts if 2x2 collides!)."""
-        if not _via_orient_conflicts(bot_lyr, top_lyr, cx, cy, cuts, pref_h):
+        """Return conflict-free `(cuts_use, prefer_horizontal)` (avoids same-net notches & falls back 4->2 if 2x2 collides!)."""
+        ok_p = not _via_orient_conflicts(bot_lyr, top_lyr, cx, cy, cuts, pref_h)
+        ok_a = (cuts < 4) and (not _via_orient_conflicts(bot_lyr, top_lyr, cx, cy, cuts, not pref_h))
+        if ok_p and ok_a:
+            if _via_orient_notch(bot_lyr, top_lyr, cx, cy, cuts, pref_h) and not _via_orient_notch(bot_lyr, top_lyr, cx, cy, cuts, not pref_h):
+                return cuts, not pref_h
             return cuts, pref_h
-        if cuts < 4 and not _via_orient_conflicts(bot_lyr, top_lyr, cx, cy, cuts, not pref_h):
+        if ok_p:
+            return cuts, pref_h
+        if ok_a:
             return cuts, not pref_h
         if cuts >= 4 and role != "power":
             if not _via_orient_conflicts(bot_lyr, top_lyr, cx, cy, 2, pref_h):
@@ -601,10 +650,30 @@ def _emit_voxels_to_cell(
         layers into the existing via array and reuse it cleanly!"""
         vt_chk = pdk.via_between(b_l, t_l)
         if vt_chk:
+            vspec_c = pdk.via(vt_chk)
+            cs_c = float(vspec_c["cut_size_um"])
+            sp_c = float(vspec_c["cut_spacing_um"])
+            if cuts >= 4:
+                nr_c = int(math.ceil(math.sqrt(cuts)))
+                nc_c = int(math.ceil(cuts / nr_c))
+            elif pref_h:
+                nr_c, nc_c = 1, max(1, cuts)
+            else:
+                nr_c, nc_c = max(1, cuts), 1
+            new_hw = 0.5 * (nc_c * cs_c + max(0, nc_c - 1) * sp_c)
+            new_hh = 0.5 * (nr_c * cs_c + max(0, nr_c - 1) * sp_c)
             near_v = None
             for ev in cell.vias:
-                dup_tol = 1.12 if (ev.total_cuts >= 4 or cuts >= 4) else 1.08
-                if ev.via_type == vt_chk and ev.net == net and abs(ev.cx - cx) < dup_tol and abs(ev.cy - cy) < dup_tol:
+                if ev.via_type != vt_chk or ev.net != net:
+                    continue
+                ev_hw = 0.5 * (ev.cols * cs_c + max(0, ev.cols - 1) * sp_c)
+                ev_hh = 0.5 * (ev.rows * cs_c + max(0, ev.rows - 1) * sp_c)
+                # Exact foundry cut-to-cut spacing guard (covers 3x2 power vias next to signal vias
+                # -> zero V2_2, without falsely swallowing clean DRC-legal differential signal vias!)
+                pad_c = 0.08 if role == "power" else 0.02
+                tol_x = ev_hw + new_hw + sp_c + pad_c
+                tol_y = ev_hh + new_hh + sp_c + pad_c
+                if abs(ev.cx - cx) < tol_x and abs(ev.cy - cy) < tol_y:
                     near_v = ev
                     break
             if near_v is not None:
