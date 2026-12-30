@@ -157,8 +157,8 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
         has_odd_mirror_branch = (len(blk.ratios) >= 2 and any(v % 2 == 1 for v in blk.ratios.values()))
         if is_2d_quad:
             cand_rows = [2]
-        elif blk.block_type in ("current_mirror", "active_load", "switch_bank", "cross_coupled") and len(blk.ratios) >= 2 and (has_odd_mirror_branch or n_active <= 10):
-            cand_rows = [1] if (has_odd_mirror_branch or blk.block_type in ("cross_coupled", "switch_bank")) else ([1, 2] if n_active % 2 == 0 and n_active >= 4 else [1])
+        elif blk.block_type in ("current_mirror", "active_load", "cascode_stack", "switch_bank", "cross_coupled") and len(blk.ratios) >= 2 and (has_odd_mirror_branch or n_active <= 10):
+            cand_rows = [1] if (has_odd_mirror_branch or blk.block_type in ("cross_coupled", "switch_bank", "cascode_stack")) else ([1, 2] if n_active % 2 == 0 and n_active >= 4 else [1])
         else:
             cand_rows = [1]
             if n_active >= 4 and n_active % 2 == 0:

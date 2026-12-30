@@ -609,7 +609,114 @@ def analyze_circuit_topology(
             )
 
     # ------------------------------------------------------------------
-    # 4. Cascode Stacks (same flavor, M_bot.D == M_top.S, non-supply intermediate)
+    # 4. Multi-Branch Current Mirrors (same flavor/model/L/fw, common non-clock G & S)
+    #    Run BEFORE solo cascode stacks so matched mirror loads (e.g. telescopic/folded
+    #    cascode PMOS mirrors) stay paired instead of splitting into asymmetric solo stacks!
+    # ------------------------------------------------------------------
+    cm_buckets: Dict[Tuple[str, str, float, float, str, str], List[_LogicalMos]] = defaultdict(list)
+    for m in logical_mos:
+        if m.lid in claimed_lids or m.g_net in supply_set or m.g_net in clock_nets:
+            continue
+        cm_buckets[(m.flavor, m.model, round(m.l_um, 2), round(m.unit_fw_um, 2), m.g_net, m.s_net)].append(m)
+
+    for (flv, mdl, l_um, _fw_u, gn, sn), members in sorted(cm_buckets.items()):
+        has_diode = any(m.d_net == m.g_net for m in members)
+        if len(members) >= 2 and (has_diode or sn in supply_set):
+            for m in members:
+                claimed_lids.add(m.lid)
+            u_w, rats = _quantize_unit_ratios([m.total_w_eff for m in members])
+            ratio_map = {f"B{i}": r for i, r in enumerate(rats)}
+            tie = primary_vdd if flv == "pmos" else primary_vss
+            # Check if any branch drives an output port
+            drives_out = any(m.d_net in port_set and m.d_net not in supply_set and m.d_net != m.g_net for m in members)
+            unit_params_cm = {
+                "fw_um": members[0].unit_fw_um,
+                "l_um": l_um,
+                "nf": members[0].unit_nf,
+                "unit_w_um": u_w,
+                "physical_unit_count": sum(m.phys_units for m in members),
+                "total_w_um": round(sum(m.total_w_eff for m in members), 4),
+            }
+            blocks.append(
+                FunctionalBlock(
+                    block_id=_next_id("CMIR"),
+                    block_type="current_mirror",
+                    flavor=flv,
+                    devices=[inst for m in members for inst in m.insts],
+                    ratios=ratio_map,
+                    unit_params=unit_params_cm,
+                    matching_policy="2D_COMMON_CENTROID" if (len(members) == 2 and max(rats) >= 4) else "INTERDIGITATED_ABUTTED",
+                    sd_sharing=True,
+                    requires_dummies=True,
+                    dummy_tie_net=tie,
+                    symmetry_self=True,
+                    well_domain="NW_AVDD" if flv == "pmos" else "PSUB",
+                    stage_index=0 if not drives_out else 3,
+                    nets=sorted({n for m in members for n in (m.d_net, m.g_net, m.s_net)}),
+                    high_swing_output=drives_out,
+                )
+            )
+
+    # Pre-scan schematic graph for legal fanout==2 uncontacted cascode nodes (independent of block grouping!)
+    for bot in logical_mos:
+        if bot.d_net in supply_set or bot.d_net in port_set:
+            continue
+        if net_fanout[bot.d_net] != 2:
+            continue
+        tops_u = [
+            t for t in logical_mos
+            if t.lid != bot.lid and t.flavor == bot.flavor and t.s_net == bot.d_net and t.d_net != bot.s_net
+        ]
+        if len(tops_u) == 1 and bot.d_net not in cascode_uncontacted_nodes:
+            cascode_uncontacted_nodes.append(bot.d_net)
+
+    # ------------------------------------------------------------------
+    # 4.5 Matched Common-Gate Cascode Pairs (same flavor/model/L/fw, shared bias gate,
+    #     distinct non-supply internal sources S1 != S2 -> e.g. telescopic / folded cascode!)
+    # ------------------------------------------------------------------
+    cg_buckets: Dict[Tuple[str, str, float, float, str], List[_LogicalMos]] = defaultdict(list)
+    for m in logical_mos:
+        if m.lid in claimed_lids or m.g_net in supply_set or m.g_net in clock_nets or m.s_net in supply_set:
+            continue
+        cg_buckets[(m.flavor, m.model, round(m.l_um, 2), round(m.unit_fw_um, 2), m.g_net)].append(m)
+
+    for (flv, mdl, l_um, _fw_u, gn), members in sorted(cg_buckets.items()):
+        if len(members) >= 2 and len({m.s_net for m in members}) >= 2:
+            for m in members:
+                claimed_lids.add(m.lid)
+            u_w, rats = _quantize_unit_ratios([m.total_w_eff for m in members])
+            ratio_map = {f"C{i}": r for i, r in enumerate(rats)}
+            tie = primary_vdd if flv == "pmos" else primary_vss
+            drives_out = any(m.d_net in port_set and m.d_net not in supply_set for m in members)
+            blocks.append(
+                FunctionalBlock(
+                    block_id=_next_id("CASC"),
+                    block_type="cascode_stack",
+                    flavor=flv,
+                    devices=[inst for m in members for inst in m.insts],
+                    ratios=ratio_map,
+                    unit_params={
+                        "fw_um": members[0].unit_fw_um,
+                        "l_um": l_um,
+                        "nf": members[0].unit_nf,
+                        "unit_w_um": u_w,
+                        "physical_unit_count": sum(m.phys_units for m in members),
+                        "total_w_um": round(sum(m.total_w_eff for m in members), 4),
+                    },
+                    matching_policy="INTERDIGITATED_ABUTTED",
+                    sd_sharing=False,  # Distinct internal sources S1 != S2 -> no illegal S-sharing across pair!
+                    requires_dummies=True,
+                    dummy_tie_net=tie,
+                    symmetry_self=True,
+                    well_domain="NW_AVDD" if flv == "pmos" else "PSUB",
+                    stage_index=2,
+                    nets=sorted({n for m in members for n in (m.d_net, m.g_net, m.s_net)}),
+                    high_swing_output=drives_out,
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # 5. Solo Cascode Stacks (same flavor, M_bot.D == M_top.S, non-supply intermediate)
     # ------------------------------------------------------------------
     for bot in logical_mos:
         if bot.lid in claimed_lids or bot.d_net in supply_set:
@@ -647,53 +754,6 @@ def analyze_circuit_topology(
                     well_domain="NW_AVDD" if bot.flavor == "pmos" else "PSUB",
                     stage_index=2,
                     nets=sorted({bot.s_net, bot.g_net, mid_net, top.g_net, top.d_net}),
-                )
-            )
-
-    # ------------------------------------------------------------------
-    # 5. Multi-Branch Current Mirrors (same flavor/model/L, common non-clock G & S)
-    # ------------------------------------------------------------------
-    cm_buckets: Dict[Tuple[str, str, float, str, str], List[_LogicalMos]] = defaultdict(list)
-    for m in logical_mos:
-        if m.lid in claimed_lids or m.g_net in supply_set or m.g_net in clock_nets:
-            continue
-        cm_buckets[(m.flavor, m.model, round(m.l_um, 2), m.g_net, m.s_net)].append(m)
-
-    for (flv, mdl, l_um, gn, sn), members in sorted(cm_buckets.items()):
-        has_diode = any(m.d_net == m.g_net for m in members)
-        if len(members) >= 2 and (has_diode or sn in supply_set):
-            for m in members:
-                claimed_lids.add(m.lid)
-            u_w, rats = _quantize_unit_ratios([m.total_w_eff for m in members])
-            ratio_map = {f"B{i}": r for i, r in enumerate(rats)}
-            tie = primary_vdd if flv == "pmos" else primary_vss
-            # Check if any branch drives an output port
-            drives_out = any(m.d_net in port_set and m.d_net not in supply_set and m.d_net != m.g_net for m in members)
-            unit_params_cm = {
-                "fw_um": members[0].unit_fw_um,
-                "l_um": l_um,
-                "nf": members[0].unit_nf,
-                "unit_w_um": u_w,
-                "physical_unit_count": sum(m.phys_units for m in members),
-                "total_w_um": round(sum(m.total_w_eff for m in members), 4),
-            }
-            blocks.append(
-                FunctionalBlock(
-                    block_id=_next_id("CMIR"),
-                    block_type="current_mirror",
-                    flavor=flv,
-                    devices=[inst for m in members for inst in m.insts],
-                    ratios=ratio_map,
-                    unit_params=unit_params_cm,
-                    matching_policy="2D_COMMON_CENTROID" if (len(members) == 2 and max(rats) >= 4) else "INTERDIGITATED_ABUTTED",
-                    sd_sharing=True,
-                    requires_dummies=True,
-                    dummy_tie_net=tie,
-                    symmetry_self=True,
-                    well_domain="NW_AVDD" if flv == "pmos" else "PSUB",
-                    stage_index=0 if not drives_out else 3,
-                    nets=sorted({n for m in members for n in (m.d_net, m.g_net, m.s_net)}),
-                    high_swing_output=drives_out,
                 )
             )
 

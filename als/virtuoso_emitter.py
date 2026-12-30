@@ -222,7 +222,7 @@ def emit_virtuoso_skill(
         for r in cell.rects:
             if r.layer == "PRB":
                 lines.append(f"    als_pr_boundary(cv {r.x0:.4f} {r.y0:.4f} {r.x1:.4f} {r.y1:.4f})")
-            elif r.role == "well" or (r.layer in ("NW", "DNW") and r.role not in ("device_pad", "mim")) or r.role not in ("device", "device_pad", "device_strap", "mim"):
+            elif r.role == "well" or (r.layer in ("NW", "DNW") and r.role not in ("device_pad", "mim")) or r.role not in ("device", "device_pad", "device_strap", "mim") or (r.role == "device_pad" and r.layer in ("M1", "M2", "M3", "M4", "M5", "M6")):
                 lines.append(
                     f'    als_rect(cv "{r.layer}" {r.x0:.4f} {r.y0:.4f} {r.x1:.4f} {r.y1:.4f} "{r.net}")'
                 )
@@ -230,7 +230,7 @@ def emit_virtuoso_skill(
         lines.append("    ;; 3. Native PDK redundant multi-cut via arrays (strict: aborts on missing ViaDef!)")
         sv_flag = "t" if strict_vias else "nil"
         for va in cell.vias:
-            if va.role != "device":
+            if va.role != "device" or va.via_type not in ("LICON", "MCON", "CONT"):
                 lines.append(
                     f'    als_via_array(cv "{va.via_type}" {va.cx:.4f} {va.cy:.4f} {va.rows} {va.cols} "{va.net}" {sv_flag})'
                 )

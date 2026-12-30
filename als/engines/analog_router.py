@@ -603,17 +603,41 @@ def _emit_voxels_to_cell(
         if vt_chk:
             near_v = None
             for ev in cell.vias:
-                if ev.via_type == vt_chk and ev.net == net and abs(ev.cx - cx) < 1.35 and abs(ev.cy - cy) < 1.35:
+                dup_tol = 1.12 if (ev.total_cuts >= 4 or cuts >= 4) else 1.08
+                if ev.via_type == vt_chk and ev.net == net and abs(ev.cx - cx) < dup_tol and abs(ev.cy - cy) < dup_tol:
                     near_v = ev
                     break
             if near_v is not None:
-                wb_r = max(width_um, 0.90) if role == "power" else max(width_um, 0.44)
-                for lyr_b in (b_l, t_l):
-                    if abs(near_v.cx - cx) > 0.01:
-                        add_wire_h(cell, pdk, lyr_b, min(cx, near_v.cx) - 0.35, max(cx, near_v.cx) + 0.35, cy, wb_r, net=net, role=role)
-                    if abs(near_v.cy - cy) > 0.01:
-                        add_wire_v(cell, pdk, lyr_b, near_v.cx, min(cy, near_v.cy) - 0.35, max(cy, near_v.cy) + 0.35, wb_r, net=net, role=role)
-                return False
+                wb_cands = [max(width_um, 0.90)] if role == "power" else [max(width_um, 0.44), max(pdk.min_width(b_l), pdk.min_width(t_l))]
+                for wb_r in wb_cands:
+                    hw_b = 0.5 * wb_r
+                    bridge_ok = True
+                    for lyr_b in (b_l, t_l):
+                        sp_b = pdk.layer_spacing(lyr_b) + 0.01
+                        segs_chk = []
+                        if abs(near_v.cx - cx) > 0.01:
+                            segs_chk.append((min(cx, near_v.cx) - 0.20, cy - hw_b, max(cx, near_v.cx) + 0.20, cy + hw_b))
+                        if abs(near_v.cy - cy) > 0.01:
+                            segs_chk.append((near_v.cx - hw_b, min(cy, near_v.cy) - 0.20, near_v.cx + hw_b, max(cy, near_v.cy) + 0.20))
+                        for sx0, sy0, sx1, sy1 in segs_chk:
+                            if any(
+                                r.layer == lyr_b and r.net and r.net != net
+                                and r.x0 < sx1 + sp_b and sx0 < r.x1 + sp_b
+                                and r.y0 < sy1 + sp_b and sy0 < r.y1 + sp_b
+                                for r in cell.rects
+                            ):
+                                bridge_ok = False
+                                break
+                        if not bridge_ok:
+                            break
+                    if bridge_ok:
+                        ext_b = 0.35 if wb_r >= 0.44 else 0.18
+                        for lyr_b in (b_l, t_l):
+                            if abs(near_v.cx - cx) > 0.01:
+                                add_wire_h(cell, pdk, lyr_b, min(cx, near_v.cx) - ext_b, max(cx, near_v.cx) + ext_b, cy, wb_r, net=net, role=role)
+                            if abs(near_v.cy - cy) > 0.01:
+                                add_wire_v(cell, pdk, lyr_b, near_v.cx, min(cy, near_v.cy) - ext_b, max(cy, near_v.cy) + ext_b, wb_r, net=net, role=role)
+                        return False
         add_via_stack(cell, pdk, b_l, t_l, cx, cy, net=net, role=v_role, min_cuts=cuts, prefer_horizontal=pref_h)
         return True
 
@@ -739,12 +763,16 @@ def _emit_voxels_to_cell(
                 # Keep non-power V1/V2 device-finger lifts at oriented 2-cut (0.38um narrow axis!) so tight MOS G/D pads NEVER collide on M1/M2!
                 c_step = min(cuts_use, 2) if (cur_li <= 1 and role != "power") else cuts_use
                 c_ok, ph = _pick_via_orient(b_l, t_l, tp.cx, tp.cy, c_step, tp_pref_h)
-                add_via_stack(
-                    cell, pdk, b_l, t_l,
-                    tp.cx, tp.cy, net=net, role=v_role,
-                    min_cuts=c_ok, prefer_horizontal=ph,
-                )
-                via_count += 1
+                if cur_li >= 1:
+                    if _emit_via_or_reuse_same_net(b_l, t_l, tp.cx, tp.cy, c_ok, ph, v_role):
+                        via_count += 1
+                else:
+                    add_via_stack(
+                        cell, pdk, b_l, t_l,
+                        tp.cx, tp.cy, net=net, role=v_role,
+                        min_cuts=c_ok, prefer_horizontal=ph,
+                    )
+                    via_count += 1
                 cur_li += 1
         elif jog_li < tgt_li:
             cur_li = jog_li
@@ -752,11 +780,15 @@ def _emit_voxels_to_cell(
                 b_l, t_l = _LAYER_ORDER[cur_li], _LAYER_ORDER[cur_li + 1]
                 c_step = min(cuts_use, 2) if (cur_li <= 1 and role != "power") else cuts_use
                 c_ok, ph = _pick_via_orient(b_l, t_l, tp.cx, tp.cy, c_step, tp_pref_h)
-                add_via_stack(
-                    cell, pdk, b_l, t_l, tp.cx, tp.cy,
-                    net=net, role=v_role, min_cuts=c_ok, prefer_horizontal=ph,
-                )
-                via_count += 1
+                if cur_li >= 1:
+                    if _emit_via_or_reuse_same_net(b_l, t_l, tp.cx, tp.cy, c_ok, ph, v_role):
+                        via_count += 1
+                else:
+                    add_via_stack(
+                        cell, pdk, b_l, t_l, tp.cx, tp.cy,
+                        net=net, role=v_role, min_cuts=c_ok, prefer_horizontal=ph,
+                    )
+                    via_count += 1
                 cur_li += 1
 
         pad_j = 0.5 * w_jog
@@ -806,10 +838,8 @@ def _emit_voxels_to_cell(
             for li_s in range(lo_i, hi_i):
                 b_l, t_l = _LAYER_ORDER[li_s], _LAYER_ORDER[li_s + 1]
                 c_ok, ph = _pick_via_orient(b_l, t_l, gx, gy, cuts_use, False)
-                add_via_stack(
-                    cell, pdk, b_l, t_l, gx, gy, net=net, role=v_role, min_cuts=c_ok, prefer_horizontal=ph,
-                )
-                via_count += 1
+                if _emit_via_or_reuse_same_net(b_l, t_l, gx, gy, c_ok, ph, v_role):
+                    via_count += 1
 
     return dict(seg_len_by_lyr), via_count
 
@@ -844,10 +874,10 @@ def _fill_same_net_metal_notches(cell: LayoutCell, pdk: PDKProfile) -> int:
                 a = nrects[i]
                 for j in range(i + 1, n):
                     b = nrects[j]
-                    # 1. Vertical slit (0 < gap_y < sp) with >= min_w horizontal overlap
+                    # 1. Vertical slit (0 < gap_y < sp) with horizontal overlap >= 0.02um (pad narrow corner slits to min_w)
                     ox0 = max(a.x0, b.x0)
                     ox1 = min(a.x1, b.x1)
-                    if ox1 - ox0 >= min_w - 1e-4:
+                    if ox1 - ox0 >= 0.02:
                         lo_r, hi_r = (a, b) if a.y1 <= b.y0 else (b, a)
                         gap_y = hi_r.y0 - lo_r.y1
                         if 1e-4 < gap_y < sp - 1e-4:
@@ -859,15 +889,21 @@ def _fill_same_net_metal_notches(cell: LayoutCell, pdk: PDKProfile) -> int:
                                 py1 = pdk.snap(min(hi_r.y1, py0 + min_w))
                                 py0 = pdk.snap(max(lo_r.y0, py1 - min_w))
                             px0, px1 = pdk.snap(ox0), pdk.snap(ox1)
+                            if px1 - px0 < min_w:
+                                u_x0, u_x1 = min(a.x0, b.x0), max(a.x1, b.x1)
+                                mid_x_o = 0.5 * (px0 + px1)
+                                px0 = pdk.snap(max(u_x0, mid_x_o - 0.5 * min_w))
+                                px1 = pdk.snap(min(u_x1, px0 + min_w))
+                                px0 = pdk.snap(max(u_x0, px1 - min_w))
                             if (px1 - px0) >= min_w - 1e-4 and (py1 - py0) >= min_w - 1e-4 and not any(
                                 o.x0 < px1 + clr and px0 < o.x1 + clr and o.y0 < py1 + clr and py0 < o.y1 + clr
                                 for o in other_rects
                             ):
                                 patches.append((net_k, px0, py0, px1, py1))
-                    # 2. Horizontal slit (0 < gap_x < sp) with >= min_w vertical overlap
+                    # 2. Horizontal slit (0 < gap_x < sp) with vertical overlap >= 0.02um (pad narrow corner slits to min_w)
                     oy0 = max(a.y0, b.y0)
                     oy1 = min(a.y1, b.y1)
-                    if oy1 - oy0 >= min_w - 1e-4:
+                    if oy1 - oy0 >= 0.02:
                         lt_r, rt_r = (a, b) if a.x1 <= b.x0 else (b, a)
                         gap_x = rt_r.x0 - lt_r.x1
                         if 1e-4 < gap_x < sp - 1e-4:
@@ -879,6 +915,28 @@ def _fill_same_net_metal_notches(cell: LayoutCell, pdk: PDKProfile) -> int:
                                 px1 = pdk.snap(min(rt_r.x1, px0 + min_w))
                                 px0 = pdk.snap(max(lt_r.x0, px1 - min_w))
                             py0, py1 = pdk.snap(oy0), pdk.snap(oy1)
+                            if py1 - py0 < min_w:
+                                u_y0, u_y1 = min(a.y0, b.y0), max(a.y1, b.y1)
+                                mid_y_o = 0.5 * (py0 + py1)
+                                py0 = pdk.snap(max(u_y0, mid_y_o - 0.5 * min_w))
+                                py1 = pdk.snap(min(u_y1, py0 + min_w))
+                                py0 = pdk.snap(max(u_y0, py1 - min_w))
+                            if (px1 - px0) >= min_w - 1e-4 and (py1 - py0) >= min_w - 1e-4 and not any(
+                                o.x0 < px1 + clr and px0 < o.x1 + clr and o.y0 < py1 + clr and py0 < o.y1 + clr
+                                for o in other_rects
+                            ):
+                                patches.append((net_k, px0, py0, px1, py1))
+                    # 3. Diagonal corner-to-corner slit (0 < gap_x < sp AND 0 < gap_y < sp, hypot < sp)
+                    else:
+                        dx_c = max(0.0, max(a.x0 - b.x1, b.x0 - a.x1))
+                        dy_c = max(0.0, max(a.y0 - b.y1, b.y0 - a.y1))
+                        if 1e-4 < dx_c < sp and 1e-4 < dy_c < sp and math.hypot(dx_c, dy_c) < sp - 1e-4:
+                            cx_m = 0.5 * (max(a.x0, b.x0) + min(a.x1, b.x1))
+                            cy_m = 0.5 * (max(a.y0, b.y0) + min(a.y1, b.y1))
+                            hw_c = max(0.5 * dx_c + 0.06, 0.5 * min_w + 0.02)
+                            hh_c = max(0.5 * dy_c + 0.06, 0.5 * min_w + 0.02)
+                            px0, px1 = pdk.snap(cx_m - hw_c), pdk.snap(cx_m + hw_c)
+                            py0, py1 = pdk.snap(cy_m - hh_c), pdk.snap(cy_m + hh_c)
                             if (px1 - px0) >= min_w - 1e-4 and (py1 - py0) >= min_w - 1e-4 and not any(
                                 o.x0 < px1 + clr and px0 < o.x1 + clr and o.y0 < py1 + clr and py0 < o.y1 + clr
                                 for o in other_rects

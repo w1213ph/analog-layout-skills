@@ -32,8 +32,8 @@
 
 | 成熟度层级 | 覆盖范围 | 当前最高验证级别 | 明确声明的局限性 |
 |---|---|---|---|
-| **Tier 1 · 专用商业工艺闭环与原语标定** | Example 06（SMIC18MMRF 两级 Miller OTA Rev 6B）与 Phase 1.5 原生 `smic18mmrf` 7 类基础原语标定（多指 `n18_ckt` / 跨实例 S/D 共享 `p18_ckt` / ABBA / 1:8 `pnp18a4` / `rpposab_ckt`+Dummy / 离极板 `M6→M3` `mim2_ckt` / 保护环与 Tap） | `PHYSICAL_VERIFICATION_PASS` + Spectre xRC PVT/MC **后仿对比**（Calibre DRC `407/407`、ANT `15/15`、ERC `8/8`、LVS `CORRECT`） | Foundry CMP Density 为 `NOT RUN`；尚未投片进行硅后实测 |
-| **Tier 2 · 零硬编码首版自动综合** | `Engine 3 → 4 → 5 → Physical Audit → Engine 1/2`（OTA / Bandgap / LDO / 未见过的 StrongARM 动态锁存比较器） | `INTERNAL_CHECK_PASS` + `PHYSICAL_ROUTING_PASS`（含无标签 Union-Find 短开路审计、CDL 逐器件面积/比例对账、`verify_layout.py --strict` 零违规） | EM/IR 使用估算电流（`current_source="ESTIMATED"`）；尚未完成全电路商业 Calibre xRC 后仿闭环（Phase 4 规划中） |
+| **Tier 1 · 专用与通用引擎商业工艺闭环** | ① Example 06 专用 Rev 6B 与**通用自动综合引擎**同条件 44 器件两级 Miller OTA 对比；② 盲测 5-T OTA (`OTA5`)；③ 盲测 0.25 µm StrongARM 动态锁存比较器；④ 原生 `smic18mmrf` 7 类基础原语标定 | `PHYSICAL_VERIFICATION_PASS` + Spectre xRC PVT / 1000 次配对 MC / 瞬态后仿对比（OTA5 & Miller OTA：Calibre 模块 DRC `407/407 = 0`、ANT `15/15 = 0`、ERC `8/8 = 0`、LVS `CORRECT`；StrongARM：`406/407`、ANT `15/15 = 0`、ERC `8/8 = 0`、LVS `CORRECT`） | Foundry 整芯片级 CMP Density (`BD_1`/`BD_2a`) 为 `NOT RUN`；StrongARM 仍余 1 条 `V2_2` 间距与 `-3.18 mV` 动态失调；尚未投片进行硅后实测 |
+| **Tier 2 · 零硬编码首版自动综合与盲测泛化** | `Engine 3 → 4 → 5 → Physical Audit → Engine 1/2`（含 4 组常规基准 + 5 拓扑全新陌生盲测套件：`Telescopic OTA` / `Folded-Cascode OTA` / `Fully-Diff 2-Stage CMFB OTA` / `Beta Multiplier` / `Double-Tail Comparator`） | `INTERNAL_CHECK_PASS` + `PHYSICAL_ROUTING_PASS`（5 拓扑全新盲测：冻结基线 `0/5` → 通用修复后 **`4/5 (80%)`** 全通过、`5/5` 零 DRC/短开路） | 离线预检阶段 EM/IR 使用估算电流（`current_source="ESTIMATED"`）；`Double-Tail Comparator` 内部级间差分 `N_FN/N_FP` 仍余 `9.4%` 线长失配待继续优化 |
 | **Tier 3 · 开源与工程模板** | Examples 01–05（SKY130A 与 SMIC18MMRF 参数化示范） | `INTERNAL_CHECK_PASS` | 面向教学与架构示范，未接入完整商业流片签核 |
 
 所有验证报告（`signoff_report.json` / `signoff_report.md`）绑定 `layout_sha256`、`gds_sha256` 与 `preview_sha256` 指纹，并将结果明确分为四档：
@@ -76,7 +76,7 @@ python examples/06-smic18mmrf-two-stage-miller-ota/build.py
 # 7. 零硬编码首版自动综合（Engine 3 拓扑识别 → Engine 4 Top-K 软模块搜索 → Engine 5 双阶段 PathFinder 详布 → 无标签物理审计与闭环 Engine 1/2）
 python scripts/auto_synthesize.py --cdl examples/06-smic18mmrf-two-stage-miller-ota/out/smic18mmrf_miller_ota.cdl --top smic18mmrf_miller_ota --pdk profiles/smic18mmrf.json --out out/auto_synth_ota
 
-# 8. 运行 111 项全量回归测试（含 Engine 1/2/3/4/5、无标签物理连通审计、18 项对抗/拓扑改名洗牌/100% 混淆 StrongARM 盲测与 7 维评分区分度回归）
+# 8. 运行 127 项全量回归测试（含 Engine 1/2/3/4/5、Stage A 可信度加固、Stage C/D Foundry OA 标定、Stage E/F 陌生电路泛化、无标签物理连通审计与 7 维评分区分度回归）
 python -m unittest discover -s tests -v
 
 # 9. 工程模式端到端联合验收（强制绑定 CDL <-> intent.json <-> plan.json <-> Layout IR <-> GDS）
@@ -148,6 +148,17 @@ python scripts/run_virtuoso_signoff.py build-ledger --layout <cell>.layout.json 
 | 自动综合 · Analog LDO (`CAND_B`, `Quality 67.6`) | 盲测自动综合 · StrongARM 比较器 (`CAND_A`, `Quality 69.2`) |
 |---|---|
 | ![Auto-Synthesized Analog LDO](docs/images/auto_synth_ldo.png) | ![Auto-Synthesized StrongARM Latch Comparator](docs/images/auto_synth_strongarm.png) |
+
+### 通用自动综合引擎真机商业工艺闭环（Stages C–E）与 5 拓扑全新盲测（Stage F）
+
+为直接验证“通用零硬编码引擎是否真能端到端跑通商业 Foundry 流程，而不仅停留在 Python 抽象几何中”，我们在真实 **Virtuoso IC618 + `smic18mmrf` OA + Mentor Calibre DRC/ANT/ERC/LVS/xRC (`R+C+CC`) + Cadence Spectre** 上完成了三组独立电路的端到端闭环，并对 5 个全新未见拓扑做了冻结与通用修复对照盲测：
+
+| 阶段 & 实证电路 | 原生 OA 实例化 & 尺寸 | Calibre 物理签核（模块级 407 规则） | Calibre xRC + Spectre 前后仿对比 | 诚实记录的当前剩余短板 |
+|---|---|---|---|---|
+| **Stage C · 盲测 5-T OTA (`OTA5`)** | `20/20` 原生 PCell，`21.12 × 40.99 µm` (`0.000 µm` 落点误差) | DRC `407/407 = 0` · ANT `15/15 = 0` · ERC `8/8 = 0` · **LVS `CORRECT`** | `Av0: 38.37 → 38.18 dB (-0.19 dB)` · `UGB: 85.52 → 84.37 MHz (-1.34%)` · `PM: 85.49° → 85.52°` · `CMRR@1kHz: 64.70 → 64.44 dB` | 仅做 `TT_27` 单角验证，未跑 CMP Density |
+| **Stage D · 44 器件 Miller OTA（通用引擎 vs 专用 Rev 6B 同条件对决）** | `44/44` 混合原生 PCell（MOS+R+MIM），`54.78 × 79.89 µm` (`+7.1%` vs Rev 6B) | DRC `407/407 = 0` · ANT `15/15 = 0` · ERC `8/8 = 0` · **LVS `CORRECT`** | `Av0: 81.84 vs 81.86 dB` · `UGB: 42.51 vs 42.20 MHz` · `PM: 80.57° vs 81.35°` · `CMRR@1MHz: 83.26 vs 81.43 dB` · 5-Corner PVT `5/5 PASS` · 同种子 `1000` 次配对 MC `σ_Vos: 1.742 vs 1.723 mV` | `AVSS` 峰值压降 `706.8 µV`（Rev 6B 为 `160.6 µV`），`VINP↔VOUT` 耦合 `0.079 fF`（Rev 6B 为 `0.000 fF`） |
+| **Stage E · 0.25 µm StrongARM 动态锁存比较器** | `30/30` 原生短沟道 PCell，`25.02 × 43.89 µm` (`0.000 µm` 落点误差) | DRC `406/407`（仅余 1 条 `V2_2`）· ANT `15/15 = 0` · ERC `8/8 = 0` · **LVS `CORRECT`** | `N_DP/N_DN` 积分节点电容匹配 **`0.40%`**（`10.862 vs 10.905 fF`），`CLK↔VINP/N` 失配仅 `6.9 aF`，`±5 mV` 瞬态双边均正确轨到轨判决（`355.2 / 435.3 ps`） | 仍余 1 条 `V2_2` 与 `-3.184 mV` 系统动态失调（由 `VOUTN/VOUTP` `1.56%` 电容差与锁存支路阻性差引起） |
+| **Stage F · 5 拓扑全新盲测套件（离线严格门禁）** | `Telescopic OTA` / `Folded-Cascode OTA` / `Fully-Diff 2-Stage CMFB` / `Beta Multiplier` / `Double-Tail Comp` | 冻结 `8179776` 基线 **`0/5 (0%)`** → 修复 4 项纯通用缺陷后 **`4/5 (80%)` `INTERNAL_CHECK_PASS`**（`5/5` `PAUD=PASS` 零 DRC/短开路） | 通过项：`Telescopic` (`Q=84.4, M1-3=94.0%`)、`Folded-Cascode` (`Q=83.0, M1-3=91.6%`)、`FDIFF-CMFB` (`Q=66.8, M1-3=84.2%`)、`Beta-Mult` (`Q=81.6, M1-3=100%`) | `Double-Tail Comp` 已实现 `PAUD=PASS` 与 `VOUT` 全对称，但内部级间 `N_FN/N_FP` 仍余 `9.4%` 线长失配 |
 
 ---
 
