@@ -29,7 +29,7 @@ from als.verifier import verify_layout
 pdk = load_pdk("profiles/my_lab_pdk.local.json")
 # ... 用 als/primitives.py & als/router.py 构建 cell ...
 report = verify_layout(cell, pdk)
-assert report.overall_status == "PASS"
+assert report.verification_level in ("INTERNAL_CHECK_PASS", "PHYSICAL_VERIFICATION_PASS", "TAPEOUT_READY")
 
 emit_virtuoso_skill(
     cell,
@@ -37,6 +37,7 @@ emit_virtuoso_skill(
     out_path="work/my_cell/build_my_cell.il",
     lib_name="MY_LAB_LIB",
     helper_load_path="/path/on/server/analog-layout-skills/backends/virtuoso/analog_lay_lib.il",
+    mode="pcell",
 )
 ```
 

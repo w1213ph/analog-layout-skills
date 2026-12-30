@@ -193,15 +193,31 @@ def normalize_mos_params(
 
 def normalize_device(dev: FlattenedDevice, pdk: Optional[PDKProfile] = None) -> Tuple[Optional[NormalizedDevice], Optional[str]]:
     """Normalize one `FlattenedDevice`. Returns `(NormalizedDevice, None)` or `(None, reason)`."""
+    src_hint = f" | line='{dev.source_line}'" if getattr(dev, "source_line", "") else ""
     kind = classify_device_kind(dev, pdk)
     if kind is None:
-        return None, f"UNSUPPORTED_DEVICE_MODEL: '{dev.inst_path}' (prefix={dev.prefix}, model={dev.model})"
+        return None, f"UNSUPPORTED_DEVICE_MODEL: '{dev.inst_path}' (prefix={dev.prefix}, model={dev.model}){src_hint}"
+
+    # Strict parameter evaluation guard: NEVER silently default unresolved expressions like w={W_IN}!
+    unparsed = getattr(dev, "unparsed_params", None) or {}
+    crit_unparsed = {
+        k: v for k, v in unparsed.items()
+        if k in ("w", "fw", "wf", "l", "lr", "nf", "fingers", "m", "mr", "s", "seg", "segments", "segw", "segl", "wr", "area", "r", "c", "val", "value")
+    }
+    if crit_unparsed:
+        return None, f"UNRESOLVED_DEVICE_PARAM: '{dev.inst_path}' ({dev.model}) has unevaluated parameter(s) {crit_unparsed}{src_hint}"
 
     if kind in ("nmos", "pmos"):
         terms = _extract_mos_terminals(dev)
         if not terms or any(not v for v in terms.values()):
-            return None, f"MISSING_MOS_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}"
+            return None, f"MISSING_MOS_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}{src_hint}"
+        has_w = any(k in dev.params for k in ("w", "fw", "wf"))
+        has_l = any(k in dev.params for k in ("l", "lr"))
+        if not has_w or not has_l:
+            return None, f"MISSING_MOS_DIMENSIONS: '{dev.inst_path}' ({dev.model}) requires explicit numeric w/fw and l (got params={dev.params}){src_hint}"
         fw_um, l_um, nf, m, w_eff = normalize_mos_params(dev.params, pdk=pdk, flavor=kind)
+        if fw_um <= 0.0 or l_um <= 0.0 or w_eff <= 0.0:
+            return None, f"INVALID_MOS_DIMENSIONS: '{dev.inst_path}' ({dev.model}) non-positive fw={fw_um}, l={l_um}{src_hint}"
         is_dum = len(set(terms.values())) == 1
         return (
             NormalizedDevice(
@@ -226,9 +242,14 @@ def normalize_device(dev: FlattenedDevice, pdk: Optional[PDKProfile] = None) -> 
     if kind == "resistor":
         terms = _extract_two_port_terminals(dev)
         if not terms or not terms.get("PLUS") or not terms.get("MINUS"):
-            return None, f"MISSING_RESISTOR_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}"
-        rw = dev.params.get("w") or dev.params.get("segw") or 2e-6
-        rl = dev.params.get("l") or dev.params.get("segl") or 10e-6
+            return None, f"MISSING_RESISTOR_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}{src_hint}"
+        rw = dev.params.get("w") or dev.params.get("segw")
+        rl = dev.params.get("l") or dev.params.get("segl")
+        if rw is None or rl is None:
+            return None, (
+                f"UNSUPPORTED_VALUE_ONLY_RESISTOR: '{dev.inst_path}' (model={dev.model}) lacks explicit physical w/l "
+                f"geometry (refusing silent 2x10um fallback!){src_hint}"
+            )
         w_um = round(_to_um(float(rw)), 4)
         l_um = round(_to_um(float(rl)), 4)
         m_par = max(1, int(round(float(dev.params.get("m", dev.params.get("mr", 1.0))))))
@@ -263,9 +284,14 @@ def normalize_device(dev: FlattenedDevice, pdk: Optional[PDKProfile] = None) -> 
     if kind == "mim_cap":
         terms = _extract_two_port_terminals(dev)
         if not terms or not terms.get("PLUS") or not terms.get("MINUS"):
-            return None, f"MISSING_CAPACITOR_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}"
-        cw = dev.params.get("w") or dev.params.get("wr") or 8e-6
-        cl = dev.params.get("l") or dev.params.get("lr") or 8e-6
+            return None, f"MISSING_CAPACITOR_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}{src_hint}"
+        cw = dev.params.get("w") or dev.params.get("wr")
+        cl = dev.params.get("l") or dev.params.get("lr")
+        if cw is None or cl is None:
+            return None, (
+                f"UNSUPPORTED_VALUE_ONLY_CAPACITOR: '{dev.inst_path}' (model={dev.model}) lacks explicit physical w/l "
+                f"geometry (refusing silent 8x8um fallback!){src_hint}"
+            )
         w_um = round(_to_um(float(cw)), 4)
         l_um = round(_to_um(float(cl)), 4)
         m_par = max(1, int(round(float(dev.params.get("m", dev.params.get("mr", 1.0))))))

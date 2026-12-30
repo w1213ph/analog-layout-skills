@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
 ROUTING_LAYERS_ORDER = ("POLY", "LI1", "M1", "M2", "M3", "M4", "M5", "M6", "TM1", "TM2")
+_INTERCONNECT_METAL_LAYERS = ("LI1", "M1", "M2", "M3", "M4", "M5", "M6", "TM1", "TM2")
 
 
 @dataclass
@@ -25,6 +26,66 @@ class PDKProfile:
     reliability: Dict[str, Any]
     license_notice: str = ""
     source_path: str = ""
+    conductor_aliases: Dict[str, str] = field(default_factory=dict)
+
+    def canonical_conductor_layer(self, layer_name: str) -> str:
+        """Resolve interconnect conductor aliases (e.g. LI1 -> M1 when mapped to identical GDS metal layer).
+
+        STRICTLY preserves distinct device-semantic layers (DIFF vs TAP vs POLY) and distinct
+        SKY130 LI1 (67/20) vs M1 (68/20), while unifying shared physical metal conductors like
+        SMIC18 LI1/M1 (both 61/0) across DRC, connectivity, geometry extraction, and RC estimation!
+        """
+        if layer_name in self.conductor_aliases:
+            return self.conductor_aliases[layer_name]
+        if layer_name not in _INTERCONNECT_METAL_LAYERS or layer_name not in self.layers:
+            return layer_name
+        spec = self.layers[layer_name]
+        key = (spec.get("gds_layer"), spec.get("gds_datatype"))
+        # Prefer standard M1..M6 canonical name over LI1 when both share the same physical GDS layer/datatype
+        for pref in ("M1", "M2", "M3", "M4", "M5", "M6", "TM1", "TM2", "LI1"):
+            if pref in self.layers:
+                ps = self.layers[pref]
+                if (ps.get("gds_layer"), ps.get("gds_datatype")) == key:
+                    return pref
+        return layer_name
+
+    def resolve_device_pcell_spec(self, base_kind: str, model: str = "") -> Tuple[str, Dict[str, Any]]:
+        """Resolve exact PDK device spec & key for `(base_kind, model)`.
+
+        When an explicit `model` (e.g. `n33_ckt`, `n18_ckt_rf`, `p18_ckt`) is provided,
+        it MUST match either `virtuoso_cell` or an explicit `model_aliases` entry in `self.devices`;
+        NEVER silently downgrades an unmapped model (like 3.3V n33_ckt) to a 1.8V default PCell!
+        """
+        req_m = (model or "").strip().lower()
+        if req_m:
+            # 1. Exact virtuoso_cell or model_aliases match across ALL PDK device definitions
+            for dk, dspec in self.devices.items():
+                vcell = str(dspec.get("virtuoso_cell", "")).strip().lower()
+                aliases = {str(a).strip().lower() for a in dspec.get("model_aliases", [])}
+                if req_m == vcell or req_m in aliases:
+                    return dk, dspec
+            # 2. If PDK defines generic open-source/template cells without model_aliases, allow exact base_kind name match only
+            if req_m == base_kind.lower() and base_kind in self.devices:
+                return base_kind, self.devices[base_kind]
+            # 3. Allow generic spice aliases (nfet/pfet/nmos/pmos/rpoly/cmim) ONLY if the PDK entry didn't restrict aliases
+            generic_kind_aliases = {
+                "nmos": {"nmos", "nfet", "nmos_std", "sky130_fd_pr__nfet_01v8"},
+                "pmos": {"pmos", "pfet", "pmos_std", "sky130_fd_pr__pfet_01v8"},
+                "resistor": {"res", "resistor", "rpoly", "sky130_fd_pr__res_high_po_0p35"},
+                "mim_cap": {"mim", "cmim", "mim_cap", "sky130_fd_pr__cap_mim_m3_1"},
+                "bjt": {"bjt", "pnp", "npn", "pnp_v", "vpnp"},
+            }
+            if base_kind in self.devices and not self.devices[base_kind].get("model_aliases"):
+                if req_m in generic_kind_aliases.get(base_kind, set()):
+                    return base_kind, self.devices[base_kind]
+            raise ValueError(
+                f"UNMAPPED_PCELL_MODEL: requested model '{model}' (kind='{base_kind}') has no exact PCell mapping "
+                f"in PDK '{self.name}' (available cells: {sorted(str(s.get('virtuoso_cell', k)) for k, s in self.devices.items())}). "
+                "Refusing silent model substitution!"
+            )
+        if base_kind not in self.devices:
+            raise ValueError(f"UNKNOWN_DEVICE_KIND: kind '{base_kind}' not defined in PDK '{self.name}'")
+        return base_kind, self.devices[base_kind]
 
     def snap(self, val: float) -> float:
         """Snap a coordinate in um to the manufacturing grid."""
@@ -210,4 +271,5 @@ def load_pdk(path: str | Path) -> PDKProfile:
         reliability=data["reliability"],
         license_notice=str(data.get("license_notice", "")),
         source_path=str(p),
+        conductor_aliases={str(k): str(v) for k, v in data.get("conductor_aliases", {}).items()},
     )

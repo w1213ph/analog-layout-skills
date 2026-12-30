@@ -43,13 +43,24 @@ def main() -> int:
             gds_path=args.gds or None,
             preview_path=args.preview or None,
         )
-        if ok:
-            print(f"[ALS] Freshness OK: {args.check_freshness} matches current artifacts.")
-            return 0
-        print(f"[ALS] Freshness FAILED for {args.check_freshness}:")
-        for e in errs:
-            print(f"  - {e}")
-        return 1
+        if not ok:
+            print(f"[ALS] Freshness FAILED for {args.check_freshness}:")
+            for e in errs:
+                print(f"  - {e}")
+            return 1
+        rep_json = json.loads(Path(args.check_freshness).read_text(encoding="utf-8"))
+        rep_lvl = str(rep_json.get("verification_level", "FAIL"))
+        if args.require_tapeout_ready and rep_lvl != "TAPEOUT_READY":
+            print(f"[ALS][BLOCKED] Fresh report has level='{rep_lvl}' != TAPEOUT_READY.")
+            return 1
+        if args.require_physical_signoff and rep_lvl not in ("PHYSICAL_VERIFICATION_PASS", "TAPEOUT_READY"):
+            print(f"[ALS][BLOCKED] Fresh report has level='{rep_lvl}' < PHYSICAL_VERIFICATION_PASS.")
+            return 1
+        if args.strict and rep_lvl == "FAIL":
+            print("[ALS][BLOCKED] Fresh report has level='FAIL'.")
+            return 1
+        print(f"[ALS] Freshness OK ({rep_lvl}): {args.check_freshness} matches current artifacts.")
+        return 0
 
     pdk = load_pdk(args.pdk)
     cell = LayoutCell.load_json(args.layout)

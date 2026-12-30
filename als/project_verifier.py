@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .gds_diff import diff_gds_files, inspect_gds_integrity
 from .gds_writer import write_gds
-from .device_semantics import normalize_mos_params
+from .device_semantics import normalize_circuit, normalize_mos_params
 from .ir import LayoutCell
 from .pdk import load_pdk
 from .plan_checker import parse_cdl_subckt, verify_plan_against_cdl
@@ -55,6 +55,8 @@ def _classify_cdl_kind(prefix: str, model: str) -> str:
     m = model.lower()
     if prefix == "M":
         return "pmos" if m.startswith("p") else "nmos"
+    if prefix == "Q" or any(k in m for k in ("pnp", "npn", "bjt")):
+        return "bjt"
     if prefix == "C" or "mim" in m or "cap" in m:
         return "mim_cap"
     if prefix == "R" or "res" in m or m.startswith("rpp") or m.startswith("rnp"):
@@ -121,7 +123,13 @@ def _topo_key_cdl(
         else:
             p1, p2 = terms.get("P1", ""), terms.get("P2", "")
         return (kind, flavor, tuple(sorted((p1, p2))))
-    return (kind, flavor, tuple(sorted(terms.values())))
+    if kind == "bjt":
+        # STRICT ordered (E, B, C) terminal roles — NEVER sort across E/B/C!
+        e = terms.get("E", terms.get("P2", ""))
+        b = terms.get("B", terms.get("P1", ""))
+        c = terms.get("C", terms.get("P0", ""))
+        return (kind, flavor, (e, b, c))
+    return (kind, flavor, tuple(sorted(terms.items())))
 
 
 def _topo_key_ir(
@@ -145,7 +153,10 @@ def _topo_key_ir(
         return (kind, flavor, (t, bt) if strict_cap_pol else tuple(sorted((t, bt))))
     if kind == "resistor":
         return (kind, flavor, tuple(sorted((nets.get("PLUS", ""), nets.get("MINUS", "")))))
-    return (kind, flavor, tuple(sorted(nets.values())))
+    if kind == "bjt":
+        # STRICT ordered (E, B, C) terminal roles — swapping E and B MUST produce a distinct key!
+        return (kind, flavor, (nets.get("E", ""), nets.get("B", ""), nets.get("C", "")))
+    return (kind, flavor, tuple(sorted(nets.items())))
 
 
 def verify_project(
@@ -162,6 +173,8 @@ def verify_project(
     mode: str = "engineering",
     require_level: str = "internal",
     gds_mode: str = "flat",  # "flat" | "native_pcell"
+    branch_currents_mA: Optional[Dict[str, float]] = None,
+    current_source: str = "ESTIMATED",
 ) -> Dict[str, Any]:
     """Run unified end-to-end verification across CDL, Intent, Plan, Layout IR, GDS, and on-disk signoff reports."""
     if mode not in ("engineering", "precheck"):
@@ -187,8 +200,11 @@ def verify_project(
         if any("SHA-256 mismatch" in m for m in plan_res["gates"].get("P0_circuit", [])):
             stale_flags.append("STALE_PLAN_CDL_SHA")
 
-    # 2. Schematic <-> IR Port, Topology & Effective-Dimension Equivalence
+    # 2. Schematic <-> IR Port, Device Support, Topology & Effective-Dimension Equivalence
     circuit = parse_cdl_subckt(source_cdl, top_cell, x_mos_models=intent.get("x_mos", ()))
+    _, unsupported_cdl_errs = normalize_circuit(circuit, pdk)
+    for uerr in unsupported_cdl_errs:
+        errors.append(f"UNSUPPORTED_CDL_DEVICE: {uerr}")
     ir_ports = sorted({p.name for p in cell.pins})
     cdl_ports = sorted(circuit.ports)
     if ir_ports != cdl_ports:
@@ -245,6 +261,8 @@ def verify_project(
         elif k == "resistor" and w_um > 0 and l_um > 0:
             s_val = float(d.params.get("s", d.params.get("segments", 1.0)))
             g["squares"] += (l_um / w_um) * (s_val / max(m_val, 1e-6))
+        elif k == "bjt":
+            g["area_um2"] += float(d.params.get("area", 1.0)) * m_val
 
     ir_groups: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
         lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "squares": 0.0, "models": set()}
@@ -295,6 +313,8 @@ def verify_project(
             segs = float(dev.params.get("segments", 1.0))
             if wu > 0 and lu > 0:
                 g["squares"] += (lu * segs / wu) * m_val
+        elif k == "bjt":
+            g["area_um2"] += float(dev.params.get("area", 1.0)) * m_val
 
     # Strict Dummy Reconciliation: if CDL explicitly declares shorted dummies, IR dummy count & W_eff MUST match 1:1!
     dummy_mode = "explicit_cdl_dummies_reconciled" if dummy_cdl_count > 0 else "layout_only_dummies_lvs_filtered"
@@ -350,6 +370,11 @@ def verify_project(
             if cg["squares"] > 0 and abs(ig["squares"] - cg["squares"]) / cg["squares"] > 0.02:
                 errors.append(
                     f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR resistor squares={ig['squares']:.3f} != CDL squares={cg['squares']:.3f}"
+                )
+        elif kind == "bjt":
+            if cg["area_um2"] > 0 and abs(ig["area_um2"] - cg["area_um2"]) / cg["area_um2"] > 0.01:
+                errors.append(
+                    f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR BJT effective units/area={ig['area_um2']:.3f} != CDL {cg['area_um2']:.3f}"
                 )
 
     # 3. Constraint Completeness Lock (prevents clearing matching_groups / net_budgets / diff_pairs!)
@@ -439,6 +464,8 @@ def verify_project(
         evidence_base_dir=ext_path.parent if ext_path else None,
         postsim_requirements=intent.get("postsim_requirements"),
         expected_source_top_cell=top_cell,
+        branch_currents_mA=branch_currents_mA,
+        current_source=current_source,
     )
     g6_codes = {v.code for v in rep.gates["gate6_artifacts"].violations}
     if "STALE_EXTERNAL_SIGNOFF" in g6_codes or "MISSING_GDS_SIGNOFF_BINDING" in g6_codes:
@@ -470,9 +497,14 @@ def verify_project(
                     ref_gds, gds_path, top_cell=cell.name, mfg_grid_um=pdk.mfg_grid_um, freeze_layers=all_lyrs
                 )
                 if gds_equiv["status"] != "PASS":
-                    errors.append(
-                        f"GDS_IR_EQUIVALENCE_MISMATCH: delivered GDS differs from Layout IR on layers {gds_equiv['changed_layers']}"
-                    )
+                    if gds_equiv.get("text_violations"):
+                        errors.append(
+                            f"GDS_TEXT_LABEL_MISMATCH: delivered GDS TEXT labels differ from Layout IR ({gds_equiv['text_violations'][:4]})"
+                        )
+                    if gds_equiv.get("changed_layers"):
+                        errors.append(
+                            f"GDS_IR_EQUIVALENCE_MISMATCH: delivered GDS differs from Layout IR on layers {gds_equiv['changed_layers']}"
+                        )
         else:
             # Native PCell GDS cannot be compared polygon-for-polygon against Python flat preview; require real Foundry LVS PASS!
             lvs_ok = rep.external_signoff.get("Foundry LVS (Netgen / Calibre)") == "PASS"

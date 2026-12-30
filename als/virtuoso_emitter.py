@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .ir import DeviceInstance, LayoutCell
 from .pdk import PDKProfile
@@ -77,14 +77,16 @@ def _format_pcell_param(cdf_name: str, val: Any, ptype: str) -> str:
     return f'list("{cdf_name}" "string" "{val}")'
 
 
-def _device_to_pcell_call(dev: DeviceInstance, pdk: PDKProfile) -> str:
+def _device_to_pcell_meta(dev: DeviceInstance, pdk: PDKProfile) -> Tuple[str, str, str, str]:
+    """Return `(skill_inst_call, pdk_lib, pdk_cell, plist_expr)` using EXACT PDK model lookup (zero silent downgrade!)."""
     base_kind = dev.kind.replace("dummy_", "")
     if base_kind == "res":
         base_kind = "resistor"
     _validate_pcell_params(dev, base_kind)
-    dspec = pdk.devices.get(base_kind, {})
-    pdk_lib = dspec.get("virtuoso_lib", "TARGET_PDK_LIB")
-    pdk_cell = dspec.get("virtuoso_cell", base_kind)
+    req_model = str(dev.params.get("model") or "").strip()
+    _, dspec = pdk.resolve_device_pcell_spec(base_kind, model=req_model)
+    pdk_lib = str(dspec.get("virtuoso_lib", "TARGET_PDK_LIB"))
+    pdk_cell = str(dspec.get("virtuoso_cell", base_kind))
 
     # Default parameter map (overridden per-PDK via devices.<kind>.pcell_param_map in local PDK JSON!)
     default_maps: Dict[str, Dict[str, List[str]]] = {
@@ -96,17 +98,26 @@ def _device_to_pcell_call(dev: DeviceInstance, pdk: PDKProfile) -> str:
     pmap = dspec.get("pcell_param_map", default_maps.get(base_kind, {}))
     param_triples: List[str] = []
     for ir_key, spec in pmap.items():
-        if ir_key in dev.params:
+        val = dev.params.get(ir_key)
+        if ir_key == "seg_l_um" and val is None:
+            val = dev.params.get("l_um")
+        if val is not None:
             cdf_name, ptype = spec[0], spec[1]
-            param_triples.append(_format_pcell_param(cdf_name, dev.params[ir_key], ptype))
+            param_triples.append(_format_pcell_param(cdf_name, val, ptype))
     for extra_k, extra_spec in dspec.get("extra_pcell_params", {}).items():
         param_triples.append(_format_pcell_param(extra_k, extra_spec["value"], extra_spec.get("type", "string")))
 
     plist_expr = f"list({' '.join(param_triples)})" if param_triples else "nil"
-    return (
-        f'    als_pcell_inst(cv "{dev.name}" "{pdk_lib}" "{pdk_cell}" '
+    call_str = (
+        f'als_pcell_inst(cv "{dev.name}" "{pdk_lib}" "{pdk_cell}" '
         f'{dev.x0:.4f} {dev.y0:.4f} "{dev.orientation}" {plist_expr})'
     )
+    return call_str, pdk_lib, pdk_cell, plist_expr
+
+
+def _device_to_pcell_call(dev: DeviceInstance, pdk: PDKProfile) -> str:
+    call_str, _, _, _ = _device_to_pcell_meta(dev, pdk)
+    return f"    {call_str}"
 
 
 def emit_virtuoso_skill(
@@ -116,7 +127,7 @@ def emit_virtuoso_skill(
     lib_name: str = "ALS_DEMO_LIB",
     helper_load_path: str = "backends/virtuoso/analog_lay_lib.il",
     mode: str = "flat",  # "flat" | "pcell"
-    view_name: str = "layout_ai_v001",
+    view_name: Optional[str] = None,
     allow_overwrite_baseline: bool = False,
     strict_vias: bool = True,
 ) -> Path:
@@ -125,9 +136,9 @@ def emit_virtuoso_skill(
     mode="flat":
         Draws all geometry rectangles directly (ideal for open-source verification & geometry inspection).
     mode="pcell":
-        Instantiates native Foundry PDK PCells (via dbCreateParamInstByMasterName) for every device,
-        and emits SKILL geometry ONLY for metal interconnects, shields, guard-ring straps, native vias,
-        pins, and prBoundary (required for commercial foundry tapeouts such as SMIC / TSMC).
+        Instantiates native Foundry PDK PCells (via dbCreateParamInstByMasterName) with exact model lookup,
+        emits SKILL geometry for shared wells (`role="well"`), metal interconnects, shields, guard-ring straps,
+        native vias, pins, and prBoundary, and verifies live OA master/CDF/transformed-pin/terminal landing.
     """
     if mode not in ("flat", "pcell"):
         raise ValueError(f"Unsupported Virtuoso emit mode '{mode}' (expected 'flat' or 'pcell')")
@@ -155,29 +166,34 @@ def emit_virtuoso_skill(
     lines.append("")
 
     lines.append(f"procedure(build_{cell.name}()")
-    lines.append("  let((cv inst)")
-    ow_flag = "t" if allow_overwrite_baseline else "nil"
-    lines.append(f'    cv = als_open_cell("{lib_name}" "{cell.name}" "{view_name}" {ow_flag})')
+    lines.append("  let((cv inst instTbl)")
+    lines.append('    instTbl = makeTable("alsInstTbl" nil)')
+    if not view_name or view_name == "auto":
+        lines.append(f'    cv = als_open_candidate_cell("{lib_name}" "{cell.name}" "layout_ai_v")')
+    else:
+        ow_flag = "t" if allow_overwrite_baseline else "nil"
+        lines.append(f'    cv = als_open_cell("{lib_name}" "{cell.name}" "{view_name}" {ow_flag})')
     lines.append("")
 
     if mode == "pcell":
-        lines.append("    ;; 1. Native Foundry PDK PCell device instances + deep OA bbox/terminal-shape readback verification")
+        lines.append("    ;; 1. Native Foundry PDK PCell device instances + deep OA master/CDF/bbox/pin-shape readback verification")
         for dev in cell.devices:
-            pcall = _device_to_pcell_call(dev, pdk).strip()
+            pcall, pdk_lib, pdk_cell, plist_expr = _device_to_pcell_meta(dev, pdk)
             exp_w = max(0.01, dev.x1 - dev.x0)
             exp_h = max(0.01, dev.y1 - dev.y0)
-            term_names = [t for t in ("S", "D", "G", "TOP", "BOT", "PLUS", "MINUS") if t in dev.terminals]
+            term_names = [t for t in ("S", "D", "G", "TOP", "BOT", "PLUS", "MINUS", "E", "B", "C") if t in dev.terminals]
             tlist_expr = ("list(" + " ".join(f'"{t}"' for t in term_names) + ")") if term_names else "nil"
             lines.append(f"    inst = {pcall}")
+            lines.append(f'    instTbl["{dev.name}"] = inst')
             lines.append(
-                f'    als_verify_pcell_readback(inst "{dev.name}" {exp_w:.4f} {exp_h:.4f} {tlist_expr} 0.25 0.10 t)'
+                f'    als_verify_pcell_readback(inst "{dev.name}" {exp_w:.4f} {exp_h:.4f} {tlist_expr} 0.25 0.10 t "{pdk_lib}" "{pdk_cell}" {plist_expr})'
             )
         lines.append("")
-        lines.append("    ;; 2. Interconnect, power rails, shields, guard-ring straps & prBoundary")
+        lines.append("    ;; 2. Shared wells (NW/DNW), interconnect, power rails, shields, guard-ring straps & prBoundary")
         for r in cell.rects:
             if r.layer == "PRB":
                 lines.append(f"    als_pr_boundary(cv {r.x0:.4f} {r.y0:.4f} {r.x1:.4f} {r.y1:.4f})")
-            elif r.role not in ("device", "device_pad", "mim"):
+            elif r.role == "well" or (r.layer in ("NW", "DNW") and r.role not in ("device_pad", "mim")) or r.role not in ("device", "device_pad", "mim"):
                 lines.append(
                     f'    als_rect(cv "{r.layer}" {r.x0:.4f} {r.y0:.4f} {r.x1:.4f} {r.y1:.4f} "{r.net}")'
                 )
@@ -188,6 +204,23 @@ def emit_virtuoso_skill(
             if va.role != "device":
                 lines.append(
                     f'    als_via_array(cv "{va.via_type}" {va.cx:.4f} {va.cy:.4f} {va.rows} {va.cols} "{va.net}" {sv_flag})'
+                )
+        lines.append("")
+        lines.append("    ;; 3b. Live OA terminal-landing & net-connectivity verification on transformed PCell pin shapes")
+        for dev in cell.devices:
+            if dev.is_dummy:
+                continue
+            tlyrs = dev.params.get("terminal_layers", {}) if isinstance(dev.params.get("terminal_layers"), dict) else {}
+            is_mos = dev.kind.replace("dummy_", "") in ("nmos", "pmos", "rf_nmos", "rf_pmos", "dnw_nmos")
+            for tname in dev.terminals:
+                if tname == "B" and is_mos:
+                    continue
+                tnet = dev.nets.get(tname, "")
+                if not tnet:
+                    continue
+                tlyr = str(tlyrs.get(tname, "M6" if (dev.kind == "mim_cap" and tname == "PLUS") else ("M5" if (dev.kind == "mim_cap" and tname == "MINUS") else "M1")))
+                lines.append(
+                    f'    als_verify_terminal_landing(cv instTbl["{dev.name}"] "{dev.name}" "{tname}" "{tlyr}" "{tnet}" 0.02 t)'
                 )
     else:
         lines.append("    ;; 1. Flat geometry rectangles")

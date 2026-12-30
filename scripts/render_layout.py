@@ -28,9 +28,13 @@ def main() -> int:
 
     pdk = load_pdk(args.pdk)
     cell = LayoutCell.load_json(args.layout)
-    report = verify_layout(cell, pdk, visual_preview_path=args.out) if args.overlay_diagnostics else None
+    # Verify layout BEFORE rendering (never pass the not-yet-created output preview path as Gate 6 input!)
+    report = verify_layout(cell, pdk) if args.overlay_diagnostics else None
     rendered = render_layout(cell, pdk, args.out, report=report, overlay_diagnostics=args.overlay_diagnostics, dpi=args.dpi)
-    print(f"[ALS] Rendered layout preview to: {rendered}")
+    if report is not None:
+        print(f"[ALS] Rendered layout preview to: {rendered} (verification={report.verification_level})")
+    else:
+        print(f"[ALS] Rendered layout preview to: {rendered}")
     return 0
 
 

@@ -104,7 +104,7 @@ def _via_layer_pair(pdk: PDKProfile, via_type: str) -> Optional[Tuple[str, str]]
     t = str(vspec.get("top_layer") or "")
     if not b or not t:
         return None
-    return b, t
+    return pdk.canonical_conductor_layer(b), pdk.canonical_conductor_layer(t)
 
 
 def _via_cut_bbox(pdk: PDKProfile, va: ViaArray) -> Tuple[float, float, float, float]:
@@ -117,14 +117,14 @@ def _via_cut_bbox(pdk: PDKProfile, va: ViaArray) -> Tuple[float, float, float, f
 
 
 def _terminal_physical_layer(dev: DeviceInstance, tname: str, pdk: PDKProfile) -> str:
-    """Return the REAL physical metal layer where this device terminal must be contacted."""
+    """Return the REAL canonical physical metal layer where this device terminal must be contacted."""
     explicit = dev.params.get("terminal_layers")
     if isinstance(explicit, dict) and tname in explicit:
-        return str(explicit[tname])
+        return pdk.canonical_conductor_layer(str(explicit[tname]))
     if dev.kind == "mim_cap":
-        return "M6" if tname == "PLUS" else "M5"
+        return pdk.canonical_conductor_layer("M6" if tname == "PLUS" else "M5")
     # MOS, Resistor, BJT terminals are contacted on M1 (via LICON / MCON inside primitive)
-    return "M1"
+    return pdk.canonical_conductor_layer("M1")
 
 
 def audit_physical_equivalence(
@@ -151,15 +151,15 @@ def audit_physical_equivalence(
         if r.layer in _METAL_ONLY and r.role != "boundary":
             idx = len(metal_rects)
             metal_rects.append((idx, r))
-            by_layer[r.layer].append(idx)
+            by_layer[pdk.canonical_conductor_layer(r.layer)].append(idx)
 
-    # Also add Pin rectangles as geometric nodes on their pin layer
+    # Also add Pin rectangles as geometric nodes on their canonical physical pin layer
     pin_node_offset = len(metal_rects)
     pin_entries: List[Tuple[int, Pin]] = []
     for p in cell.pins:
         idx = pin_node_offset + len(pin_entries)
         pin_entries.append((idx, p))
-        by_layer[p.layer].append(idx)
+        by_layer[pdk.canonical_conductor_layer(p.layer)].append(idx)
 
     total_nodes = pin_node_offset + len(pin_entries)
     uf = _UF(max(1, total_nodes))
@@ -224,13 +224,15 @@ def audit_physical_equivalence(
         pin_comp_by_net[pin.name].add(root)
 
     # 2b. Active DeviceInstance Terminals (traced directly on real physical terminal layer!)
+    # Note: NEVER skip 'B' on BJT (that is the Base terminal!); only skip Bulk ('B') on MOS!
     unconnected_terminals = 0
     for dev in cell.devices:
         if dev.is_dummy:
             continue
+        is_mos_dev = dev.kind.replace("dummy_", "") in ("nmos", "pmos", "rf_nmos", "rf_pmos", "dnw_nmos", "mos")
         for tname, tbbox in dev.terminals.items():
-            if tname == "B":
-                continue  # bulk audited separately via well/substrate tap connectivity
+            if tname == "B" and is_mos_dev:
+                continue  # MOS bulk audited separately via well/substrate tap connectivity
             exp_net = dev.nets.get(tname, "")
             if not exp_net:
                 continue
@@ -391,11 +393,24 @@ def audit_physical_equivalence(
     active_cdl = [d for d in circuit.devices if not _is_shorted_dummy(d, _device_flavor(d))]
     active_lay = [d for d in cell.devices if not d.is_dummy]
 
-    # 3a. BJT exact per-instance count + E/B/C net check + 1:N center check!
+    # 3a. BJT exact per-instance count + E/B/C net check + substrate collector check + 1:N center check!
     sch_bjt = [d for d in active_cdl if _device_flavor(d) == "bjt"]
     lay_bjt = [d for d in active_lay if d.kind == "bjt"]
     bjt_counts_by_member: Dict[str, int] = Counter(d.member or d.name for d in lay_bjt)
+    bjt_sub_required = bool(pdk.devices.get("bjt", {}).get("collector_must_be_substrate", False))
     for qb in sch_bjt:
+        if bjt_sub_required and ground_nets and qb.terminals.get("C") not in set(ground_nets):
+            violations.append(
+                PhysicalAuditViolation(
+                    code="BJT_UNSUPPORTED_COLLECTOR_CONNECTION",
+                    severity="CRITICAL",
+                    net=qb.terminals.get("C", ""),
+                    message=(
+                        f"BJT '{qb.inst_path}' ({qb.model}) collector C='{qb.terminals.get('C')}' is not tied to substrate "
+                        f"{list(ground_nets)}, which is unsupported for vertical substrate PNP in PDK '{pdk.name}'."
+                    ),
+                )
+            )
         exp_m = max(1, int(round(qb.params.get("m", qb.params.get("area", 1.0)))))
         got_m = bjt_counts_by_member.get(qb.inst_path, 0)
         if got_m != exp_m:
@@ -546,15 +561,54 @@ def audit_physical_equivalence(
                         message=f"MOS unit {u.name} L={ul:.3f}um != schematic L={sch_l:.3f}um.",
                     )
                 )
+            # Direct CDL <-> Layout MOS terminal net check (catches schematic gate/drain/source/bulk edits!)
+            sch_g = mb.terminals.get("G", "")
+            sch_b = mb.terminals.get("B", "")
+            sch_ds = tuple(sorted([mb.terminals.get("D", ""), mb.terminals.get("S", "")]))
+            lay_g = u.nets.get("G", "")
+            lay_b = u.nets.get("B", "")
+            lay_ds = tuple(sorted([u.nets.get("D", ""), u.nets.get("S", "")]))
+            if sch_g and lay_g != sch_g:
+                violations.append(
+                    PhysicalAuditViolation(
+                        code="MOS_TERMINAL_NET_MISMATCH",
+                        severity="CRITICAL",
+                        net=sch_g,
+                        message=f"MOS unit {u.name} ({mb.inst_path}) gate '{lay_g}' != schematic CDL gate '{sch_g}'.",
+                    )
+                )
+            if sch_ds[0] and lay_ds != sch_ds:
+                violations.append(
+                    PhysicalAuditViolation(
+                        code="MOS_TERMINAL_NET_MISMATCH",
+                        severity="CRITICAL",
+                        net=sch_ds[0],
+                        message=f"MOS unit {u.name} ({mb.inst_path}) S/D nets {lay_ds} != schematic CDL S/D {sch_ds}.",
+                    )
+                )
+            if sch_b and lay_b and lay_b != sch_b:
+                violations.append(
+                    PhysicalAuditViolation(
+                        code="MOS_TERMINAL_NET_MISMATCH",
+                        severity="CRITICAL",
+                        net=sch_b,
+                        message=f"MOS unit {u.name} ({mb.inst_path}) bulk '{lay_b}' != schematic CDL bulk '{sch_b}'.",
+                    )
+                )
 
     # ------------------------------------------------------------------
-    # 4. Post-Emission Geometric DRC (Min Width & Different-Net Spacing on M1..M6)
+    # 4. Post-Emission Geometric DRC (Min Width & Different-Net Spacing on canonical metal layers!)
     # ------------------------------------------------------------------
     drc_spacing_errs = 0
     drc_width_errs = 0
     if check_drc_spacing:
-        # Build component-id map so different-net check uses TRUE geometric component OR different net labels
-        for lyr in ("M1", "M2", "M3", "M4", "M5", "M6"):
+        checked_lyrs: List[str] = []
+        for raw_l in ("LI1", "M1", "M2", "M3", "M4", "M5", "M6"):
+            if raw_l in pdk.layers:
+                cl = pdk.canonical_conductor_layer(raw_l)
+                if cl not in checked_lyrs:
+                    checked_lyrs.append(cl)
+        for lyr in checked_lyrs:
             min_w = pdk.min_width(lyr)
             lyr_nodes = [nid for nid in by_layer.get(lyr, []) if nid < pin_node_offset]
             ordered = sorted(lyr_nodes, key=lambda i: metal_rects[i][1].x0)
@@ -573,12 +627,12 @@ def audit_physical_equivalence(
                             bbox=[ra.x0, ra.y0, ra.x1, ra.y1],
                         )
                     )
-                # Only check non-device routed/power/shield shapes against other nets for spacing
-                if ra.role == "device":
-                    continue
                 for j in range(i + 1, len(ordered)):
                     v = ordered[j]
                     rb = metal_rects[v][1]
+                    # Skip internal device-to-device primitive spacing, but ALWAYS check route/power/shield against device!
+                    if ra.role == "device" and rb.role == "device":
+                        continue
                     req_sp = pdk.layer_spacing(lyr, min(ra.width, ra.height), min(rb.width, rb.height))
                     if rb.x0 > ra.x1 + req_sp + 0.02:
                         break

@@ -143,6 +143,16 @@ class TestRedTeamRound3AndFuzz(unittest.TestCase):
                 "corners": ["TT", "FF", "SS", "FS", "SF"],
                 "temperatures": [-40, 27, 125],
                 "mc_samples": 200,
+                "mc_failed_samples": 0,
+                "mc_non_converged": 0,
+                "extracted_netlist_sha256": hashlib.sha256(b"R1 n1 n2 1.2\nC1 n1 0 0.4f\n").hexdigest(),
+                "corner_results": {
+                    "TT": {"dc_gain_db": 59.8, "phase_margin_deg": 64.5, "status": "PASS"},
+                    "FF": {"dc_gain_db": 59.1, "phase_margin_deg": 63.9, "status": "PASS"},
+                    "SS": {"dc_gain_db": 60.2, "phase_margin_deg": 64.1, "status": "PASS"},
+                    "FS": {"dc_gain_db": 59.4, "phase_margin_deg": 64.0, "status": "PASS"},
+                    "SF": {"dc_gain_db": 59.5, "phase_margin_deg": 63.8, "status": "PASS"},
+                },
                 "metrics": [
                     {"metric": "dc_gain_db", "pre": 60.0, "post": 59.5, "status": "PASS"},
                     {"metric": "phase_margin_deg", "pre": 65.0, "post": 63.8, "status": "PASS"},

@@ -38,6 +38,8 @@ _XY = 0x1003
 _ENDEL = 0x1100
 _SNAME = 0x1206
 _COLROW = 0x1302
+_TEXTTYPE = 0x1602
+_STRING = 0x1906
 _STRANS = 0x1A01
 _MAG = 0x1B05
 _ANGLE = 0x1C05
@@ -75,6 +77,7 @@ def _read_gds_structures(path: str | Path) -> Dict[str, Any]:
     elem_endextn = 0
     elem_xy: List[Tuple[int, int]] = []
     elem_sname = ""
+    elem_str = ""
     elem_strans = 0
     elem_mag = 1.0
     elem_angle = 0.0
@@ -98,7 +101,7 @@ def _read_gds_structures(path: str | Path) -> Dict[str, Any]:
             dbu_m = _gds_real8(payload[8:16])
             dbu_um = round(dbu_m * 1e6, 12)
         elif rtype == _BGNSTR:
-            cur_cell = {"name": "", "polys": defaultdict(list), "refs": []}
+            cur_cell = {"name": "", "polys": defaultdict(list), "texts": defaultdict(list), "refs": []}
         elif rtype == _STRNAME and cur_cell is not None:
             cur_cell["name"] = payload.rstrip(b"\x00").decode("ascii", errors="replace")
             cells[cur_cell["name"]] = cur_cell
@@ -114,11 +117,13 @@ def _read_gds_structures(path: str | Path) -> Dict[str, Any]:
                 _TEXT: "TEXT",
             }[rtype]
             elem_layer, elem_dtype, elem_width, elem_pathtype, elem_bgnextn, elem_endextn = 0, 0, 0, 0, 0, 0
-            elem_xy, elem_sname, elem_strans, elem_mag, elem_angle, elem_colrow = [], "", 0, 1.0, 0.0, (1, 1)
+            elem_xy, elem_sname, elem_str, elem_strans, elem_mag, elem_angle, elem_colrow = [], "", "", 0, 1.0, 0.0, (1, 1)
         elif rtype == _LAYER and len(payload) == 2:
             elem_layer = struct.unpack(">h", payload)[0]
-        elif rtype in (_DATATYPE, _BOXTYPE) and len(payload) == 2:
+        elif rtype in (_DATATYPE, _BOXTYPE, _TEXTTYPE) and len(payload) == 2:
             elem_dtype = struct.unpack(">h", payload)[0]
+        elif rtype == _STRING:
+            elem_str = payload.rstrip(b"\x00").decode("ascii", errors="replace")
         elif rtype == _WIDTH and len(payload) == 4:
             elem_width = struct.unpack(">i", payload)[0]
         elif rtype == _PATHTYPE and len(payload) == 2:
@@ -152,6 +157,10 @@ def _read_gds_structures(path: str | Path) -> Dict[str, Any]:
                         "bgnextn": elem_bgnextn,
                         "endextn": elem_endextn,
                     }
+                )
+            elif elem_kind == "TEXT" and elem_xy:
+                cur_cell["texts"][f"{elem_layer}/{elem_dtype}"].append(
+                    {"text": elem_str, "x": elem_xy[0][0], "y": elem_xy[0][1]}
                 )
             elif elem_kind in ("SREF", "AREF") and elem_sname and elem_xy:
                 if abs(elem_mag - 1.0) > 1e-6:
@@ -203,6 +212,28 @@ def _compose_orient(outer: str, inner: str) -> str:
 def _transform_pts(pts: Sequence[Tuple[int, int]], dx: int, dy: int, orient: str) -> Tuple[Tuple[int, int], ...]:
     a, b, c, d = _ORIENT_MAT.get(orient, (1, 0, 0, 1))
     return tuple((a * x + b * y + dx, c * x + d * y + dy) for x, y in pts)
+
+
+def _flatten_cell_texts(cells: Dict[str, Any], top_name: str) -> Counter:
+    """Flatten all GDS TEXT labels (layer/texttype, text, x, y) through hierarchy transforms."""
+    if top_name not in cells:
+        raise ValueError(f"Top cell '{top_name}' not found in GDS (available: {sorted(cells.keys())})")
+    out: Counter = Counter()
+
+    def _walk(cname: str, dx: int, dy: int, orient: str, depth: int) -> None:
+        if depth > 64 or cname not in cells:
+            return
+        c = cells[cname]
+        for lyr, tlist in c.get("texts", {}).items():
+            for t in tlist:
+                tx, ty = _transform_pts([(t["x"], t["y"])], dx, dy, orient)[0]
+                out[(lyr, t["text"], tx, ty)] += 1
+        for ref in c["refs"]:
+            rx, ry = _transform_pts([(ref["x"], ref["y"])], dx, dy, orient)[0]
+            _walk(ref["sname"], rx, ry, _compose_orient(orient, ref["orient"]), depth + 1)
+
+    _walk(top_name, 0, 0, "R0", 0)
+    return out
 
 
 def _flatten_cell_polys(cells: Dict[str, Any], top_name: str) -> Dict[str, List[Dict[str, Any]]]:
@@ -390,6 +421,8 @@ def diff_gds_files(
 
     old_flat = _flatten_cell_polys(old_data["cells"], old_top_cell or top_cell)
     new_flat = _flatten_cell_polys(new_data["cells"], top_cell)
+    old_texts = _flatten_cell_texts(old_data["cells"], old_top_cell or top_cell)
+    new_texts = _flatten_cell_texts(new_data["cells"], top_cell)
     all_layers = sorted(set(old_flat.keys()) | set(new_flat.keys()))
     wins = _parse_windows(allow_windows, dbu_um)
 
@@ -478,16 +511,40 @@ def diff_gds_files(
         if klayout_xor is not None:
             layer_stats[lyr]["klayout_xor_area_um2"] = round(klayout_xor[lyr]["xor_area_dbu2"] * scale_a, 4)
 
-    ok = not (frozen_violations or window_violations or extra_offgrid_total)
+    added_texts = [
+        {"layer": lyr, "text": txt, "x_um": round(tx * dbu_um, 4), "y_um": round(ty * dbu_um, 4), "x_dbu": tx, "y_dbu": ty}
+        for (lyr, txt, tx, ty) in (new_texts - old_texts).elements()
+    ]
+    removed_texts = [
+        {"layer": lyr, "text": txt, "x_um": round(tx * dbu_um, 4), "y_um": round(ty * dbu_um, 4), "x_dbu": tx, "y_dbu": ty}
+        for (lyr, txt, tx, ty) in (old_texts - new_texts).elements()
+    ]
+    text_violations: List[Dict[str, Any]] = []
+    if (added_texts or removed_texts) and (freeze_set or wins is not None):
+        for kind_tag, tlist in (("ADDED_OR_RENAMED_TEXT", added_texts), ("REMOVED_OR_RENAMED_TEXT", removed_texts)):
+            for t_item in tlist:
+                t_lyr = t_item["layer"]
+                t_pt_bb = (t_item["x_dbu"], t_item["y_dbu"], t_item["x_dbu"], t_item["y_dbu"])
+                viol = (t_lyr in freeze_set) or (
+                    wins is not None
+                    and (t_lyr not in wins or (wins[t_lyr] is not None and not _bbox_inside_any(t_pt_bb, wins[t_lyr])))  # type: ignore[arg-type]
+                )
+                if viol:
+                    text_violations.append({"kind": kind_tag, "layer": t_lyr, "text": t_item["text"], "x_um": t_item["x_um"], "y_um": t_item["y_um"]})
+
+    ok = not (frozen_violations or window_violations or extra_offgrid_total or text_violations)
     new_total_offgrid = sum(int(st["new_offgrid"]) for st in layer_stats.values())
     report: Dict[str, Any] = {
         "status": "PASS" if ok else "FAIL",
-        "scope": "GDS_MASK_DIFF_ONLY",
+        "scope": "GDS_MASK_AND_TEXT_DIFF",
         "engine": "klayout_boolean_xor" if klayout_xor is not None else "pure_python_exact_elements",
         "old_file": old_data["file"],
         "old_sha256": old_data["sha256"],
         "new_file": new_data["file"],
         "new_sha256": new_data["sha256"],
+        "added_texts": [{"layer": t["layer"], "text": t["text"], "x_um": t["x_um"], "y_um": t["y_um"]} for t in added_texts],
+        "removed_texts": [{"layer": t["layer"], "text": t["text"], "x_um": t["x_um"], "y_um": t["y_um"]} for t in removed_texts],
+        "text_violations": text_violations,
         "dbu_um": dbu_um,
         "mfg_grid_um": mfg_grid_um,
         "changed_layers": changed_layers,

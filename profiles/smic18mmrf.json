@@ -5,6 +5,9 @@
   "mfg_grid_um": 0.001,
   "gds_unit_m": 1e-6,
   "gds_dbu_m": 1e-9,
+  "conductor_aliases": {
+    "LI1": "M1"
+  },
   "external_signoff_decks": {
     "pdk_lib_path": "${SMIC18MMRF_PDK_DIR}/smic18mmrf",
     "calibre_drc": "${SMIC18MMRF_CALIBRE_DRC}",
@@ -54,6 +57,7 @@
     "nmos": {
       "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "n18_ckt",
+      "model_aliases": ["n18_ckt", "n18", "nmos", "nfet", "nmos_std"],
       "w_is_total_width": true,
       "min_l_um": 0.18,
       "min_fw_um": 0.42,
@@ -77,6 +81,7 @@
     "pmos": {
       "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "p18_ckt",
+      "model_aliases": ["p18_ckt", "p18", "pmos", "pfet", "pmos_std"],
       "w_is_total_width": true,
       "min_l_um": 0.18,
       "min_fw_um": 0.42,
@@ -100,6 +105,7 @@
     "dnw_nmos": {
       "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "n18_dnw_ckt",
+      "model_aliases": ["n18_dnw_ckt", "dnw_nmos"],
       "min_l_um": 0.18,
       "min_fw_um": 0.42,
       "pcell_param_map": {
@@ -114,6 +120,7 @@
     "rf_nmos": {
       "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "n18_ckt_rf",
+      "model_aliases": ["n18_ckt_rf", "rf_nmos"],
       "min_l_um": 0.18,
       "min_fw_um": 1.00,
       "pcell_param_map": {
@@ -128,6 +135,7 @@
     "rf_pmos": {
       "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "p18_ckt_rf",
+      "model_aliases": ["p18_ckt_rf", "rf_pmos"],
       "min_l_um": 0.18,
       "min_fw_um": 1.00,
       "pcell_param_map": {
@@ -142,6 +150,7 @@
     "resistor": {
       "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "rpposab_ckt",
+      "model_aliases": ["rpposab_ckt", "rpposab", "rpoly", "res", "resistor"],
       "terminal_layers": { "PLUS": "M1", "MINUS": "M1" },
       "r_sheet_ohm_sq": 316.9,
       "min_w_um": 0.50,
@@ -161,6 +170,7 @@
     "high_r_resistor": {
       "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "rhrpo_ckt",
+      "model_aliases": ["rhrpo_ckt", "rhrpo"],
       "r_sheet_ohm_sq": 1050.0,
       "min_w_um": 0.50,
       "max_seg_l_um": 100.0,
@@ -179,6 +189,7 @@
     "mim_cap": {
       "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "mim2_ckt",
+      "model_aliases": ["mim2_ckt", "mim2", "cmim", "mim", "mim_cap"],
       "bottom_metal": "M5",
       "top_metal": "M6",
       "bottom_plate_layer": "M5",
@@ -197,6 +208,7 @@
       "virtuoso_lib": "smic18mmrf",
       "virtuoso_cell": "pnp18",
       "model_aliases": ["pnp18", "pnp18a4", "pnp18a25", "pnp18a100", "pnp18_mis_ckt", "pnp18a4_mis_ckt", "pnp18_W2L2", "pnp18_W5L5", "pnp18_W10L10", "pnp_v"],
+      "collector_must_be_substrate": true,
       "lvs_area_model_map": { "4": "pnp18a4", "25": "pnp18a25", "100": "pnp18a100" },
       "terminal_layers": { "E": "M1", "B": "M1", "C": "M1" },
       "default_unit_w_um": 7.2,

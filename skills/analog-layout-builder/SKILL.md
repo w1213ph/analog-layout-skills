@@ -19,10 +19,10 @@ from als.primitives import (
     place_binary_cap_array,        # 二进制可编程 MIM 阵 + 固定工作边单元 + 外围短接 Dummy + FillKeepout
     place_double_guard_ring,       # 可复用双保护环 + 可选 DNW 隔离
     place_guard_ring,
-    place_mim_over_active,
-    place_resistor_array_with_dummies,
+    place_mim_array,               # 支持 over_active=True（取决于目标工艺是否允许叠层）
+    place_resistor_array,          # 支持 add_side_dummies=True
 )
-from als.router import add_wire_h, add_wire_v, add_power_rail, add_shielded_bus, connect_taps_to_h_trunk
+from als.router import add_wire_h, add_wire_v, add_power_rail, add_shielded_trunk_h, add_shielded_trunk_v, connect_taps_to_h_trunk
 ```
 
 ## 必须遵守的构建纪律

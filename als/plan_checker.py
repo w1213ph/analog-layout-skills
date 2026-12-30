@@ -53,10 +53,12 @@ def parse_si_value(token: str) -> float:
 @dataclass
 class FlattenedDevice:
     inst_path: str
-    prefix: str  # M | X | R | C | Q | D
+    prefix: str  # M | X | R | C | Q | D | L ...
     model: str
     terminals: Dict[str, str]
     params: Dict[str, float] = field(default_factory=dict)
+    unparsed_params: Dict[str, str] = field(default_factory=dict)
+    source_line: str = ""
 
 
 @dataclass
@@ -130,26 +132,27 @@ def parse_cdl_subckt(cdl_path: str | Path, top_cell: str, x_mos_models: Sequence
             pos_toks = [t for t in toks[1:] if "=" not in t]
             kv_toks = [t for t in toks[1:] if "=" in t]
             params: Dict[str, float] = {}
+            unparsed_params: Dict[str, str] = {}
             for kv in kv_toks:
                 k, _, v = kv.partition("=")
                 try:
                     params[k.lower()] = parse_si_value(v)
                 except ValueError:
-                    pass
+                    unparsed_params[k.lower()] = v
 
             if pfx == "M" and len(pos_toks) >= 5:
                 d, g, s, b, model = pos_toks[0], pos_toks[1], pos_toks[2], pos_toks[3], pos_toks[4]
                 flat_devs.append(
-                    FlattenedDevice(full_name, "M", model, {"D": _resolve(d), "G": _resolve(g), "S": _resolve(s), "B": _resolve(b)}, params)
+                    FlattenedDevice(full_name, "M", model, {"D": _resolve(d), "G": _resolve(g), "S": _resolve(s), "B": _resolve(b)}, params, unparsed_params, stmt)
                 )
             elif pfx in ("R", "C", "D") and len(pos_toks) >= 2:
                 n1, n2 = pos_toks[0], pos_toks[1]
                 model = pos_toks[2] if len(pos_toks) >= 3 else pfx
                 terms = {"PLUS": _resolve(n1), "MINUS": _resolve(n2)}
-                flat_devs.append(FlattenedDevice(full_name, pfx, model, terms, params))
+                flat_devs.append(FlattenedDevice(full_name, pfx, model, terms, params, unparsed_params, stmt))
             elif pfx == "Q" and len(pos_toks) >= 4:
                 c, b, e, model = pos_toks[0], pos_toks[1], pos_toks[2], pos_toks[3]
-                flat_devs.append(FlattenedDevice(full_name, "Q", model, {"C": _resolve(c), "B": _resolve(b), "E": _resolve(e)}, params))
+                flat_devs.append(FlattenedDevice(full_name, "Q", model, {"C": _resolve(c), "B": _resolve(b), "E": _resolve(e)}, params, unparsed_params, stmt))
             elif pfx == "X" and len(pos_toks) >= 2:
                 model = pos_toks[-1]
                 conns = pos_toks[:-1]
@@ -161,25 +164,31 @@ def parse_cdl_subckt(cdl_path: str | Path, top_cell: str, x_mos_models: Sequence
                     _flatten(model, full_name, child_map, stack | {cell_name})
                 elif (model in x_mos_set or "mos" in model.lower() or "n18" in model.lower() or "p18" in model.lower() or "n33" in model.lower() or "p33" in model.lower()) and len(conns) == 4:
                     flat_devs.append(
-                        FlattenedDevice(full_name, "M", model, {"D": _resolve(conns[0]), "G": _resolve(conns[1]), "S": _resolve(conns[2]), "B": _resolve(conns[3])}, params)
+                        FlattenedDevice(full_name, "M", model, {"D": _resolve(conns[0]), "G": _resolve(conns[1]), "S": _resolve(conns[2]), "B": _resolve(conns[3])}, params, unparsed_params, stmt)
                     )
                 elif any(k in model.lower() for k in ("rpposab", "rhrpo", "rpoly", "res", "rpp", "rnp", "rnd", "rpd")) and len(conns) in (2, 3):
                     r_terms = {"PLUS": _resolve(conns[0]), "MINUS": _resolve(conns[1])}
                     if len(conns) == 3:
                         r_terms["B"] = _resolve(conns[2])
-                    flat_devs.append(FlattenedDevice(full_name, "R", model, r_terms, params))
+                    flat_devs.append(FlattenedDevice(full_name, "R", model, r_terms, params, unparsed_params, stmt))
                 elif any(k in model.lower() for k in ("mim", "mom", "cmim", "cap")) and len(conns) in (2, 3):
                     c_terms = {"PLUS": _resolve(conns[0]), "MINUS": _resolve(conns[1])}
                     if len(conns) == 3:
                         c_terms["B"] = _resolve(conns[2])
-                    flat_devs.append(FlattenedDevice(full_name, "C", model, c_terms, params))
+                    flat_devs.append(FlattenedDevice(full_name, "C", model, c_terms, params, unparsed_params, stmt))
                 elif any(k in model.lower() for k in ("pnp", "npn", "bjt")) and len(conns) == 3:
                     flat_devs.append(
-                        FlattenedDevice(full_name, "Q", model, {"C": _resolve(conns[0]), "B": _resolve(conns[1]), "E": _resolve(conns[2])}, params)
+                        FlattenedDevice(full_name, "Q", model, {"C": _resolve(conns[0]), "B": _resolve(conns[1]), "E": _resolve(conns[2])}, params, unparsed_params, stmt)
                     )
                 else:
                     terms = {f"P{i}": _resolve(cn) for i, cn in enumerate(conns)}
-                    flat_devs.append(FlattenedDevice(full_name, "X", model, terms, params))
+                    flat_devs.append(FlattenedDevice(full_name, "X", model, terms, params, unparsed_params, stmt))
+            elif not inst.startswith("."):
+                # Strict accounting: NEVER silently drop unrecognized SPICE/CDL element statements (e.g. L inductor, I/V source, etc.)!
+                model = pos_toks[-1] if len(pos_toks) >= 3 else pfx
+                conns = pos_toks[:-1] if len(pos_toks) >= 3 else pos_toks
+                terms = {f"P{i}": _resolve(cn) for i, cn in enumerate(conns)}
+                flat_devs.append(FlattenedDevice(full_name, pfx, model, terms, params, unparsed_params, stmt))
 
     top_ports = list(subckts[top_cell][0])
     _flatten(top_cell, "", {pt: pt for pt in top_ports}, set())

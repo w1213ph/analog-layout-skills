@@ -152,7 +152,8 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
         n_dum_per_row = 2 if blk.requires_dummies else 0
 
         # Exact row-count contract matching auto_synthesizer.py so materialized MOS rows NEVER overflow their planned bbox!
-        is_2d_quad = (blk.block_type == "diff_pair" and blk.matching_policy == "2D_COMMON_CENTROID" and n_active >= 8 and n_active % 2 == 0)
+        # Enable 2D Common-Centroid Quad (AB/BA for n=4, ABBA/BAAB for n>=8) for ALL matched even-unit diff pairs!
+        is_2d_quad = (blk.block_type == "diff_pair" and blk.matching_policy == "2D_COMMON_CENTROID" and n_active >= 4 and n_active % 2 == 0)
         has_odd_mirror_branch = (len(blk.ratios) >= 2 and any(v % 2 == 1 for v in blk.ratios.values()))
         if is_2d_quad:
             cand_rows = [2]

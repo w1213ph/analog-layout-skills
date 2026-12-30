@@ -259,29 +259,39 @@ class TestAdversarialAndBlindCircuits(unittest.TestCase):
         geom = extract_and_audit_geometry(cell, self.pdk, strict_bulk_tap=True)
         self.assertEqual(geom.status, "FAIL")
 
+    def _emit_ex06_cdl(self, out_dir: Path) -> Path:
+        import importlib.util
+        ex06_build = ROOT / "examples" / "06-smic18mmrf-two-stage-miller-ota" / "build.py"
+        spec = importlib.util.spec_from_file_location("ex06_build_adv_mod", ex06_build)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cdl_p = out_dir / "smic18mmrf_miller_ota.cdl"
+        mod.emit_ota_cdl(cdl_p)
+        return cdl_p
+
     def test_09_candidate1_fault_triggers_auto_fallback_to_feasible_candidate(self) -> None:
         # Sabotage the natural top-ranked OTA winner (CAND_B_SINGLE_SIDE_FLOW) with an intentional
         # M3 short between VINP and VOUT; synthesizer MUST reject it (feasible=False) and automatically
         # promote a feasible alternative candidate (e.g. CAND_A)!
-        ota_cdl = ROOT / "examples" / "06-smic18mmrf-two-stage-miller-ota" / "out" / "smic18mmrf_miller_ota.cdl"
-        if not ota_cdl.is_file():
-            self.skipTest("Example 06 CDL not generated yet")
+        with tempfile.TemporaryDirectory() as td:
+            ota_cdl = self._emit_ex06_cdl(Path(td))
 
-        def _sabotage(cell, _rspecs):
-            bb = cell.bbox()
-            cell.add_rect("M3", bb.x0 + 3.0, bb.cy - 0.5, bb.x1 - 3.0, bb.cy + 0.5, net="VINP", role="route")
-            cell.add_rect("M3", bb.x0 + 3.0, bb.cy - 0.5, bb.x1 - 3.0, bb.cy + 0.5, net="VOUT", role="route")
+            def _sabotage(cell, _rspecs):
+                bb = cell.bbox()
+                cell.add_rect("M3", bb.x0 + 3.0, bb.cy - 0.5, bb.x1 - 3.0, bb.cy + 0.5, net="VINP", role="route")
+                cell.add_rect("M3", bb.x0 + 3.0, bb.cy - 0.5, bb.x1 - 3.0, bb.cy + 0.5, net="VOUT", role="route")
 
-        target_cand = "CAND_B_SINGLE_SIDE_FLOW"
-        res = synthesize_from_cdl(
-            ota_cdl, "smic18mmrf_miller_ota", self.pdk, n_sa_iters=140, seed=2026,
-            candidate_hooks={target_cand: _sabotage},
-        )
-        self.assertNotEqual(res.selected_candidate, target_cand)
-        self.assertEqual(res.physical_audit.status, "PASS")
-        self.assertEqual(res.strict_report.verification_level, "INTERNAL_CHECK_PASS")
-        sabotaged_ev = next(ev for ev in res.candidate_evaluations if ev.name == target_cand)
-        self.assertFalse(sabotaged_ev.feasible)
+            target_cand = "CAND_B_SINGLE_SIDE_FLOW"
+            res = synthesize_from_cdl(
+                ota_cdl, "smic18mmrf_miller_ota", self.pdk, n_sa_iters=140, seed=2026,
+                candidate_hooks={target_cand: _sabotage},
+            )
+            self.assertNotEqual(res.selected_candidate, target_cand)
+            self.assertEqual(res.physical_audit.status, "PASS")
+            self.assertEqual(res.strict_report.verification_level, "INTERNAL_CHECK_PASS")
+            sabotaged_ev = next(ev for ev in res.candidate_evaluations if ev.name == target_cand)
+            self.assertFalse(sabotaged_ev.feasible)
 
     def test_10_unsupported_x_subcircuit_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -448,10 +458,9 @@ class TestAdversarialAndBlindCircuits(unittest.TestCase):
     def test_17_miller_ota_lumped_comp_and_vout_vin_isolation(self) -> None:
         """Miller OTA auto-synthesis MUST isolate VOUT far from VINP/VINN, keep equal-length
         parallel quiet-edge inputs, and prevent passive overflight."""
-        ota_cdl = ROOT / "examples" / "06-smic18mmrf-two-stage-miller-ota" / "out" / "smic18mmrf_miller_ota.cdl"
-        if not ota_cdl.is_file():
-            self.skipTest("Example 06 CDL not generated yet")
-        res = synthesize_from_cdl(ota_cdl, "smic18mmrf_miller_ota", self.pdk, n_sa_iters=140, seed=2026)
+        with tempfile.TemporaryDirectory() as td:
+            ota_cdl = self._emit_ex06_cdl(Path(td))
+            res = synthesize_from_cdl(ota_cdl, "smic18mmrf_miller_ota", self.pdk, n_sa_iters=140, seed=2026)
 
         self.assertEqual(res.physical_audit.status, "PASS")
         self.assertEqual(res.strict_report.verification_level, "INTERNAL_CHECK_PASS")

@@ -256,7 +256,7 @@ def check_drc(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
                     r.bbox.to_list(),
                 )
             )
-        by_layer.setdefault(r.layer, []).append(r)
+        by_layer.setdefault(pdk.canonical_conductor_layer(r.layer), []).append(r)
 
     for va in cell.vias:
         if not (pdk.is_on_grid(va.cx) and pdk.is_on_grid(va.cy)):
@@ -319,7 +319,7 @@ def check_drc(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
         need_bot = BBox(va.cx - 0.5 * arr_w - eb, va.cy - 0.5 * arr_h - eb, va.cx + 0.5 * arr_w + eb, va.cy + 0.5 * arr_h + eb)
         need_top = BBox(va.cx - 0.5 * arr_w - et, va.cy - 0.5 * arr_h - et, va.cx + 0.5 * arr_w + et, va.cy + 0.5 * arr_h + et)
 
-        bot_candidates = ["DIFF", "TAP", "POLY"] if va.via_type == "LICON" else [vspec["bottom_layer"]]
+        bot_candidates = ["DIFF", "TAP", "POLY"] if va.via_type == "LICON" else [pdk.canonical_conductor_layer(vspec["bottom_layer"])]
         bot_ok = False
         for blyr in bot_candidates:
             for r in by_layer.get(blyr, []):
@@ -331,7 +331,7 @@ def check_drc(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
             if bot_ok:
                 break
         top_ok = False
-        for r in by_layer.get(vspec["top_layer"], []):
+        for r in by_layer.get(pdk.canonical_conductor_layer(vspec["top_layer"]), []):
             if (not va.net or not r.net or r.net == va.net) and (
                 r.x0 <= need_top.x0 + 0.02 and r.y0 <= need_top.y0 + 0.02 and r.x1 >= need_top.x1 - 0.02 and r.y1 >= need_top.y1 - 0.02
             ):
@@ -439,7 +439,7 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
             continue
         nid = len(cond_rects)
         cond_rects.append((nid, r))
-        by_layer.setdefault(r.layer, []).append(nid)
+        by_layer.setdefault(pdk.canonical_conductor_layer(r.layer), []).append(nid)
 
     n_rects = len(cond_rects)
     pin_offset = n_rects
@@ -470,8 +470,8 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
         arr_h = va.rows * cs + max(0, va.rows - 1) * sp
         cut_bb = BBox(va.cx - 0.5 * arr_w, va.cy - 0.5 * arr_h, va.cx + 0.5 * arr_w, va.cy + 0.5 * arr_h)
 
-        bot_layers = ["TAP", "POLY"] if va.via_type == "LICON" else [vspec["bottom_layer"]]
-        top_layer = vspec["top_layer"]
+        bot_layers = ["TAP", "POLY"] if va.via_type == "LICON" else [pdk.canonical_conductor_layer(vspec["bottom_layer"])]
+        top_layer = pdk.canonical_conductor_layer(vspec["top_layer"])
         bot_hits = [
             nid
             for blyr in bot_layers
@@ -495,7 +495,7 @@ def check_lvs_lite(cell: LayoutCell, pdk: PDKProfile) -> GateResult:
         pid = pin_offset + p_idx
         hits = [
             nid
-            for nid in by_layer.get(pin.layer, [])
+            for nid in by_layer.get(pdk.canonical_conductor_layer(pin.layer), [])
             if cond_rects[nid][1].bbox.touches_or_intersects(pin.bbox, tol=0.05)
         ]
         if not hits:
@@ -2207,6 +2207,8 @@ def _validate_stage_evidence(
                 return False, f"DRC report independent re-parse failed: {exc}"
             if not (parsed["module_clean"] or parsed["full_chip_clean"]):
                 return False, f"Re-parsed DRC report is NOT clean: {parsed['module_violations']}"
+            if not parsed["full_chip_clean"]:
+                return True, "ok_block_border_only"
         elif "magic_drc" in evidence:
             try:
                 parsed_m = parse_magic_drc_report(fp, expected_top_cell=expected_top_cell)
@@ -2214,6 +2216,8 @@ def _validate_stage_evidence(
                 return False, f"Magic DRC report independent re-parse failed: {exc}"
             if not (parsed_m["module_clean"] or parsed_m["full_chip_clean"]):
                 return False, f"Re-parsed Magic DRC report is NOT clean (violations={parsed_m['total_violations']})"
+            if not parsed_m["full_chip_clean"]:
+                return True, "ok_block_border_only"
         else:
             return False, "UNVERIFIED: DRC tool has no independent report-body parser (cannot trust ledger summary booleans)"
         return True, "ok"
@@ -2385,6 +2389,35 @@ def _validate_stage_evidence(
         min_mc = reqs.get("min_mc_samples")
         if min_mc is not None and int(pdata.get("mc_samples", 0)) < int(min_mc):
             return False, f"PEX/Post-Sim mc_samples={pdata.get('mc_samples', 0)} < required {min_mc}"
+        # Reject any failed or non-converged Monte Carlo samples
+        if int(pdata.get("mc_failed_samples", 0)) > 0 or int(pdata.get("mc_non_converged", 0)) > 0:
+            return False, (
+                f"PEX/Post-Sim MC has failed/non-converged samples "
+                f"(failed={pdata.get('mc_failed_samples', 0)}, non_converged={pdata.get('mc_non_converged', 0)})"
+            )
+        # ALWAYS require explicit per-corner measurements AND extracted netlist SHA-256 to unlock
+        # "Distributed PEX + Full-PVT/MC Post-Sim" PASS (blocks bare 1-number summary-only JSONs from TAPEOUT_READY!)
+        c_res = pdata.get("corner_results")
+        min_corners = max(2, len(req_c))
+        if not isinstance(c_res, (dict, list)) or len(c_res) < min_corners:
+            return False, (
+                f"PEX/Post-Sim summary-only JSON lacks multi-corner 'corner_results' measurements "
+                f"(need >= {min_corners} corners for Full-PVT signoff)"
+            )
+        if isinstance(c_res, dict):
+            missing_cr = req_c - set(c_res.keys())
+            if missing_cr:
+                return False, f"PEX/Post-Sim 'corner_results' missing required corners {sorted(missing_cr)}"
+            for ck, cv in c_res.items():
+                if isinstance(cv, dict) and cv.get("status") == "FAIL":
+                    return False, f"PEX/Post-Sim corner '{ck}' reported status=FAIL"
+        elif isinstance(c_res, list):
+            for entry in c_res:
+                if isinstance(entry, dict) and entry.get("status") == "FAIL":
+                    return False, f"PEX/Post-Sim corner entry reported status=FAIL: {entry}"
+        net_sha = pdata.get("extracted_netlist_sha256")
+        if not _is_sha256_hex(net_sha):
+            return False, "PEX/Post-Sim missing 64-hex 'extracted_netlist_sha256' binding to actual PEX netlist"
         return True, "ok"
     return False, f"Unknown stage '{stage_key}'"
 
@@ -2586,6 +2619,7 @@ def _compute_engineering_quality_score(
 
     min_av_gap = 99.0
     max_av_asym = 0.0
+    av_pairs_checked = 0
     for an, vic_pool in [(n, all_victims) for n in clk_agg_nets] + [(n, diff_in_victims) for n in out_agg_nets]:
         ra = net_metal_bbs.get(an, [])
         if not ra:
@@ -2595,6 +2629,7 @@ def _compute_engineering_quality_score(
                 continue
             rv = net_metal_bbs.get(vn, [])
             if rv:
+                av_pairs_checked += 1
                 min_av_gap = min(min_av_gap, min(a.gap_to(b) for a in ra for b in rv))
         # Check differential coupling asymmetry: |gap(agg, P) - gap(agg, N)| on pin AND metal!
         for dp in cell.diff_pairs:
@@ -2649,8 +2684,11 @@ def _compute_engineering_quality_score(
         if not has_local_bjt_gr:
             p3 -= 3.5
 
+    # Cap isolation score when a multi-port/multi-device circuit has ZERO aggressor-victim pairs audited!
+    if len(active_devs) >= 4 and len(cell.pins) >= 5 and av_pairs_checked == 0:
+        p3 = min(p3, 11.0)
     p3 = round(max(0.0, min(max_p3, p3)), 2)
-    d3 = f"av_gap={min_av_gap if min_av_gap < 90 else -1:.1f}um, av_asym={max_av_asym:.1f}um, passive_ov={overflight_ratio:.1f}%, bjt_lgr={has_local_bjt_gr}"
+    d3 = f"av_pairs={av_pairs_checked}, av_gap={min_av_gap if min_av_gap < 90 else -1:.1f}um, av_asym={max_av_asym:.1f}um, passive_ov={overflight_ratio:.1f}%, bjt_lgr={has_local_bjt_gr}"
 
     # ------------------------------------------------------------------
     # 4. Routing Quality & Complexity (15 pts)
@@ -2786,6 +2824,8 @@ def verify_layout(
     evidence_base_dir: Optional[str | Path] = None,
     postsim_requirements: Optional[Dict[str, Any]] = None,
     expected_source_top_cell: Optional[str] = None,
+    branch_currents_mA: Optional[Dict[str, float]] = None,
+    current_source: str = "ESTIMATED",
 ) -> SignoffReport:
     layout_sha = cell.sha256()
     g1 = check_drc(cell, pdk)
@@ -2821,8 +2861,13 @@ def verify_layout(
                 g4.metrics["score"] = bd_score
                 g4.metrics["passed_items"] = f"{passed_c}/{len(sub)}"
 
-    # Engine 2 (Resistive Network MNA Solver: G·V = I): local EM, via bottleneck, crowding, IR drop, Source dV, Guard/Shield R_gnd
-    res_rep = audit_resistive_networks(cell, pdk)
+    # Engine 2 (Resistive Network MNA Solver: G·V = I): propagate caller's branch_currents_mA & current_source!
+    res_rep = audit_resistive_networks(
+        cell,
+        pdk,
+        branch_currents_mA=branch_currents_mA,
+        current_source=current_source,
+    )
     g4.metrics["engine2_resistive"] = res_rep.metrics
     g5.metrics["mna_r_eq_ohm"] = {
         net: nr.r_eq_worst_ohm for net, nr in res_rep.net_results.items() if nr.r_eq_worst_ohm > 0
@@ -2890,6 +2935,7 @@ def verify_layout(
     }
     ext_invalid = False
     ext_failed = False
+    drc_border_only = False
     ev_base = Path(evidence_base_dir) if evidence_base_dir else None
     if external_signoff_override:
         stages = dict(external_signoff_override.get("stages", external_signoff_override))
@@ -2905,7 +2951,19 @@ def verify_layout(
         claims_pass = any(stages.get(k) == "PASS" for k in ext)
         bound_sha = external_signoff_override.get("bound_layout_sha256")
         bound_gds_sha = external_signoff_override.get("bound_gds_sha256")
-        if claims_pass and not bound_sha:
+        gds_bind_src = external_signoff_override.get("gds_binding_source")
+        if claims_pass and gds_bind_src == "caller_rebound_unverified":
+            ext_invalid = True
+            g6.status = "FAIL"
+            g6.violations.append(
+                Violation(
+                    "gate6_artifacts",
+                    "UNPROVEN_GDS_REBIND",
+                    "CRITICAL",
+                    "External signoff ledger bound a caller-supplied GDS without runner manifest provenance (cannot prove reports ran on this GDS)!",
+                )
+            )
+        elif claims_pass and not bound_sha:
             ext_invalid = True
             g6.status = "FAIL"
             g6.violations.append(
@@ -2979,6 +3037,8 @@ def verify_layout(
                                 )
                             )
                             continue
+                        if k == "Foundry DRC (Magic / Calibre)" and reason_ev == "ok_block_border_only":
+                            drc_border_only = True
                     elif v == "FAIL":
                         ext_failed = True
                         g6.status = "FAIL"
@@ -3045,11 +3105,27 @@ def verify_layout(
         external_signoff_override
         and external_signoff_override.get("bound_gds_sha256") == hashes.get("gds_sha256")
     )
+    # Chip-border DRC violations (full_chip_clean=False) may pass block-level PHYSICAL_VERIFICATION_PASS,
+    # but MUST NEVER unlock full-chip TAPEOUT_READY without an explicit signed border_waiver record!
+    border_waived = False
+    if drc_border_only:
+        waiver_rec = (
+            (review_signoff_evidence or {}).get("border_waiver")
+            or (external_signoff_override or {}).get("border_waiver")
+            or ((external_signoff_override or {}).get("signoff_approvals") or {}).get("border_waiver")
+        )
+        if isinstance(waiver_rec, dict) and waiver_rec.get("status") == "PASS" and waiver_rec.get("bound_layout_sha256") == layout_sha and str(waiver_rec.get("reviewer", "")).strip():
+            border_waived = True
+        g6.metrics["drc_scope"] = "BLOCK_LEVEL_BORDER_WAIVED" if border_waived else "BLOCK_LEVEL_BORDER_UNWAIVED"
+    else:
+        g6.metrics["drc_scope"] = "FULL_CHIP"
+
     all_reviews_ok = (
         g6.status == "PASS"
         and gds_bound_for_tapeout
         and vis_verified
         and hum_verified
+        and (not drc_border_only or border_waived)
     )
 
     if not internal_core_ok:
@@ -3100,7 +3176,9 @@ def verify_report_freshness(
         gp = Path(gds_path)
         if not gp.is_file():
             errors.append(f"MISSING_GDS: {gp}")
-        elif hashes.get("gds_sha256") and sha256_file(gp) != hashes["gds_sha256"]:
+        elif not hashes.get("gds_sha256"):
+            errors.append(f"UNBOUND_GDS: report has no bound gds_sha256 to verify against {gp.name}")
+        elif sha256_file(gp) != hashes["gds_sha256"]:
             errors.append(
                 f"STALE_GDS: report bound to {hashes['gds_sha256'][:12]}, current GDS is {sha256_file(gp)[:12]}"
             )
@@ -3108,7 +3186,9 @@ def verify_report_freshness(
         pp = Path(preview_path)
         if not pp.is_file():
             errors.append(f"MISSING_PREVIEW: {pp}")
-        elif hashes.get("preview_sha256") and sha256_file(pp) != hashes["preview_sha256"]:
+        elif not hashes.get("preview_sha256"):
+            errors.append(f"UNBOUND_PREVIEW: report has no bound preview_sha256 to verify against {pp.name}")
+        elif sha256_file(pp) != hashes["preview_sha256"]:
             errors.append(
                 f"STALE_PREVIEW: report bound to {hashes['preview_sha256'][:12]}, current preview is {sha256_file(pp)[:12]}"
             )

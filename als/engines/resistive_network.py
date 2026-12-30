@@ -83,6 +83,7 @@ class Engine2Violation:
     severity: str
     message: str
     bbox: Optional[List[float]] = None
+    net: str = ""
 
 
 @dataclass
@@ -434,11 +435,11 @@ def extract_net_resistive_graph(
                 _push_station(i, rcx, r.y0 + 0.05, "shield_far", "shield_end")
                 _push_station(i, rcx, r.y1 - 0.05, "shield_far", "shield_end")
 
-    # 2. Same-layer rectangle intersections (creates junction bridge tags!)
+    # 2. Same-layer rectangle intersections (canonical physical conductor layers so LI1==M1 on SMIC18!)
     overlap_pairs: List[Tuple[int, int, float, float]] = []
     by_layer: Dict[str, List[int]] = {}
     for i, r in enumerate(rects):
-        by_layer.setdefault(r.layer, []).append(i)
+        by_layer.setdefault(pdk.canonical_conductor_layer(r.layer), []).append(i)
 
     for lyr, idxs in by_layer.items():
         for a_i in range(len(idxs)):
@@ -463,7 +464,8 @@ def extract_net_resistive_graph(
     via_links: List[Tuple[int, int, int, int, float]] = []  # (link_id, via_idx, bot_rect_idx, top_rect_idx, frac_cuts)
     for vidx, va in enumerate(vias):
         vspec = pdk.via(va.via_type)
-        bl, tl = vspec["bottom_layer"], vspec["top_layer"]
+        bl = pdk.canonical_conductor_layer(vspec["bottom_layer"])
+        tl = pdk.canonical_conductor_layer(vspec["top_layer"])
         if bl not in metal_set or tl not in metal_set:
             continue
         vbb = _via_bbox(va, pdk)
@@ -493,7 +495,7 @@ def extract_net_resistive_graph(
     # 4. Top-level Pins
     for pidx, p in enumerate(pins):
         pbb = p.bbox
-        p_cands = [i for i in by_layer.get(p.layer, []) if rects[i].bbox.touches_or_intersects(pbb, tol=tol)]
+        p_cands = [i for i in by_layer.get(pdk.canonical_conductor_layer(p.layer), []) if rects[i].bbox.touches_or_intersects(pbb, tol=tol)]
         if p_cands:
             pick = sorted(p_cands, key=lambda idx: -rects[idx].area)[0]
             _push_station(pick, pbb.cx, pbb.cy, "pin", p.name, tag=("pin", pidx))
@@ -765,6 +767,7 @@ def audit_resistive_networks(
                                 "CRITICAL",
                                 f"Net '{net}' {e.layer} segment (w={e.width_um:.2f}um) carries solved I={i_abs:.3f}mA > EM limit {e.i_max_mA:.3f}mA (ratio={ratio:.2f}x)",
                                 e.bbox,
+                                net=net,
                             )
                         )
                 elif e.kind == "via":
@@ -778,6 +781,7 @@ def audit_resistive_networks(
                                 "CRITICAL",
                                 f"Net '{net}' via cluster {e.via_type} ({e.cuts} cuts) carries solved I={i_abs:.3f}mA > local limit {e.i_max_mA:.3f}mA (ratio={ratio:.2f}x)",
                                 e.bbox,
+                                net=net,
                             )
                         )
 
@@ -807,6 +811,7 @@ def audit_resistive_networks(
                             "HIGH",
                             f"Net '{net}' abrupt width neck {w_max:.2f}um -> {w_min:.2f}um on {e_nar.layer} carries {i_nar:.3f}mA ({100.0 * i_nar / max(e_nar.i_max_mA, 1e-6):.0f}% of EM limit)",
                             e_nar.bbox,
+                            net=net,
                         )
                     )
                     break
@@ -829,6 +834,7 @@ def audit_resistive_networks(
                                 "HIGH",
                                 f"Net '{net}' abrupt overlap width step {w_max:.2f}um -> {w_min:.2f}um on {e_nar.layer} carries {i_nar:.3f}mA ({100.0 * i_nar / max(e_nar.i_max_mA, 1e-6):.0f}% of EM limit)",
                                 e_nar.bbox,
+                                net=net,
                             )
                         )
                         break
@@ -844,6 +850,7 @@ def audit_resistive_networks(
                         "STATIC_IR_DROP_EXCEEDED",
                         "HIGH",
                         f"Supply net '{net}' solved worst-case static IR drop={max_ir:.3f}mV > limit {ir_lim:.2f}mV (I={total_i:.2f}mA)",
+                        net=net,
                     )
                 )
 
@@ -881,6 +888,7 @@ def audit_resistive_networks(
                             "GUARD_RING_HIGH_IMPEDANCE",
                             "HIGH",
                             f"Guard ring on '{net}' has farthest-point grounding resistance R_gnd={guard_r_max:.2f} Ohm > limit {max_guard_r_ohm:.1f} Ohm",
+                            net=net,
                         )
                     )
 
@@ -897,6 +905,7 @@ def audit_resistive_networks(
                             "SHIELD_HIGH_IMPEDANCE",
                             "HIGH",
                             f"Shield wire on '{net}' has farthest-point grounding resistance R_gnd={shield_r_max:.2f} Ohm > limit {max_shield_r_ohm:.1f} Ohm",
+                            net=net,
                         )
                     )
 
@@ -960,6 +969,7 @@ def audit_resistive_networks(
                         "SOURCE_IR_MISMATCH",
                         "HIGH",
                         f"MatchingGroup '{mg.name}' on Source net '{snet}' has inter-member IR drop delta dV_S={dv_s:.3f}mV > limit {max_source_delta_mV:.2f}mV ({ {k: round(v, 3) for k, v in member_avg_v.items()} })",
+                        net=snet,
                     )
                 )
 
@@ -984,6 +994,7 @@ def audit_resistive_networks(
                         "DIFF_RESISTANCE_MISMATCH",
                         "HIGH",
                         f"Diff pair '{dp.name}' true MNA equivalent resistance R_P={rp.r_eq_worst_ohm:.2f} Ohm vs R_N={rn.r_eq_worst_ohm:.2f} Ohm (mismatch={dr_pct:.1f}% > {lim:.1f}%)",
+                        net=dp.net_p,
                     )
                 )
 

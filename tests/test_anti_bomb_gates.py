@@ -118,8 +118,17 @@ class TestAntiBombGates(unittest.TestCase):
                 json.dumps(
                     {
                         "overall": "PASS",
+                        "extracted_netlist_sha256": hashlib.sha256(b"R1 n1 n2 1.0\nC1 n1 0 0.5f\n").hexdigest(),
                         "corners": ["TT", "FF", "SS"],
                         "temperatures": [-40, 27, 125],
+                        "corner_results": {
+                            "TT": {"Gain": 19.8, "status": "PASS"},
+                            "FF": {"Gain": 19.5, "status": "PASS"},
+                            "SS": {"Gain": 20.1, "status": "PASS"},
+                        },
+                        "mc_samples": 100,
+                        "mc_failed_samples": 0,
+                        "mc_non_converged": 0,
                         "metrics": [{"metric": "Gain", "pre": 20.0, "post": 19.8, "status": "PASS"}],
                     }
                 ),

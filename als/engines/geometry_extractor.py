@@ -252,9 +252,9 @@ def extract_and_audit_geometry(
     uf = _UnionFind(n_cond)
     by_layer: Dict[str, List[int]] = {}
     for idx, r in enumerate(cond_rects):
-        by_layer.setdefault(r.layer, []).append(idx)
+        by_layer.setdefault(pdk.canonical_conductor_layer(r.layer), []).append(idx)
 
-    # Same-layer touching/overlapping shapes merge
+    # Same-layer touching/overlapping shapes merge (uses canonical physical conductor layer!)
     for lyr, idxs in by_layer.items():
         m = len(idxs)
         for a in range(m):
@@ -269,8 +269,7 @@ def extract_and_audit_geometry(
     has_li1 = (
         "LI1" in pdk.layers
         and "M1" in pdk.layers
-        and str(pdk.layers["LI1"].get("virtuoso_name", "LI1"))
-        != str(pdk.layers["M1"].get("virtuoso_name", "M1"))
+        and pdk.canonical_conductor_layer("LI1") != pdk.canonical_conductor_layer("M1")
     )
 
     licon_vias: List[Tuple[ViaArray, BBox]] = []
@@ -278,8 +277,8 @@ def extract_and_audit_geometry(
     for v in cell.vias:
         vspec = pdk.via(v.via_type)
         vbb = _via_cut_bbox(v, pdk)
-        bot_l = vspec["bottom_layer"]
-        top_l = vspec["top_layer"]
+        bot_l = pdk.canonical_conductor_layer(vspec["bottom_layer"])
+        top_l = pdk.canonical_conductor_layer(vspec["top_layer"])
 
         if v.via_type == "LICON":
             licon_vias.append((v, vbb))

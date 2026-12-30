@@ -12,7 +12,7 @@ description: 模拟与混合信号版图前置规划 Skill。在动笔画任何�
 ### Step 1：初始化独立任务目录与冻结基线
 运行脚手架建立受控工作区：
 ```bash
-python scripts/new_layout_task.py --name <project_name> --pdk profiles/sky130A_public.json
+python scripts/new_layout_task.py --cell <cell_name> --pdk sky130A_public --dir work/<project_name>
 ```
 核对并冻结：
 - 原理图/网表版本（记录文件哈希或版本标识）

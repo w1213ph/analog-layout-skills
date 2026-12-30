@@ -46,6 +46,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     pdk = load_pdk(args.pdk)
     branch_cur = json.loads(Path(args.branch_currents).read_text(encoding="utf-8")) if args.branch_currents else None
+    intent_obj = json.loads(Path(args.intent).read_text(encoding="utf-8-sig")) if args.intent else None
 
     res = synthesize_from_cdl(
         args.cdl, args.top, pdk,
@@ -53,6 +54,7 @@ def main() -> int:
         seed=args.seed,
         branch_currents_mA=branch_cur,
         current_source=args.current_source,
+        intent=intent_obj,
     )
 
     topo_p = out_dir / f"{args.top}_topology.json"
@@ -74,38 +76,82 @@ def main() -> int:
     if not args.no_render:
         render_layout(res.cell, pdk, prev_p, report=res.strict_report, view_mode="diagnostic")
 
-    # Run independent strict 6-gate verification on emitted files!
+    # Run independent strict 6-gate verification on emitted files WITH the exact same branch_currents & current_source!
     srep = verify_layout(
         res.cell, pdk,
         gds_path=str(gds_p),
         visual_preview_path=str(prev_p) if prev_p.is_file() else "",
+        require_constraints=(args.mode == "engineering"),
+        branch_currents_mA=branch_cur,
+        current_source=args.current_source,
     )
     (out_dir / "signoff_report.json").write_text(json.dumps(srep.to_dict(), indent=2), encoding="utf-8")
 
     proj_ok = True
-    if args.mode == "engineering" and args.plan:
-        pres = verify_project(
-            source_cdl=args.cdl,
-            top_cell=args.top,
-            plan_path=args.plan,
-            layout_path=ir_p,
-            pdk_path=args.pdk,
-            gds_path=gds_p,
-            preview_path=prev_p if prev_p.is_file() else None,
-            intent_path=args.intent,
-            mode="engineering",
-        )
-        (out_dir / "project_verify_report.json").write_text(json.dumps(pres, indent=2), encoding="utf-8")
-        proj_ok = pres.get("status") == "INTERNAL_CHECK_PASS"
+    if args.mode == "engineering":
+        if args.plan:
+            pres = verify_project(
+                source_cdl=args.cdl,
+                top_cell=args.top,
+                plan_path=args.plan,
+                layout_path=ir_p,
+                pdk_path=args.pdk,
+                gds_path=gds_p,
+                preview_path=prev_p if prev_p.is_file() else None,
+                intent_path=args.intent,
+                mode="engineering",
+                branch_currents_mA=branch_cur,
+                current_source=args.current_source,
+            )
+            (out_dir / "project_verify_report.json").write_text(json.dumps(pres, indent=2), encoding="utf-8")
+            proj_ok = pres.get("status") == "INTERNAL_CHECK_PASS"
+        elif args.intent:
+            # Enforce user-supplied intent.json even when --plan is omitted (NEVER silently skip intent!)
+            intent_errs = []
+            # 1. Verify every intent budget is present on cell AND not violated
+            bmap = {nb.net: nb for nb in res.cell.net_budgets}
+            for bnet, bcfg in (intent_obj.get("budgets") or {}).items():
+                if bnet not in bmap:
+                    intent_errs.append(f"INTENT_BUDGET_MISSING: net '{bnet}' missing from cell.net_budgets")
+                else:
+                    if bcfg.get("max_c_total_fF") is not None and (bmap[bnet].max_c_total_fF is None or bmap[bnet].max_c_total_fF > float(bcfg["max_c_total_fF"]) + 1e-9):
+                        intent_errs.append(f"INTENT_BUDGET_WEAKENED: net '{bnet}' max_c={bmap[bnet].max_c_total_fF} > intent {bcfg['max_c_total_fF']}")
+                    if bcfg.get("max_r_ohm") is not None and (bmap[bnet].max_r_ohm is None or bmap[bnet].max_r_ohm > float(bcfg["max_r_ohm"]) + 1e-9):
+                        intent_errs.append(f"INTENT_BUDGET_WEAKENED: net '{bnet}' max_r={bmap[bnet].max_r_ohm} > intent {bcfg['max_r_ohm']}")
+            # 2. Verify every intent diff_pair is registered on cell
+            cell_dps = {tuple(sorted([dp.net_p, dp.net_n])) for dp in res.cell.diff_pairs}
+            for dp_i in intent_obj.get("diff_pairs", []) or []:
+                if isinstance(dp_i, (list, tuple)) and len(dp_i) == 2:
+                    pair = tuple(sorted([str(dp_i[0]), str(dp_i[1])]))
+                elif isinstance(dp_i, dict) and dp_i.get("net_p") and dp_i.get("net_n"):
+                    pair = tuple(sorted([str(dp_i["net_p"]), str(dp_i["net_n"])]))
+                else:
+                    continue
+                if pair not in cell_dps:
+                    intent_errs.append(f"INTENT_DIFF_PAIR_MISSING: {pair} not registered in cell.diff_pairs")
+            intent_report = {
+                "mode": "engineering_intent_only",
+                "status": "INTERNAL_CHECK_PASS" if (not intent_errs and srep.verification_level == "INTERNAL_CHECK_PASS") else "FAIL",
+                "errors": intent_errs,
+                "layout_verification_level": srep.verification_level,
+            }
+            (out_dir / "project_verify_report.json").write_text(json.dumps(intent_report, indent=2), encoding="utf-8")
+            proj_ok = intent_report["status"] == "INTERNAL_CHECK_PASS"
 
     print(
         f"[AutoSynthesize] {args.top} -> {res.selected_candidate} ({res.selected_family}) "
-        f"strict={srep.verification_level} quality={srep.quality_score:.1f}/100"
+        f"strict={srep.verification_level} e2={res.resistive_audit.status} quality={srep.quality_score:.1f}/100"
     )
     print(json.dumps(res.summary, indent=2))
 
     if args.mode == "engineering":
-        if not (res.physical_audit.status == "PASS" and srep.verification_level == "INTERNAL_CHECK_PASS" and proj_ok):
+        if not (
+            res.summary.get("overall_feasible", False)
+            and res.physical_audit.status == "PASS"
+            and res.resistive_audit.status == "PASS"
+            and srep.verification_level == "INTERNAL_CHECK_PASS"
+            and proj_ok
+        ):
             return 1
     return 0
 

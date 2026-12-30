@@ -431,21 +431,48 @@ def build_external_signoff_ledger(
     pex_postsim_report_path: Optional[str | Path] = None,
     gds_path: Optional[str | Path] = None,
     cdl_path: Optional[str | Path] = None,
+    run_manifest_path: Optional[str | Path] = None,
     allow_module_drc_ignoring_chip_border: bool = True,
     out_path: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
-    """Build a SHA-256-bound `external_signoff.json` with independent DRC/LVS/ERC/Antenna/Density/PEX stages."""
+    """Build a SHA-256-bound `external_signoff.json` with independent DRC/LVS/ERC/Antenna/Density/PEX stages.
+
+    When `gds_path` is provided, caller MUST supply a runner-written `run_manifest_path` proving that
+    the exact `gds_path` SHA-256 was the input to the tool run that produced the reports; otherwise
+    `gds_binding_source` is marked `'caller_rebound_unverified'` so stale/modified GDS files cannot be
+    rebound to pre-existing reports!
+    """
     cell = LayoutCell.load_json(layout_json_path)
     src_cell = source_top_cell or top_cell
     evidence: Dict[str, Any] = {}
     gds_sha = sha256_file(gds_path) if gds_path else None
+    manifest_data: Optional[Dict[str, Any]] = None
+    manifest_verified = False
+    if run_manifest_path:
+        mp = Path(run_manifest_path)
+        manifest_data = json.loads(mp.read_text(encoding="utf-8"))
+        m_gds = manifest_data.get("input_gds_sha256")
+        if gds_sha and m_gds == gds_sha and str(manifest_data.get("run_id", "")).strip():
+            manifest_verified = True
+    gds_binding_source = (
+        "runner_manifest" if manifest_verified else ("caller_rebound_unverified" if gds_sha else "ir_only_no_gds")
+    )
+
+    def _check_manifest_output(stage_tag: str, rep_sha: str) -> bool:
+        if not manifest_verified or not manifest_data:
+            return False
+        outs = manifest_data.get("outputs", {})
+        return isinstance(outs, dict) and outs.get(stage_tag) == rep_sha
 
     drc_state = "NOT RUN"
+    drc_full_chip_clean: Optional[bool] = None
     if drc_summary_path:
         dres = parse_calibre_drc_summary(drc_summary_path, expected_top_cell=top_cell)
         if gds_sha:
             dres["gds_sha256"] = gds_sha
+            dres["manifest_verified"] = _check_manifest_output("calibre_drc", dres["sha256"])
         evidence["calibre_drc"] = dres
+        drc_full_chip_clean = bool(dres["full_chip_clean"])
         is_clean = dres["module_clean"] if allow_module_drc_ignoring_chip_border else dres["full_chip_clean"]
         drc_state = "PASS" if is_clean else "FAIL"
 
@@ -454,6 +481,7 @@ def build_external_signoff_ledger(
         lres = parse_calibre_lvs_report(lvs_report_path, top_cell=top_cell, source_top_cell=src_cell)
         if gds_sha:
             lres["gds_sha256"] = gds_sha
+            lres["manifest_verified"] = _check_manifest_output("calibre_lvs", lres["sha256"])
         evidence["calibre_lvs"] = lres
         lvs_state = lres["status"]
 
@@ -462,6 +490,7 @@ def build_external_signoff_ledger(
         ares = parse_calibre_drc_summary(antenna_summary_path, chip_border_rules=(), expected_top_cell=top_cell)
         if gds_sha:
             ares["gds_sha256"] = gds_sha
+            ares["manifest_verified"] = _check_manifest_output("calibre_antenna", ares["sha256"])
         evidence["calibre_antenna"] = ares
         ant_state = "PASS" if ares["full_chip_clean"] else "FAIL"
 
@@ -470,6 +499,7 @@ def build_external_signoff_ledger(
         eres = parse_calibre_erc_summary(erc_summary_path, expected_top_cell=top_cell)
         if gds_sha:
             eres["gds_sha256"] = gds_sha
+            eres["manifest_verified"] = _check_manifest_output("calibre_erc", eres["sha256"])
         evidence["calibre_erc"] = eres
         erc_state = "PASS" if eres["full_chip_clean"] else "FAIL"
 
@@ -478,6 +508,7 @@ def build_external_signoff_ledger(
         dnres = parse_calibre_drc_summary(density_summary_path, chip_border_rules=(), expected_top_cell=top_cell)
         if gds_sha:
             dnres["gds_sha256"] = gds_sha
+            dnres["manifest_verified"] = _check_manifest_output("calibre_density", dnres["sha256"])
         evidence["calibre_density"] = dnres
         dens_state = "PASS" if dnres["full_chip_clean"] else "FAIL"
 
@@ -486,20 +517,25 @@ def build_external_signoff_ledger(
         pjson = json.loads(pp.read_text(encoding="utf-8"))
         metrics = pjson.get("metrics")
         p_ok = (pjson.get("overall") == "PASS" or pjson.get("status") == "PASS") and isinstance(metrics, list) and len(metrics) > 0
+        psha = sha256_file(pp)
         evidence["pex_postsim"] = {
             "file": pp.name,
             "path": str(pp.resolve()),
-            "sha256": sha256_file(pp),
+            "sha256": psha,
             "status": "PASS" if p_ok else "FAIL",
         }
         if gds_sha:
             evidence["pex_postsim"]["gds_sha256"] = gds_sha
+            evidence["pex_postsim"]["manifest_verified"] = _check_manifest_output("pex_postsim", psha)
         pex_postsim_status = "PASS" if p_ok else "FAIL"
 
     ledger: Dict[str, Any] = {
         "bound_layout_sha256": cell.sha256(),
         "top_cell": top_cell,
         "source_top_cell": src_cell,
+        "gds_binding_source": gds_binding_source,
+        "run_id": str(manifest_data.get("run_id", "")) if manifest_data else "",
+        "drc_full_chip_clean": drc_full_chip_clean,
         "stages": {
             "Foundry DRC (Magic / Calibre)": drc_state,
             "Foundry LVS (Netgen / Calibre)": lvs_state,

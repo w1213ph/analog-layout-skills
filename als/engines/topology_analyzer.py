@@ -283,7 +283,10 @@ def _wl_structural_signatures(
     return dev_col, net_col
 
 
-def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
+def analyze_circuit_topology(
+    circuit: ParsedCircuit,
+    intent: Optional[Dict[str, Any]] = None,
+) -> TopologyAnalysis:
     """Analyze ANY flattened SPICE/CDL circuit and synthesize complete layout constraints."""
     power_nets, ground_nets = _infer_power_ground_nets(circuit)
     power_set = set(power_nets)
@@ -994,6 +997,52 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
             for n in blk.nets:
                 if n in port_set and n not in supply_set and n not in diff_partner_map and n not in diode_nets:
                     output_nets.add(n)
+    # General pure-graph single-ended output port detection (covers 5-T OTA, single-stage amp, folded cascode, etc.):
+    # Any external port (non-supply, non-diff-pair, non-diode, non-clock) driven by MOS drain(s) and driving 0 internal MOS gates!
+    for pt in port_set:
+        if pt in supply_set or pt in diff_partner_map or pt in diode_nets or pt in clock_nets:
+            continue
+        pt_roles = net_pin_roles.get(pt, set())
+        has_d = any(r.endswith(".D") for r in pt_roles)
+        has_g = any(r.endswith(".G") for r in pt_roles)
+        if has_d and not has_g:
+            output_nets.add(pt)
+
+    # Honor explicit user-declared net roles & diff pairs from intent.json when provided!
+    intent_net_roles: Dict[str, str] = {}
+    intent_av_extra: List[Tuple[str, str]] = []
+    if isinstance(intent, dict):
+        nr_cfg = intent.get("net_roles") or intent.get("nets") or {}
+        if isinstance(nr_cfg, dict):
+            for n_k, n_spec in nr_cfg.items():
+                if isinstance(n_spec, str):
+                    intent_net_roles[n_k] = n_spec.lower()
+                elif isinstance(n_spec, dict):
+                    if n_spec.get("role"):
+                        r_low = str(n_spec["role"]).lower()
+                        intent_net_roles[n_k] = r_low
+                        if "output" in r_low:
+                            output_nets.add(n_k)
+                    for vic in n_spec.get("aggressor_to", []) or []:
+                        intent_av_extra.append((n_k, str(vic)))
+                    partner = n_spec.get("matched_with")
+                    if partner:
+                        gp = tuple(sorted([n_k, str(partner)]))
+                        if gp not in diff_net_pairs:
+                            diff_net_pairs.append(gp)
+                            diff_partner_map[gp[0]] = gp[1]
+                            diff_partner_map[gp[1]] = gp[0]
+        for dp_item in intent.get("diff_pairs", []) or []:
+            if isinstance(dp_item, (list, tuple)) and len(dp_item) == 2:
+                gp = tuple(sorted([str(dp_item[0]), str(dp_item[1])]))
+            elif isinstance(dp_item, dict) and dp_item.get("net_p") and dp_item.get("net_n"):
+                gp = tuple(sorted([str(dp_item["net_p"]), str(dp_item["net_n"])]))
+            else:
+                continue
+            if gp not in diff_net_pairs:
+                diff_net_pairs.append(gp)
+                diff_partner_map[gp[0]] = gp[1]
+                diff_partner_map[gp[1]] = gp[0]
 
     net_constraints: Dict[str, NetConstraint] = {}
     for net in sorted(circuit.net_endpoints.keys()):
@@ -1191,6 +1240,10 @@ def analyze_circuit_topology(circuit: ParsedCircuit) -> TopologyAnalysis:
             if v_n != aux_n and (aux_n, v_n) not in seen_av:
                 seen_av.add((aux_n, v_n))
                 aggressor_victim_pairs.append(AggressorVictimPair(aux_n, v_n, "AUX_TO_SENSITIVE", min_sep_um=3.0))
+    for agg_n, v_n in intent_av_extra:
+        if agg_n and v_n and agg_n != v_n and (agg_n, v_n) not in seen_av:
+            seen_av.add((agg_n, v_n))
+            aggressor_victim_pairs.append(AggressorVictimPair(agg_n, v_n, "INTENT_AGGRESSOR_VICTIM", min_sep_um=4.2))
 
     power_guard_policy = {
         "decouple_core_supply_from_guard_ring": True,

@@ -26,14 +26,14 @@ procedure(als_reg_via(logicalVia viaDefName cutSize cutSpacing)
   t
 )
 
-procedure(als_open_cell(libName cellName @optional (viewName "layout_ai_v001") (allowOverwriteBaseline nil))
+procedure(als_open_cell(libName cellName @optional (viewName "layout_ai_v001") (allowOverwriteExisting nil))
   let((cv)
     unless(ddGetObj(libName)
       error("[ALS] Target Virtuoso library '%s' does not exist. Create or attach techfile first." libName)
     )
-    ;; Non-destructive baseline guard: NEVER overwrite an existing official 'layout' view unless explicitly authorized!
-    when(and(viewName == "layout" ddGetObj(libName cellName "layout") not(allowOverwriteBaseline))
-      error("[ALS][PROTECTED] Refusing to overwrite existing baseline %s/%s/layout! Use als_open_candidate_cell() or pass allowOverwriteBaseline=t." libName cellName)
+    ;; Non-destructive guard: NEVER overwrite ANY existing view (official 'layout' OR prior candidate views) unless explicitly authorized!
+    when(and(ddGetObj(libName cellName viewName) not(allowOverwriteExisting))
+      error("[ALS][PROTECTED] Refusing to overwrite existing view %s/%s/%s! Use als_open_candidate_cell() or pass allowOverwriteExisting=t." libName cellName viewName)
     )
     cv = dbOpenCellViewByType(libName cellName viewName "maskLayout" "w")
     unless(cv
@@ -224,9 +224,10 @@ procedure(als_verify_inst_term_landing(inst termName x y @optional (tol 0.02))
   )
 )
 
-procedure(als_verify_pcell_readback(inst expectedName @optional (expectedW 0.0) (expectedH 0.0) (expectedTerms nil) (absTol 0.25) (relTol 0.10) (strict t))
-  ;; Deep live OA readback: verifies master, tight hybrid bbox envelope max(absTol, relTol*dim), and non-empty physical metal shapes for EVERY expected terminal!
-  let((mcv bb bw bh wTol hTol tcnt missingTerms emptyTerms)
+procedure(als_verify_pcell_readback(inst expectedName @optional (expectedW 0.0) (expectedH 0.0) (expectedTerms nil) (absTol 0.25) (relTol 0.10) (strict t) (expectedLib "") (expectedCell "") (expectedParams nil))
+  ;; Deep live OA readback: verifies exact PDK lib/cell/superMaster identity, effective CDF params,
+  ;; tight hybrid bbox envelope max(absTol, relTol*dim), and transformed pin shapes for EVERY expected terminal!
+  let((mcv bb bw bh wTol hTol tcnt missingTerms emptyTerms actualLib actualCell pname pval prop actualVal paramErrs)
     mcv = inst~>master
     bb = inst~>bBox
     tcnt = if(mcv then length(mcv~>terminals) else 0)
@@ -235,6 +236,46 @@ procedure(als_verify_pcell_readback(inst expectedName @optional (expectedW 0.0) 
         error("[ALS][FATAL] Native PCell '%s' failed live OA readback (master/bbox/terminals empty)!" expectedName)
       else
         printf("[ALS][WARN] Native PCell '%s' readback empty.\n" expectedName)
+      )
+    )
+    actualLib = inst~>libName
+    actualCell = inst~>cellName
+    when(and(stringp(expectedLib) strlen(expectedLib) > 0 actualLib != expectedLib)
+      if(strict then
+        error("[ALS][FATAL] Native PCell '%s' library mismatch: actual='%s' != expected='%s'!" expectedName actualLib expectedLib)
+      else
+        printf("[ALS][WARN] Native PCell '%s' lib mismatch: %s != %s.\n" expectedName actualLib expectedLib)
+      )
+    )
+    when(and(stringp(expectedCell) strlen(expectedCell) > 0 actualCell != expectedCell)
+      if(strict then
+        error("[ALS][FATAL] Native PCell '%s' master cell mismatch: actual='%s' != expected='%s'!" expectedName actualCell expectedCell)
+      else
+        printf("[ALS][WARN] Native PCell '%s' cell mismatch: %s != %s.\n" expectedName actualCell expectedCell)
+      )
+    )
+    paramErrs = nil
+    foreach(pspec expectedParams
+      pname = car(pspec)
+      pval = caddr(pspec)
+      prop = dbFindProp(inst pname)
+      if(null(prop) then
+        paramErrs = cons(sprintf(nil "%s=MISSING" pname) paramErrs)
+      else
+        actualVal = prop~>value
+        when(and(numberp(pval) numberp(actualVal) abs(actualVal - pval) > max(1e-9 0.02 * abs(pval)))
+          paramErrs = cons(sprintf(nil "%s=%g!=%g" pname actualVal pval) paramErrs)
+        )
+        when(and(stringp(pval) stringp(actualVal) actualVal != pval)
+          paramErrs = cons(sprintf(nil "%s=%s!=%s" pname actualVal pval) paramErrs)
+        )
+      )
+    )
+    when(paramErrs
+      if(strict then
+        error("[ALS][FATAL] Native PCell '%s' effective parameter mismatch: %L!" expectedName reverse(paramErrs))
+      else
+        printf("[ALS][WARN] Native PCell '%s' effective parameter mismatch: %L.\n" expectedName reverse(paramErrs))
       )
     )
     bw = caadr(bb) - caar(bb)
@@ -277,20 +318,92 @@ procedure(als_verify_pcell_readback(inst expectedName @optional (expectedW 0.0) 
   )
 )
 
+procedure(als_verify_terminal_landing(cv inst instName termName expectedLogicalLayer expectedNet @optional (tol 0.02) (strict t))
+  ;; Verify that actual parent interconnect (metal shape OR via on expectedLayer belonging to expectedNet)
+  ;; physically intersects at least one transformed pin shape of native PCell inst/termName!
+  let((lpp vlayer tshapes matched sh sbb sl lyrHit fig fbb fnet vbb vhdr l1 l2)
+    lpp = ALS_LAYER_TBL[expectedLogicalLayer]
+    vlayer = if(lpp then car(lpp) else expectedLogicalLayer)
+    tshapes = als_inst_term_shapes(inst termName)
+    matched = nil
+    when(tshapes
+      foreach(fig cv~>shapes
+        when(and(not(matched) fig~>layerName == vlayer)
+          fnet = if(fig~>net then fig~>net~>name else "")
+          when(or(expectedNet == "" fnet == expectedNet)
+            fbb = fig~>bBox
+            foreach(sh tshapes
+              sbb = cadr(sh)
+              sl = caar(sh)
+              lyrHit = or(sl == vlayer sl == expectedLogicalLayer)
+              when(and(lyrHit
+                       caar(fbb) <= caadr(sbb) + tol caar(sbb) <= caadr(fbb) + tol
+                       cadar(fbb) <= cadadr(sbb) + tol cadar(sbb) <= cadadr(fbb) + tol)
+                matched = t
+              )
+            )
+          )
+        )
+      )
+      unless(matched
+        foreach(v cv~>vias
+          unless(matched
+            fnet = if(v~>net then v~>net~>name else "")
+            vhdr = v~>viaHeader~>viaDef
+            l1 = if(vhdr then vhdr~>layer1~>name else "")
+            l2 = if(vhdr then vhdr~>layer2~>name else "")
+            when(and(or(expectedNet == "" fnet == expectedNet) or(l1 == vlayer l2 == vlayer))
+              vbb = v~>bBox
+              foreach(sh tshapes
+                sbb = cadr(sh)
+                when(and(caar(vbb) <= caadr(sbb) + tol caar(sbb) <= caadr(vbb) + tol
+                         cadar(vbb) <= cadadr(sbb) + tol cadar(sbb) <= cadadr(vbb) + tol)
+                  matched = t
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+    unless(matched
+      if(strict then
+        error("[ALS][FATAL] TERMINAL_LANDING_MISMATCH: %s.%s expected net '%s' on layer '%s' does NOT land on any transformed PCell pin shape!" instName termName expectedNet vlayer)
+      else
+        printf("[ALS][WARN] TERMINAL_LANDING_MISMATCH: %s.%s net '%s' layer '%s'.\n" instName termName expectedNet vlayer)
+      )
+    )
+    matched
+  )
+)
+
 procedure(als_export_pcell_readback_json(cv outPath)
-  ;; Stage-1 -> Stage-2 calibration export: dumps live evaluated PCell bboxes, CDF params, and multi-polygon terminal shapes to JSON!
-  let((fp first inst bb terms firstT tsh firstS sbb)
+  ;; Stage-1 -> Stage-2 calibration export: dumps live evaluated PCell lib/cell/orient/bboxes/props and transformed terminal shapes to JSON!
+  let((fp first inst bb firstT tsh firstS sbb firstP prop)
     fp = outfile(outPath "w")
     unless(fp error("[ALS] Cannot open readback file %s" outPath))
-    fprintf(fp "{\n  \"cell\": \"%s\",\n  \"instances\": [\n" cv~>cellName)
+    fprintf(fp "{\n  \"cell\": \"%s\",\n  \"view\": \"%s\",\n  \"instances\": [\n" cv~>cellName cv~>viewName)
     first = t
     foreach(inst cv~>instances
       when(inst~>master
         unless(first fprintf(fp ",\n"))
         first = nil
         bb = inst~>bBox
-        fprintf(fp "    {\"name\": \"%s\", \"cell\": \"%s\", \"bbox\": [%.4f, %.4f, %.4f, %.4f], \"terminals\": {"
-          inst~>name inst~>cellName caar(bb) cadar(bb) caadr(bb) cadadr(bb))
+        fprintf(fp "    {\"name\": \"%s\", \"lib\": \"%s\", \"cell\": \"%s\", \"orient\": \"%s\", \"bbox\": [%.4f, %.4f, %.4f, %.4f], \"params\": {"
+          inst~>name inst~>libName inst~>cellName inst~>orient caar(bb) cadar(bb) caadr(bb) cadadr(bb))
+        firstP = t
+        foreach(prop inst~>prop
+          when(or(numberp(prop~>value) stringp(prop~>value))
+            unless(firstP fprintf(fp ", "))
+            firstP = nil
+            if(numberp(prop~>value) then
+              fprintf(fp "\"%s\": %g" prop~>name prop~>value)
+            else
+              fprintf(fp "\"%s\": \"%s\"" prop~>name prop~>value)
+            )
+          )
+        )
+        fprintf(fp "}, \"terminals\": {")
         firstT = t
         foreach(term inst~>master~>terminals
           unless(firstT fprintf(fp ", "))

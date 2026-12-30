@@ -507,18 +507,20 @@ class TestCredibilityHardening(unittest.TestCase):
         il_lib = (ROOT / "backends" / "virtuoso" / "analog_lay_lib.il").read_text(encoding="utf-8")
         check_skill_paren_balance(il_lib)
         self.assertIn("als_open_candidate_cell(", il_lib)
-        self.assertIn("Refusing to overwrite existing baseline", il_lib)
+        self.assertIn("Refusing to overwrite existing view", il_lib)
         self.assertIn("[ALS][FATAL] ViaDef", il_lib)
         self.assertIn("procedure(als_inst_term_shapes(", il_lib)
         self.assertIn("procedure(als_verify_pcell_readback(", il_lib)
+        self.assertIn("procedure(als_verify_terminal_landing(", il_lib)
 
         with tempfile.TemporaryDirectory() as tmp:
             out_il = Path(tmp) / "ex05_pcell.il"
             emit_virtuoso_skill(self.ex05, self.smic_pdk, out_il, mode="pcell")
             code = out_il.read_text(encoding="utf-8")
             check_skill_paren_balance(code)
-            self.assertIn('"layout_ai_v001" nil', code)  # Non-destructive default candidate view!
+            self.assertIn("als_open_candidate_cell(", code)  # Non-destructive candidate view!
             self.assertIn("als_verify_pcell_readback(inst", code)
+            self.assertIn("als_verify_terminal_landing(", code)
             self.assertIn('" t)', code)  # Strict ViaDef mode enabled!
 
 
