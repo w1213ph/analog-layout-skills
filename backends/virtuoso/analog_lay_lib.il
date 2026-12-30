@@ -7,18 +7,33 @@
 ;; and deterministic interconnect/guard-ring/via/pin generation.
 ;; ============================================================================
 
-defvar(ALS_LAYER_TBL makeTable("alsLayerTbl" nil))
-defvar(ALS_VIA_TBL   makeTable("alsViaTbl" nil))
+defvar(ALS_LAYER_TBL   makeTable("alsLayerTbl" nil))
+defvar(ALS_VIA_TBL     makeTable("alsViaTbl" nil))
+defvar(ALS_PIN_TXT_TBL makeTable("alsPinTxtTbl" nil))
 
 procedure(als_reset_pdk()
-  ALS_LAYER_TBL = makeTable("alsLayerTbl" nil)
-  ALS_VIA_TBL   = makeTable("alsViaTbl" nil)
+  ALS_LAYER_TBL   = makeTable("alsLayerTbl" nil)
+  ALS_VIA_TBL     = makeTable("alsViaTbl" nil)
+  ALS_PIN_TXT_TBL = makeTable("alsPinTxtTbl" nil)
   t
 )
 
 procedure(als_reg_layer(logicalName virtuosoLayer @optional (purpose "drawing"))
   ALS_LAYER_TBL[logicalName] = list(virtuosoLayer purpose)
   t
+)
+
+procedure(als_reg_pin_text_layer(logicalLayer textLayer @optional (purpose "drawing"))
+  ALS_PIN_TXT_TBL[logicalLayer] = list(textLayer purpose)
+  t
+)
+
+procedure(als_snap(v @optional (grid 0.005))
+  if(and(numberp(grid) grid > 0.0) then
+    round(v / grid) * grid
+  else
+    v
+  )
 )
 
 procedure(als_reg_via(logicalVia viaDefName cutSize cutSpacing)
@@ -78,6 +93,28 @@ procedure(als_pcell_inst(cv instName pdkLib pdkCell x y @optional (orient "R0") 
     )
     unless(inst
       error("[ALS] Failed to instantiate native PCell %s (%s/%s)." instName pdkLib pdkCell)
+    )
+    inst
+  )
+)
+
+procedure(als_pcell_inst_aligned(cv instName pdkLib pdkCell x0 y0 x1 y1 @optional (orient "R0") (paramList nil) (alignMode "center") (grid 0.005))
+  ;; Instantiate a native PDK PCell and snap-align its live evaluated OA bbox to target IR region [x0,y0,x1,y1].
+  ;; Supports alignMode: "center" (invariant to symmetric NW/implant halos), "bbox_ll" (lower-left), or "origin".
+  let((inst bb dx dy)
+    inst = als_pcell_inst(cv instName pdkLib pdkCell x0 y0 orient paramList)
+    bb = inst~>bBox
+    when(and(bb alignMode != "origin")
+      if(alignMode == "bbox_ll" then
+        dx = als_snap(x0 - caar(bb) grid)
+        dy = als_snap(y0 - cadar(bb) grid)
+      else
+        dx = als_snap(0.5 * (x0 + x1) - 0.5 * (caar(bb) + caadr(bb)) grid)
+        dy = als_snap(0.5 * (y0 + y1) - 0.5 * (cadar(bb) + cadadr(bb)) grid)
+      )
+      when(or(abs(dx) > 1e-6 abs(dy) > 1e-6)
+        dbMoveFig(inst cv list(list(dx dy) "R0"))
+      )
     )
     inst
   )
@@ -143,23 +180,31 @@ procedure(als_via_array(cv logicalVia cx cy rows cols @optional (netName "") (st
 )
 
 procedure(als_pin(cv logicalLayer pinName x0 y0 x1 y1 @optional (direction "inputOutput"))
-  let((lpp vlayer pinLpp rect net term dirMap)
+  let((lpp vlayer pinLpp txtLpp rect drect net term dirMap cx cy)
     lpp = ALS_LAYER_TBL[logicalLayer]
     unless(lpp
       error("[ALS] Unregistered pin layer: %s" logicalLayer)
     )
     vlayer = car(lpp)
     pinLpp = list(vlayer "pin")
+    txtLpp = ALS_PIN_TXT_TBL[logicalLayer]
+    cx = 0.5 * (x0 + x1)
+    cy = 0.5 * (y0 + y1)
     dirMap = case(direction
       ("input"  "input")
       ("output" "output")
       (t        "inputOutput")
     )
-    rect = dbCreateRect(cv pinLpp list(list(x0 y0) list(x1 y1)))
-    net  = dbMakeNet(cv pinName)
+    drect = dbCreateRect(cv lpp list(list(x0 y0) list(x1 y1)))
+    rect  = dbCreateRect(cv pinLpp list(list(x0 y0) list(x1 y1)))
+    net   = dbMakeNet(cv pinName)
+    dbAddFigToNet(drect net)
     term = dbCreateTerm(net pinName dirMap)
     dbCreatePin(net rect pinName term)
-    dbCreateLabel(cv pinLpp list(0.5*(x0+x1) 0.5*(y0+y1)) pinName "centerCenter" "R0" "roman" 0.25)
+    dbCreateLabel(cv pinLpp list(cx cy) pinName "centerCenter" "R0" "roman" 0.25)
+    when(txtLpp
+      dbCreateLabel(cv txtLpp list(cx cy) pinName "centerCenter" "R0" "roman" 0.25)
+    )
     rect
   )
 )

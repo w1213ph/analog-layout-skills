@@ -445,7 +445,26 @@ class TestCredibilityHardening(unittest.TestCase):
             dens_f = td / "dens.sum"
             dens_f.write_text(f"Layout Primary Cell: {cell.name}\nRULECHECK DENS_1 ........ TOTAL Result Count = 0 (0)\nTOTAL DRC RuleChecks Executed: 1\nTOTAL DRC Results Generated: 0 (0)\n", encoding="utf-8")
             sim_f = td / "sim.json"
-            sim_f.write_text(json.dumps({"overall": "PASS", "metrics": [{"metric": "PM", "pre": 65.0, "post": 64.5, "status": "PASS"}]}), encoding="utf-8")
+            sim_f.write_text(
+                json.dumps(
+                    {
+                        "overall": "PASS",
+                        "extracted_netlist_sha256": hashlib.sha256(b"R1 n1 n2 1.0\nC1 n1 0 0.5f\n").hexdigest(),
+                        "corners": ["TT", "FF", "SS"],
+                        "temperatures": [-40, 27, 125],
+                        "corner_results": {
+                            "TT": {"PM": 64.5, "status": "PASS"},
+                            "FF": {"PM": 64.1, "status": "PASS"},
+                            "SS": {"PM": 64.8, "status": "PASS"},
+                        },
+                        "mc_samples": 100,
+                        "mc_failed_samples": 0,
+                        "mc_non_converged": 0,
+                        "metrics": [{"metric": "PM", "pre": 65.0, "post": 64.5, "status": "PASS"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
             ext_only = {
                 "bound_layout_sha256": cell.sha256(),
                 "bound_gds_sha256": hashlib.sha256(gds_p.read_bytes()).hexdigest(),

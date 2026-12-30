@@ -106,7 +106,10 @@ class TestExamplesAndBackends(unittest.TestCase):
             pcell_code = il_pcell_p.read_text(encoding="utf-8")
             check_skill_paren_balance(pcell_code)
             self.assertIn('"smic18mmrf" "n18_ckt"', pcell_code)
-            self.assertIn("als_pcell_inst(", pcell_code)
+            self.assertTrue(
+                "als_pcell_inst_aligned(" in pcell_code or "als_pcell_inst(" in pcell_code,
+                "Expected native PCell instantiation call in emitted SKILL!",
+            )
 
     def test_example_05_smic18mmrf_design_lead_macro_passes_strict(self) -> None:
         smic_pdk_path = ROOT / "profiles" / "smic18mmrf.json"

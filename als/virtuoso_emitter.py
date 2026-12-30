@@ -105,13 +105,23 @@ def _device_to_pcell_meta(dev: DeviceInstance, pdk: PDKProfile) -> Tuple[str, st
             cdf_name, ptype = spec[0], spec[1]
             param_triples.append(_format_pcell_param(cdf_name, val, ptype))
     for extra_k, extra_spec in dspec.get("extra_pcell_params", {}).items():
-        param_triples.append(_format_pcell_param(extra_k, extra_spec["value"], extra_spec.get("type", "string")))
+        val_ex = extra_spec["value"]
+        if extra_k == "connectGates" and str(dev.params.get("gate_side", "")).lower() == "bottom":
+            val_ex = "Bottom"
+        param_triples.append(_format_pcell_param(extra_k, val_ex, extra_spec.get("type", "string")))
 
     plist_expr = f"list({' '.join(param_triples)})" if param_triples else "nil"
-    call_str = (
-        f'als_pcell_inst(cv "{dev.name}" "{pdk_lib}" "{pdk_cell}" '
-        f'{dev.x0:.4f} {dev.y0:.4f} "{dev.orientation}" {plist_expr})'
-    )
+    align_mode = str(dspec.get("pcell_align_mode", "origin"))
+    if align_mode != "origin":
+        call_str = (
+            f'als_pcell_inst_aligned(cv "{dev.name}" "{pdk_lib}" "{pdk_cell}" '
+            f'{dev.x0:.4f} {dev.y0:.4f} {dev.x1:.4f} {dev.y1:.4f} "{dev.orientation}" {plist_expr} "{align_mode}" {float(pdk.mfg_grid_um):.4f})'
+        )
+    else:
+        call_str = (
+            f'als_pcell_inst(cv "{dev.name}" "{pdk_lib}" "{pdk_cell}" '
+            f'{dev.x0:.4f} {dev.y0:.4f} "{dev.orientation}" {plist_expr})'
+        )
     return call_str, pdk_lib, pdk_cell, plist_expr
 
 
@@ -158,6 +168,9 @@ def emit_virtuoso_skill(
     for lyr, spec in pdk.layers.items():
         vname = spec.get("virtuoso_name", lyr)
         lines.append(f'als_reg_layer("{lyr}" "{vname}" "drawing")')
+        ptxt = spec.get("pin_text_layer")
+        if ptxt:
+            lines.append(f'als_reg_pin_text_layer("{lyr}" "{ptxt}" "drawing")')
     for vname, vspec in pdk.vias.items():
         vdef = vspec.get("virtuoso_via_def", vname)
         lines.append(
@@ -179,8 +192,12 @@ def emit_virtuoso_skill(
         lines.append("    ;; 1. Native Foundry PDK PCell device instances + deep OA master/CDF/bbox/pin-shape readback verification")
         for dev in cell.devices:
             pcall, pdk_lib, pdk_cell, plist_expr = _device_to_pcell_meta(dev, pdk)
-            exp_w = max(0.01, dev.x1 - dev.x0)
-            exp_h = max(0.01, dev.y1 - dev.y0)
+            base_kind = dev.kind.replace("dummy_", "")
+            if base_kind == "res":
+                base_kind = "resistor"
+            _, dspec_r = pdk.resolve_device_pcell_spec(base_kind, model=str(dev.params.get("model") or "").strip())
+            exp_w = max(0.01, (dev.x1 - dev.x0) + float(dspec_r.get("pcell_bbox_extra_w_um", 0.0)))
+            exp_h = max(0.01, (dev.y1 - dev.y0) + float(dspec_r.get("pcell_bbox_extra_h_um", 0.0)))
             term_names = [t for t in ("S", "D", "G", "TOP", "BOT", "PLUS", "MINUS", "E", "B", "C") if t in dev.terminals]
             tlist_expr = ("list(" + " ".join(f'"{t}"' for t in term_names) + ")") if term_names else "nil"
             lines.append(f"    inst = {pcall}")
@@ -210,15 +227,24 @@ def emit_virtuoso_skill(
         for dev in cell.devices:
             if dev.is_dummy:
                 continue
+            base_kind = dev.kind.replace("dummy_", "")
+            if base_kind == "res":
+                base_kind = "resistor"
+            _, dspec_l = pdk.resolve_device_pcell_spec(base_kind, model=str(dev.params.get("model") or "").strip())
+            pcell_pin_lyrs = dspec_l.get("pcell_pin_layers", {}) if isinstance(dspec_l.get("pcell_pin_layers"), dict) else {}
             tlyrs = dev.params.get("terminal_layers", {}) if isinstance(dev.params.get("terminal_layers"), dict) else {}
-            is_mos = dev.kind.replace("dummy_", "") in ("nmos", "pmos", "rf_nmos", "rf_pmos", "dnw_nmos")
+            is_mos = base_kind in ("nmos", "pmos", "rf_nmos", "rf_pmos", "dnw_nmos")
             for tname in dev.terminals:
                 if tname == "B" and is_mos:
                     continue
                 tnet = dev.nets.get(tname, "")
                 if not tnet:
                     continue
-                tlyr = str(tlyrs.get(tname, "M6" if (dev.kind == "mim_cap" and tname == "PLUS") else ("M5" if (dev.kind == "mim_cap" and tname == "MINUS") else "M1")))
+                tlyr = str(
+                    pcell_pin_lyrs.get(tname)
+                    or tlyrs.get(tname)
+                    or ("M6" if (base_kind == "mim_cap" and tname == "PLUS") else ("M5" if (base_kind == "mim_cap" and tname == "MINUS") else "M1"))
+                )
                 lines.append(
                     f'    als_verify_terminal_landing(cv instTbl["{dev.name}"] "{dev.name}" "{tname}" "{tlyr}" "{tnet}" 0.02 t)'
                 )
