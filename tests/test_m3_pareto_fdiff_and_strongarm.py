@@ -466,6 +466,98 @@ class TestM3ParetoFdiffStrongARM(unittest.TestCase):
                 {v.code for v in rep_mut.gates["gate6_artifacts"].violations},
             )
 
+    def test_07_m31_real_perf_selector_strict_evidence_and_blocked_controls(self) -> None:
+        """M3.1 anti-false-pass regression suite covering all 5 review counterexamples + BLOCKED controls."""
+        standard = "V1"
+        base = {
+            "verification_standard": standard,
+            "drc_clean": True,
+            "lvs_clean": True,
+            "gain": 41.0,
+            "delay": 10.0,
+        }
+        cands = [{"id": "new", "geometry_fingerprint": "a" * 64, "feasible": True}]
+        good_baseline = dict(base, id="old", gain=40.0)
+        hard_specs = {"gain": {"min": 40.0}}
+        real_objs = [("gain", "max", 0.01)]
+        guards = {"delay": {"direction": "min", "max_regression": 1.0}}
+
+        def _run(perf_override=None, omit=(), baseline_override=good_baseline):
+            perf = {k: v for k, v in base.items() if k not in omit}
+            if perf_override:
+                perf.update(perf_override)
+            return select_candidate_with_real_performance(
+                cands,
+                {"new": perf},
+                verification_standard=standard,
+                hard_specs=hard_specs,
+                real_objectives=real_objs,
+                baseline=baseline_override,
+                regression_guards=guards,
+            )
+
+        # 7a. Positive control: complete valid evidence -> SELECT_CANDIDATE("new")
+        r_ok = _run()
+        self.assertEqual(r_ok["decision"], "SELECT_CANDIDATE")
+        self.assertEqual(r_ok["selected_id"], "new")
+
+        # 7b. Original 4 negative controls + 5 review false-pass counterexamples + strict type/Inf controls
+        #     With a valid baseline ("old"), EVERY one MUST refuse "new" and retain "old"!
+        reject_cases = [
+            ("explicit_drc_fail", (), {"drc_clean": False}),
+            ("explicit_lvs_fail", (), {"lvs_clean": False}),
+            ("wrong_standard", (), {"verification_standard": "V0"}),
+            ("known_regression", (), {"delay": 15.0}),
+            ("missing_drc_lvs", ("drc_clean", "lvs_clean"), {}),
+            ("numeric_zero_flags", (), {"drc_clean": 0, "lvs_clean": 0}),
+            ("numeric_one_flags", (), {"drc_clean": 1, "lvs_clean": 1}),
+            ("string_true_flags", (), {"drc_clean": "true", "lvs_clean": "true"}),
+            ("missing_requested_standard", ("verification_standard",), {}),
+            ("empty_requested_standard", (), {"verification_standard": "   "}),
+            ("missing_guarded_delay", ("delay",), {}),
+            ("nan_guarded_delay", (), {"delay": float("nan")}),
+            ("inf_guarded_delay", (), {"delay": float("inf")}),
+            ("neg_inf_guarded_delay", (), {"delay": float("-inf")}),
+            ("bool_guarded_delay", (), {"delay": True}),
+            ("str_guarded_delay", (), {"delay": "10.0"}),
+        ]
+        for label, omit_k, edits in reject_cases:
+            res = _run(perf_override=edits, omit=omit_k)
+            self.assertNotEqual(res["selected_id"], "new", f"{label} falsely selected 'new': {res}")
+            self.assertEqual(res["selected_id"], "old", f"{label} should fall back to valid baseline 'old': {res}")
+
+        # 7c. Incomplete historical baseline MUST NOT be eligible for rollback AND insufficient evidence -> BLOCKED!
+        #     Case 1: Both candidate and baseline lack DRC/LVS -> BLOCKED (selected_id=None)
+        bad_base_no_drc = {k: v for k, v in good_baseline.items() if k not in ("drc_clean", "lvs_clean")}
+        r_blk1 = _run(omit=("drc_clean", "lvs_clean"), baseline_override=bad_base_no_drc)
+        self.assertEqual(r_blk1["decision"], "BLOCKED")
+        self.assertIsNone(r_blk1["selected_id"])
+        self.assertFalse(r_blk1["baseline_eligible"])
+
+        #     Case 2: Same-standard baseline missing guarded 'delay' (even when candidate is valid!) -> BLOCKED!
+        bad_base_no_delay = {k: v for k, v in good_baseline.items() if k != "delay"}
+        r_blk2 = _run(baseline_override=bad_base_no_delay)
+        self.assertEqual(r_blk2["decision"], "BLOCKED")
+        self.assertIsNone(r_blk2["selected_id"])
+        self.assertFalse(r_blk2["baseline_eligible"])
+
+        #     Case 3: Same-standard baseline with NaN guarded 'delay' -> BLOCKED!
+        bad_base_nan = dict(good_baseline, delay=float("nan"))
+        r_blk3 = _run(baseline_override=bad_base_nan)
+        self.assertEqual(r_blk3["decision"], "BLOCKED")
+        self.assertIsNone(r_blk3["selected_id"])
+        self.assertFalse(r_blk3["baseline_eligible"])
+
+        #     Case 4: No baseline + candidate missing verification_standard -> BLOCKED!
+        r_blk4 = _run(omit=("verification_standard",), baseline_override=None)
+        self.assertEqual(r_blk4["decision"], "BLOCKED")
+        self.assertIsNone(r_blk4["selected_id"])
+
+        #     Case 5: No baseline + complete valid evidence that genuinely fails gain spec -> NO_FEASIBLE_CANDIDATE!
+        r_nofeas = _run(perf_override={"gain": 35.0}, baseline_override=None)
+        self.assertEqual(r_nofeas["decision"], "NO_FEASIBLE_CANDIDATE")
+        self.assertIsNone(r_nofeas["selected_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

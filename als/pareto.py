@@ -232,29 +232,84 @@ def compute_pareto_frontier(
     }
 
 
+def _is_strict_bool_true(val: Any) -> bool:
+    """Return True strictly iff `val` is Python boolean True (rejects 1, 0, None, 'true', etc.)."""
+    return isinstance(val, bool) and val is True
+
+
+def _finite_number(val: Any) -> Optional[float]:
+    """Return float(val) strictly iff `val` is a finite non-boolean numeric value, else None."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fv = float(val)
+    return fv if math.isfinite(fv) else None
+
+
+def _check_verification_standard(
+    perf: Mapping[str, Any],
+    required_standard: str,
+) -> Optional[str]:
+    """When `required_standard` is non-empty, require an exact matching non-empty string standard."""
+    req = required_standard.strip() if isinstance(required_standard, str) else ""
+    if not req:
+        return None
+    raw_std = perf.get("verification_standard")
+    if not isinstance(raw_std, str) or not raw_std.strip():
+        return f"MISSING_VERIFICATION_STANDARD:required={req}"
+    if raw_std.strip() != req:
+        return f"VERIFICATION_STANDARD_MISMATCH:{raw_std.strip()}!={req}"
+    return None
+
+
 def _check_hard_specs(
     perf: Mapping[str, Any],
     hard_specs: Mapping[str, Mapping[str, float]],
-) -> List[str]:
-    """Check real PEX/post-sim metrics against L0/L1 hard specification bounds."""
-    failures: List[str] = []
-    if perf.get("drc_clean") is False:
-        failures.append("L0_DRC_FAIL")
-    if perf.get("lvs_clean") is False:
-        failures.append("L0_LVS_FAIL")
+) -> Tuple[List[str], List[str]]:
+    """Check real PEX/post-sim metrics against L0/L1 hard specification bounds.
+
+    Returns `(evidence_errors, spec_failures)`:
+      - `evidence_errors`: missing/non-boolean `drc_clean`/`lvs_clean` or missing/non-finite spec metrics
+      - `spec_failures`: explicit `drc_clean=False`/`lvs_clean=False` or out-of-bound finite spec metrics
+    """
+    evidence_errors: List[str] = []
+    spec_failures: List[str] = []
+
+    drc_val = perf.get("drc_clean")
+    if drc_val is False:
+        spec_failures.append("L0_DRC_FAIL")
+    elif not _is_strict_bool_true(drc_val):
+        evidence_errors.append(f"L0_DRC_MISSING_OR_INVALID:{drc_val!r}")
+
+    lvs_val = perf.get("lvs_clean")
+    if lvs_val is False:
+        spec_failures.append("L0_LVS_FAIL")
+    elif not _is_strict_bool_true(lvs_val):
+        evidence_errors.append(f"L0_LVS_MISSING_OR_INVALID:{lvs_val!r}")
+
     for metric, bounds in hard_specs.items():
-        val = perf.get(metric)
-        if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
-            failures.append(f"MISSING_SPEC_METRIC:{metric}")
+        fv = _finite_number(perf.get(metric))
+        if fv is None:
+            evidence_errors.append(f"MISSING_OR_INVALID_SPEC_METRIC:{metric}")
             continue
-        fv = float(val)
         if "min" in bounds and fv < float(bounds["min"]) - 1e-9:
-            failures.append(f"SPEC_MIN_FAIL:{metric}={fv:.4g}<{float(bounds['min']):.4g}")
+            spec_failures.append(f"SPEC_MIN_FAIL:{metric}={fv:.4g}<{float(bounds['min']):.4g}")
         if "max" in bounds and fv > float(bounds["max"]) + 1e-9:
-            failures.append(f"SPEC_MAX_FAIL:{metric}={fv:.4g}>{float(bounds['max']):.4g}")
+            spec_failures.append(f"SPEC_MAX_FAIL:{metric}={fv:.4g}>{float(bounds['max']):.4g}")
         if "abs_max" in bounds and abs(fv) > float(bounds["abs_max"]) + 1e-9:
-            failures.append(f"SPEC_ABS_MAX_FAIL:|{metric}|={abs(fv):.4g}>{float(bounds['abs_max']):.4g}")
-    return failures
+            spec_failures.append(f"SPEC_ABS_MAX_FAIL:|{metric}|={abs(fv):.4g}>{float(bounds['abs_max']):.4g}")
+    return evidence_errors, spec_failures
+
+
+def _check_guard_evidence(
+    perf: Mapping[str, Any],
+    guards: Mapping[str, Dict[str, Any]],
+) -> List[str]:
+    """Ensure EVERY metric declared in `regression_guards` has a valid finite numeric value."""
+    missing: List[str] = []
+    for metric in guards:
+        if _finite_number(perf.get(metric)) is None:
+            missing.append(f"MISSING_OR_INVALID_GUARD_METRIC:{metric}")
+    return missing
 
 
 def select_candidate_with_real_performance(
@@ -269,26 +324,27 @@ def select_candidate_with_real_performance(
 ) -> Dict[str, Any]:
     """Select the winning layout candidate from physically distinct candidates using REAL PEX/post-sim data.
 
-    Enforces:
+    Strict anti-false-pass guarantees:
       1. Physical-fingerprint deduplication before decision.
-      2. L0/L1 hard spec filtering (`drc_clean`, `lvs_clean`, real post-sim specs).
-      3. Multi-objective Pareto non-dominated screening over `real_objectives`.
-      4. Same-verification-standard historical baseline protection:
-         - If `baseline` exists, carries matching `verification_standard`, and passes all `hard_specs`,
-           any candidate that regresses any metric in `regression_guards` beyond `max_regression`
-           is rejected -> returns `decision="KEEP_BASELINE_ROLLBACK"` even if the candidate has
-           a higher proxy `quality_score`!
-         - If `baseline` fails the current `verification_standard` or `hard_specs` (e.g., an outdated
-           baseline that skipped a newly enforced check), baseline protection is explicitly revoked
-           (`baseline_eligible=False`) and re-verification is required!
+      2. Strict boolean `drc_clean is True` and `lvs_clean is True` required (missing, None, 0, 1, or str rejected!).
+      3. When `verification_standard` is specified, BOTH candidates and baseline MUST provide an exact
+         matching non-empty `verification_standard` string (omitting or empty string rejected!).
+      4. Every explicitly declared `regression_guards` metric MUST have valid finite numeric data in BOTH
+         candidate and baseline (missing, None, NaN, Inf, bool, or non-numeric NEVER skips protection!).
+      5. Same-verification-standard historical baseline protection (`KEEP_BASELINE_ROLLBACK` /
+         `KEEP_BASELINE_NO_FEASIBLE_CANDIDATE`), while an incomplete baseline is NEVER eligible for rollback.
+      6. Explicit `decision="BLOCKED"` whenever candidates and baseline both lack sufficient valid evidence
+         (or a same-standard baseline lacks valid guard evidence for explicitly declared `regression_guards`).
     """
     specs = hard_specs or {}
     guards = regression_guards or {}
+    req_std = verification_standard.strip() if isinstance(verification_standard, str) else ""
 
     # 1. Deduplicate candidates by geometry_fingerprint
     seen_fp: Dict[str, str] = {}
     unique_cands: List[Mapping[str, Any]] = []
     rejected: Dict[str, List[str]] = {}
+    candidate_evidence_blocked: Dict[str, List[str]] = {}
     for idx, c in enumerate(candidates):
         cid = str(c.get("id") or c.get("name") or f"cand_{idx}")
         fp = str(c.get("geometry_fingerprint") or "").strip()
@@ -299,53 +355,88 @@ def select_candidate_with_real_performance(
             seen_fp[fp] = cid
         unique_cands.append(c)
 
-    # 2. Evaluate real PEX/post-sim specs on every unique candidate
+    # 2. Evaluate real PEX/post-sim evidence & hard specs on every unique candidate
     passing: List[Dict[str, Any]] = []
     all_evals: Dict[str, Dict[str, Any]] = {}
     for idx, c in enumerate(unique_cands):
         cid = str(c.get("id") or c.get("name") or f"cand_{idx}")
         perf = real_perf_by_id.get(cid)
         if not isinstance(perf, Mapping):
-            rejected[cid] = ["MISSING_REAL_PEX_POSTSIM_DATA"]
+            errs = ["MISSING_REAL_PEX_POSTSIM_DATA"]
+            rejected[cid] = errs
+            candidate_evidence_blocked[cid] = errs
             continue
-        c_std = str(perf.get("verification_standard") or "")
-        if verification_standard and c_std and c_std != verification_standard:
-            rejected[cid] = [f"VERIFICATION_STANDARD_MISMATCH:{c_std}!={verification_standard}"]
-            continue
-        spec_fails = _check_hard_specs(perf, specs)
+
+        ev_errs: List[str] = []
+        std_err = _check_verification_standard(perf, req_std)
+        if std_err:
+            ev_errs.append(std_err)
+        spec_ev_errs, spec_fails = _check_hard_specs(perf, specs)
+        ev_errs.extend(spec_ev_errs)
+        guard_ev_errs = _check_guard_evidence(perf, guards)
+        ev_errs.extend(guard_ev_errs)
+        for obj_k, _obj_dir, _obj_tol in real_objectives:
+            if _finite_number(perf.get(obj_k)) is None:
+                ev_errs.append(f"MISSING_OR_INVALID_OBJECTIVE_METRIC:{obj_k}")
+
+        all_fails = ev_errs + spec_fails
+        finite_nums = {
+            k: fv
+            for k, v in perf.items()
+            for fv in (_finite_number(v),)
+            if fv is not None
+        }
         entry = {
             "id": cid,
-            "feasible": len(spec_fails) == 0,
+            "feasible": len(all_fails) == 0,
             "geometry_fingerprint": str(c.get("geometry_fingerprint") or ""),
-            "proxy_quality_score": float(c.get("quality_score") or 0.0),
-            "spec_failures": spec_fails,
-            **{k: v for k, v in perf.items() if isinstance(v, (int, float)) and not isinstance(v, bool)},
+            "proxy_quality_score": float(_finite_number(c.get("quality_score")) or 0.0),
+            "spec_failures": all_fails,
+            **finite_nums,
         }
         all_evals[cid] = entry
-        if spec_fails:
-            rejected[cid] = spec_fails
+        if all_fails:
+            rejected[cid] = all_fails
+            if ev_errs:
+                candidate_evidence_blocked[cid] = ev_errs
         else:
             passing.append(entry)
 
-    # 3. Validate historical baseline eligibility under the EXACT SAME verification standard & hard specs
+    # 3. Validate historical baseline eligibility under the EXACT SAME verification standard, hard specs & guards
     baseline_id = str(baseline.get("id") or "HISTORICAL_BASELINE") if isinstance(baseline, Mapping) else ""
     baseline_eligible = False
     baseline_ineligible_reason = ""
+    baseline_evidence_insufficient = False
+    baseline_guard_evidence_blocked = False
     if isinstance(baseline, Mapping):
-        b_std = str(baseline.get("verification_standard") or "")
-        if verification_standard and b_std != verification_standard:
-            baseline_ineligible_reason = (
-                f"BASELINE_STANDARD_MISMATCH: baseline='{b_std}' != current='{verification_standard}' "
-                "(re-verification under current standard required before baseline protection applies)"
-            )
+        b_std_err = _check_verification_standard(baseline, req_std)
+        if b_std_err:
+            raw_b_std = baseline.get("verification_standard")
+            if not isinstance(raw_b_std, str) or not raw_b_std.strip():
+                baseline_evidence_insufficient = True
+                baseline_ineligible_reason = (
+                    f"BASELINE_MISSING_VERIFICATION_STANDARD: required='{req_std}' "
+                    "(incomplete baseline cannot be trusted for rollback)"
+                )
+            else:
+                baseline_ineligible_reason = (
+                    f"BASELINE_STANDARD_MISMATCH: baseline='{raw_b_std.strip()}' != current='{req_std}' "
+                    "(re-verification under current standard required before baseline protection applies)"
+                )
         else:
-            b_fails = _check_hard_specs(baseline, specs)
-            if b_fails:
-                baseline_ineligible_reason = "BASELINE_FAILED_CURRENT_HARD_SPECS:" + ",".join(b_fails)
+            b_ev_errs, b_spec_fails = _check_hard_specs(baseline, specs)
+            b_guard_errs = _check_guard_evidence(baseline, guards)
+            if b_ev_errs or b_guard_errs:
+                baseline_evidence_insufficient = True
+                if b_guard_errs and not b_ev_errs and not b_spec_fails:
+                    baseline_guard_evidence_blocked = True
+                baseline_ineligible_reason = "BASELINE_INSUFFICIENT_EVIDENCE:" + ",".join(b_ev_errs + b_guard_errs)
+            elif b_spec_fails:
+                baseline_ineligible_reason = "BASELINE_FAILED_CURRENT_HARD_SPECS:" + ",".join(b_spec_fails)
             else:
                 baseline_eligible = True
 
-    # 4. If no candidate passed real hard specs, fall back to eligible baseline or report NO_FEASIBLE_CANDIDATE
+    # 4. Handle zero passing candidates (either keep eligible baseline, BLOCKED on missing evidence, or NO_FEASIBLE)
     if not passing:
         if baseline_eligible:
             return {
@@ -356,7 +447,23 @@ def select_candidate_with_real_performance(
                 "real_pareto_frontier_ids": [],
                 "proxy_score_overridden": False,
                 "rejected_reasons": rejected,
-                "baseline_comparison": {"status": "kept_baseline_all_new_candidates_failed_specs"},
+                "baseline_comparison": {"status": "kept_baseline_all_new_candidates_failed_specs_or_evidence"},
+            }
+        # If no candidate passed AND evidence was insufficient (no valid baseline to fall back to) -> BLOCKED!
+        any_cand_ev_blocked = bool(candidate_evidence_blocked) or (len(unique_cands) == 0)
+        if any_cand_ev_blocked or baseline_evidence_insufficient:
+            return {
+                "decision": "BLOCKED",
+                "selected_id": None,
+                "baseline_eligible": False,
+                "baseline_ineligible_reason": baseline_ineligible_reason,
+                "real_pareto_frontier_ids": [],
+                "proxy_score_overridden": False,
+                "rejected_reasons": rejected,
+                "baseline_comparison": {
+                    "status": "blocked_insufficient_evidence",
+                    "candidate_evidence_errors": candidate_evidence_blocked,
+                },
             }
         return {
             "decision": "NO_FEASIBLE_CANDIDATE",
@@ -369,10 +476,26 @@ def select_candidate_with_real_performance(
             "baseline_comparison": {},
         }
 
+    # 4b. If a same-standard baseline passed DRC/LVS/hard_specs yet is missing explicitly guarded metrics,
+    #     NEVER silently skip regression protection -> return BLOCKED!
+    if baseline_guard_evidence_blocked:
+        return {
+            "decision": "BLOCKED",
+            "selected_id": None,
+            "baseline_eligible": False,
+            "baseline_ineligible_reason": baseline_ineligible_reason,
+            "real_pareto_frontier_ids": [],
+            "proxy_score_overridden": False,
+            "rejected_reasons": rejected,
+            "baseline_comparison": {
+                "status": "blocked_baseline_missing_regression_guard_evidence",
+                "reason": baseline_ineligible_reason,
+            },
+        }
+
     # 5. Compute real-performance Pareto frontier across all spec-passing candidates
     eff_objs = list(real_objectives)
     if not eff_objs:
-        # Infer sensible electrical objective directions from available keys
         for k, d, t in (
             ("vos_abs_mV", "min", 0.05),
             ("av0_dB", "max", 0.2),
@@ -409,16 +532,17 @@ def select_candidate_with_real_performance(
             cnt += 1
         return (acc / max(cnt, 1), str(entry["id"]))
 
-    # 6. Check regression guards against eligible historical baseline
+    # 6. Check regression guards against eligible historical baseline (strict finite numeric enforcement!)
     def _baseline_regressions(entry: Mapping[str, Any]) -> List[str]:
         if not baseline_eligible or not isinstance(baseline, Mapping):
             return []
         regs: List[str] = []
         for metric, gcfg in guards.items():
-            if metric not in baseline or metric not in entry:
+            b_val = _finite_number(baseline.get(metric))
+            c_val = _finite_number(entry.get(metric))
+            if b_val is None or c_val is None:
+                regs.append(f"MISSING_OR_INVALID_GUARD_METRIC:{metric}")
                 continue
-            b_val = float(baseline[metric])
-            c_val = float(entry[metric])
             direction = str(gcfg.get("direction", "max"))
             max_reg = float(gcfg.get("max_regression", 0.0))
             if direction == "max" and c_val < b_val - max_reg - 1e-9:
