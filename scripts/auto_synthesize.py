@@ -40,6 +40,36 @@ def main() -> int:
     ap.add_argument("--current-source", default="ESTIMATED", choices=("ESTIMATED", "SPEC_BOUNDED", "DC_OP_VERIFIED", "TRANSIENT_VERIFIED"))
     ap.add_argument("--sa-iters", type=int, default=180, help="SA iterations per floorplan family")
     ap.add_argument("--seed", type=int, default=2026, help="Deterministic random seed")
+    ap.add_argument(
+        "--strategy-preset",
+        choices=("auto", "off"),
+        default="auto",
+        help="Default optimization strategy preset when not overridden by CLI/plan/intent (default: auto)",
+    )
+    ap.add_argument(
+        "--merge-implants",
+        choices=("on", "off", "auto"),
+        default=None,
+        help="Override SN/SP contiguous implant merging (CLI > plan > intent > preset)",
+    )
+    ap.add_argument(
+        "--share-diff-common-source",
+        choices=("on", "off", "auto"),
+        default=None,
+        help="Override differential-pair common-source diffusion abutment (CLI > plan > intent > preset)",
+    )
+    ap.add_argument(
+        "--cleanup-routing",
+        choices=("on", "off", "auto"),
+        default=None,
+        help="Override post-route collinear/fragment/duplicate-via cleanup (CLI > plan > intent > preset)",
+    )
+    ap.add_argument(
+        "--avoid-aggressor-overflight",
+        choices=("on", "off", "auto"),
+        default=None,
+        help="Override aggressor cross-layer overflight avoidance routing (CLI > plan > intent > preset)",
+    )
     ap.add_argument("--no-render", action="store_true", help="Skip PNG preview rendering")
     args = ap.parse_args()
 
@@ -58,6 +88,11 @@ def main() -> int:
         current_source=args.current_source,
         intent=intent_obj,
         plan=plan_obj,
+        strategy_preset=args.strategy_preset,
+        merge_implants=args.merge_implants,
+        share_diff_common_source=args.share_diff_common_source,
+        cleanup_routing=args.cleanup_routing,
+        avoid_aggressor_overflight=args.avoid_aggressor_overflight,
     )
 
     topo_p = out_dir / f"{args.top}_topology.json"
@@ -218,9 +253,11 @@ def main() -> int:
             (out_dir / "project_verify_report.json").write_text(json.dumps(equiv_report, indent=2), encoding="utf-8")
             proj_ok = equiv_report["status"] == "INTERNAL_CHECK_PASS"
 
+    strat_eff = res.summary.get("optimization_strategy", {}).get("effective", {})
     print(
         f"[AutoSynthesize] {args.top} -> {res.selected_candidate} ({res.selected_family}) "
-        f"strict={srep.verification_level} e2={res.resistive_audit.status} quality={srep.quality_score:.1f}/100"
+        f"strict={srep.verification_level} e2={res.resistive_audit.status} quality={srep.quality_score:.1f}/100 "
+        f"strategy={strat_eff}"
     )
     print(json.dumps(res.summary, indent=2))
 

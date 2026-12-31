@@ -4376,6 +4376,7 @@ def _evaluate_cleanup_degradation(
     max_crit_net_dc_fF: float = 0.08,
     max_diff_rc_mis_delta_pct: float = 0.25,
     max_coupling_proxy_delta: float = 0.25,
+    guard_via_inflation: bool = True,
 ) -> Dict[str, Any]:
     """Classify post-route cleanup deltas cleanly into L0_hard, L1_performance, and L2_preferences."""
     dc_tot = round(float(post_fgm["total_c_fF"]) - float(pre_fgm["total_c_fF"]), 4)
@@ -4462,7 +4463,7 @@ def _evaluate_cleanup_degradation(
         l1_failures.append("coupling_regressed:" + ",".join(coupling_breaches))
     if dc_tot > max_total_dc_fF:
         l1_failures.append(f"total_wire_c_regressed(+{dc_tot:.3f}fF>{max_total_dc_fF:.2f})")
-    if dvias_tot > 0:
+    if guard_via_inflation and dvias_tot > 0:
         l1_failures.append(f"cleanup_via_cuts_inflated(+{dvias_tot})")
 
     rollback_reason = ""
@@ -4664,6 +4665,135 @@ def cleanup_routing_geometry(
     }
 
 
+def _parse_strategy_toggle(val: Any, key_name: str) -> Optional[str]:
+    """Normalize bool/str strategy override to 'on' | 'off' | 'auto' | None."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return "on" if val else "off"
+    s = str(val).strip().lower()
+    if s in ("on", "true", "1", "yes", "enable", "enabled"):
+        return "on"
+    if s in ("off", "false", "0", "no", "disable", "disabled"):
+        return "off"
+    if s == "auto":
+        return "auto"
+    raise ValueError(f"Invalid optimization strategy toggle for '{key_name}': {val!r} (expected on|off|auto|bool)")
+
+
+def resolve_optimization_strategies(
+    topo: TopologyAnalysis,
+    circuit: ParsedCircuit,
+    *,
+    strategy_preset: str = "off",
+    merge_implants: Optional[Any] = None,
+    share_diff_common_source: Optional[Any] = None,
+    cleanup_routing: Optional[Any] = None,
+    avoid_aggressor_overflight: Optional[Any] = None,
+    plan: Optional[Dict[str, Any]] = None,
+    intent: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve independent M2 optimization switches with strict precedence:
+      1. Explicit caller/CLI override (`on` | `off` | `auto` | bool)
+      2. Frozen `plan.json["optimization_strategy"]`
+      3. Frozen `intent.json["optimization_strategy"]`
+      4. `strategy_preset` (`auto` | `off`)
+
+    Auto-decisions are strictly grounded in circuit topology and verified silicon tradeoffs:
+      - `merge_implants`: auto-ON when matched MOS arrays exist (0 area/via/DRC cost, L0 legality-guarded).
+      - `cleanup_routing`: auto-ON (redundant collinear/fragment/duplicate-via cleanup under L0/L1 rollback guard).
+      - `share_diff_common_source`: auto-OFF (real silicon tradeoff: area/vias/VINP-VINN mutual C/CMRR@10M -> opt-in).
+      - `avoid_aggressor_overflight`: auto-ON only on symmetric differential output topologies; auto-OFF on
+        single-ended asymmetric outputs (prevents single-sided output-to-input coupling asymmetry widening).
+    """
+    preset_norm = str(strategy_preset or "off").strip().lower()
+    if preset_norm not in ("auto", "off"):
+        raise ValueError(f"Unsupported strategy_preset={strategy_preset!r} (expected 'auto' or 'off')")
+
+    plan_strat = plan.get("optimization_strategy") if isinstance(plan, dict) and isinstance(plan.get("optimization_strategy"), dict) else {}
+    intent_strat = intent.get("optimization_strategy") if isinstance(intent, dict) and isinstance(intent.get("optimization_strategy"), dict) else {}
+
+    has_matched_mos = any(
+        b.flavor in ("nmos", "pmos") and b.matching_policy != "NONE"
+        for b in topo.blocks
+    )
+    port_set = set(circuit.ports)
+    supply_set = set(topo.power_nets) | set(topo.ground_nets)
+    # Detect symmetric differential output pair (both nets of a diff pair are non-supply output/regen ports
+    # driven by drains rather than pure input gates).
+    drain_nets = {
+        d.terminals.get("D", "")
+        for d in circuit.devices
+        if d.terminals.get("D", "") and d.terminals.get("D", "") not in supply_set
+    }
+    sym_diff_outputs = [
+        (a, b) for a, b in topo.diff_net_pairs
+        if a in port_set and b in port_set and a in drain_nets and b in drain_nets
+    ]
+
+    def _auto_decide(key: str) -> Tuple[bool, str]:
+        if key == "merge_implants":
+            if has_matched_mos:
+                return True, "auto: matched MOS arrays present; SN/SP merge has 0 area/via cost and L0 legality guard"
+            return False, "auto: no matched MOS arrays present"
+        if key == "cleanup_routing":
+            return True, "auto: post-route collinear/fragment/duplicate-via cleanup guarded by tiered L0/L1 rollback"
+        if key == "share_diff_common_source":
+            return False, "auto: L2 area/via/mutual-C/CMRR tradeoff (silicon-verified); opt-in via explicit flag/config"
+        if key == "avoid_aggressor_overflight":
+            if sym_diff_outputs:
+                return True, f"auto: symmetric differential output ports {sym_diff_outputs} support balanced overflight avoidance"
+            return False, "auto: single-ended/asymmetric output topology; avoid widening single-sided output-to-input coupling asymmetry"
+        return False, "auto: default off"
+
+    caller_map = {
+        "merge_implants": merge_implants,
+        "share_diff_common_source": share_diff_common_source,
+        "cleanup_routing": cleanup_routing,
+        "avoid_aggressor_overflight": avoid_aggressor_overflight,
+    }
+    decisions: Dict[str, Dict[str, Any]] = {}
+    effective: Dict[str, bool] = {}
+
+    for key in ("merge_implants", "share_diff_common_source", "cleanup_routing", "avoid_aggressor_overflight"):
+        c_tok = _parse_strategy_toggle(caller_map[key], key)
+        p_tok = _parse_strategy_toggle(plan_strat.get(key), f"plan.optimization_strategy.{key}") if key in plan_strat else None
+        i_tok = _parse_strategy_toggle(intent_strat.get(key), f"intent.optimization_strategy.{key}") if key in intent_strat else None
+
+        if c_tok is not None:
+            req_mode, src = c_tok, "caller_override"
+        elif p_tok is not None:
+            req_mode, src = p_tok, "plan_config"
+        elif i_tok is not None:
+            req_mode, src = i_tok, "intent_config"
+        else:
+            req_mode, src = preset_norm, f"preset:{preset_norm}"
+
+        if req_mode == "on":
+            eff, rationale = True, f"explicitly enabled via {src}"
+        elif req_mode == "off":
+            eff, rationale = False, f"explicitly disabled via {src}"
+        else:
+            eff, rationale = _auto_decide(key)
+
+        effective[key] = eff
+        decisions[key] = {
+            "requested": req_mode,
+            "effective": eff,
+            "source": src,
+            "auto_resolved": (req_mode == "auto"),
+            "rationale": rationale,
+        }
+
+    return {
+        "preset": preset_norm,
+        "precedence_order": ["caller_override", "plan_config", "intent_config", f"preset:{preset_norm}"],
+        "symmetric_diff_output_pairs": [list(p) for p in sym_diff_outputs],
+        "effective": effective,
+        "decisions": decisions,
+    }
+
+
 def synthesize_from_cdl(
     cdl_path: str | Path,
     top_cell: str,
@@ -4680,14 +4810,32 @@ def synthesize_from_cdl(
     max_feedback_iters: int = 1,
     intent: Optional[Dict[str, Any]] = None,
     plan: Optional[Dict[str, Any]] = None,
-    merge_implants: bool = False,
-    share_diff_common_source: bool = False,
-    cleanup_routing: bool = False,
+    merge_implants: Optional[Any] = None,
+    share_diff_common_source: Optional[Any] = None,
+    cleanup_routing: Optional[Any] = None,
+    avoid_aggressor_overflight: Optional[Any] = None,
+    strategy_preset: str = "off",
 ) -> SynthesisResult:
     """End-to-end verification-driven analog layout synthesis with closed-loop routing-feedback restructuring."""
     circuit = parse_cdl_subckt(cdl_path, top_cell, x_mos_models=x_mos_models)
     norm_devs, unsupported_errs = normalize_circuit(circuit, pdk)
     topo = analyze_circuit_topology(circuit, intent=intent, plan=plan)
+    strat_report = resolve_optimization_strategies(
+        topo,
+        circuit,
+        strategy_preset=strategy_preset,
+        merge_implants=merge_implants,
+        share_diff_common_source=share_diff_common_source,
+        cleanup_routing=cleanup_routing,
+        avoid_aggressor_overflight=avoid_aggressor_overflight,
+        plan=plan,
+        intent=intent,
+    )
+    eff_merge_implants = bool(strat_report["effective"]["merge_implants"])
+    eff_share_diff_source = bool(strat_report["effective"]["share_diff_common_source"])
+    eff_cleanup_routing = bool(strat_report["effective"]["cleanup_routing"])
+    eff_avoid_overflight = bool(strat_report["effective"]["avoid_aggressor_overflight"])
+    overflight_auto_selected = bool(strat_report["decisions"]["avoid_aggressor_overflight"]["auto_resolved"])
     # Fail closed if vertical substrate PNP in PDK has non-substrate collector connection
     if pdk.devices.get("bjt", {}).get("collector_must_be_substrate", False) and topo.ground_nets:
         gnd_s = set(topo.ground_nets)
@@ -4734,24 +4882,113 @@ def synthesize_from_cdl(
                     branch_currents_mA=branch_currents_mA,
                     intent=intent,
                     plan=plan,
-                    merge_implants=merge_implants,
-                    share_diff_common_source=share_diff_common_source,
+                    merge_implants=eff_merge_implants,
+                    share_diff_common_source=eff_share_diff_source,
                 )
                 if candidate_hooks and cand.name in candidate_hooks:
                     candidate_hooks[cand.name](cell, rspecs)
 
-                rrep = route_analog_nets(
-                    cell, pdk, rspecs,
-                    symmetry_axis_x=cand.symmetry_axis_x,
-                    pitch_um=adaptive_pitch,
-                    max_iters=14,
-                    allow_m4_fallback=True,
-                    hierarchy_tier=hierarchy_tier,
-                    aggressor_victim_pairs=av_tuples,
-                    avoid_aggressor_overflight=cleanup_routing,
-                )
-                cleanup_info: Dict[str, Any] = {"enabled": bool(cleanup_routing), "applied": False, "rolled_back": False}
-                if cleanup_routing:
+                # Separate whole-routing-strategy guard (`avoid_aggressor_overflight`) from post-route cleanup!
+                routing_strategy_guard: Dict[str, Any] = {
+                    "strategy": "avoid_aggressor_overflight",
+                    "enabled": bool(eff_avoid_overflight),
+                    "applied": False,
+                    "rolled_back": False,
+                    "reason": "disabled" if not eff_avoid_overflight else "evaluated",
+                }
+                if eff_avoid_overflight:
+                    base_cell = copy.deepcopy(cell)
+                    base_rspecs = copy.deepcopy(rspecs)
+                    rrep_base = route_analog_nets(
+                        base_cell, pdk, base_rspecs,
+                        symmetry_axis_x=cand.symmetry_axis_x,
+                        pitch_um=adaptive_pitch,
+                        max_iters=14,
+                        allow_m4_fallback=True,
+                        hierarchy_tier=hierarchy_tier,
+                        aggressor_victim_pairs=av_tuples,
+                        avoid_aggressor_overflight=False,
+                    )
+                    rrep_ov = route_analog_nets(
+                        cell, pdk, rspecs,
+                        symmetry_axis_x=cand.symmetry_axis_x,
+                        pitch_um=adaptive_pitch,
+                        max_iters=14,
+                        allow_m4_fallback=True,
+                        hierarchy_tier=hierarchy_tier,
+                        aggressor_victim_pairs=av_tuples,
+                        avoid_aggressor_overflight=True,
+                    )
+                    from ..verifier import verify_layout as _verify_layout_guard
+                    b_fgm = extract_final_per_net_metrics(base_cell, pdk)
+                    o_fgm = extract_final_per_net_metrics(cell, pdk)
+                    b_coup = _compute_coupling_proximity_proxies(base_cell, topo)
+                    o_coup = _compute_coupling_proximity_proxies(cell, topo)
+                    b_paud = audit_physical_equivalence(base_cell, circuit, pdk, power_nets=topo.power_nets, ground_nets=topo.ground_nets, check_drc_spacing=True)
+                    o_paud = audit_physical_equivalence(cell, circuit, pdk, power_nets=topo.power_nets, ground_nets=topo.ground_nets, check_drc_spacing=True)
+                    b_srep = _verify_layout_guard(base_cell, pdk, branch_currents_mA=branch_currents_mA, current_source=current_source)
+                    o_srep = _verify_layout_guard(cell, pdk, branch_currents_mA=branch_currents_mA, current_source=current_source)
+                    base_ok = (b_paud.status == "PASS" and b_srep.verification_level == "INTERNAL_CHECK_PASS" and rrep_base.grid_status == "GRID_ROUTING_PASS")
+                    ov_ok = (o_paud.status == "PASS" and o_srep.verification_level == "INTERNAL_CHECK_PASS" and rrep_ov.grid_status == "GRID_ROUTING_PASS")
+                    crit_nets_g = sorted({
+                        n for n, nc in topo.net_constraints.items()
+                        if nc.role in ("diff", "high_z", "regen", "clock", "output")
+                    } | {n for pair in topo.diff_net_pairs for n in pair})
+                    ev_rs = _evaluate_cleanup_degradation(
+                        base_ok, ov_ok, b_fgm, o_fgm, b_coup, o_coup, crit_nets_g,
+                        post_paud_status=o_paud.status, post_verify_level=o_srep.verification_level,
+                        max_total_dc_fF=0.50, max_crit_net_dc_fF=0.35,
+                        max_diff_rc_mis_delta_pct=0.50, max_coupling_proxy_delta=0.25,
+                        guard_via_inflation=False,
+                    )
+                    rs_payload = {k: v for k, v in ev_rs.items() if k != "rollback_reason"}
+                    l0_failed = not ev_rs["tier_checks"]["L0_hard"]["passed"]
+                    l1_failed = not ev_rs["tier_checks"]["L1_performance"]["passed"]
+                    if l0_failed:
+                        cell, rrep = base_cell, rrep_base
+                        routing_strategy_guard = {
+                            "strategy": "avoid_aggressor_overflight",
+                            "enabled": True,
+                            "applied": False,
+                            "rolled_back": True,
+                            "reason": ev_rs["rollback_reason"],
+                            **rs_payload,
+                        }
+                    elif l1_failed and overflight_auto_selected:
+                        cell, rrep = base_cell, rrep_base
+                        routing_strategy_guard = {
+                            "strategy": "avoid_aggressor_overflight",
+                            "enabled": True,
+                            "applied": False,
+                            "rolled_back": True,
+                            "reason": ev_rs["rollback_reason"],
+                            **rs_payload,
+                        }
+                    else:
+                        rrep = rrep_ov
+                        routing_strategy_guard = {
+                            "strategy": "avoid_aggressor_overflight",
+                            "enabled": True,
+                            "applied": True,
+                            "rolled_back": False,
+                            "reason": ("applied_with_l1_tradeoff_warnings" if l1_failed else "applied_and_verified"),
+                            **rs_payload,
+                        }
+                else:
+                    rrep = route_analog_nets(
+                        cell, pdk, rspecs,
+                        symmetry_axis_x=cand.symmetry_axis_x,
+                        pitch_um=adaptive_pitch,
+                        max_iters=14,
+                        allow_m4_fallback=True,
+                        hierarchy_tier=hierarchy_tier,
+                        aggressor_victim_pairs=av_tuples,
+                        avoid_aggressor_overflight=False,
+                    )
+                l1_stats["routing_strategy_guard"] = routing_strategy_guard
+
+                cleanup_info: Dict[str, Any] = {"enabled": bool(eff_cleanup_routing), "applied": False, "rolled_back": False}
+                if eff_cleanup_routing:
                     cell, c_res = cleanup_routing_geometry(
                         cell, pdk, circuit, topo,
                         branch_currents_mA=branch_currents_mA,
@@ -4883,7 +5120,7 @@ def synthesize_from_cdl(
 
     candidates = solve_floorplans(
         topo, pdk, n_sa_iters=n_sa_iters, seed=seed, top_k=3,
-        share_diff_common_source=share_diff_common_source,
+        share_diff_common_source=eff_share_diff_source,
     )
     cands_to_eval = candidates if evaluate_all_candidates else candidates[:1]
     eval_records = _eval_cand_batch(cands_to_eval)
@@ -4919,7 +5156,7 @@ def synthesize_from_cdl(
             fb_cands = solve_floorplans(
                 topo, pdk, n_sa_iters=max(80, n_sa_iters // 2), seed=seed + 17, top_k=2,
                 routing_feedback=fb_payload,
-                share_diff_common_source=share_diff_common_source,
+                share_diff_common_source=eff_share_diff_source,
             )
             fb_recs = _eval_cand_batch(fb_cands)
             unique_fb_recs = []
@@ -5034,7 +5271,9 @@ def synthesize_from_cdl(
         "routing_diag": win_extra.get("routing_diag", {}),
         "structural_critic": win_extra.get("structural_critic", {}),
         "routing_feedback_loop": fb_trace,
+        "optimization_strategy": strat_report,
         "implant_merge": win_extra.get("implant_merge", {}),
+        "routing_strategy_guard": win_extra.get("routing_strategy_guard", {}),
         "routing_cleanup": win_extra.get("routing_cleanup", {}),
     }
 

@@ -16,6 +16,7 @@ from als.engines.auto_synthesizer import (
     _evaluate_cleanup_degradation,
     cleanup_routing_geometry,
     extract_final_per_net_metrics,
+    resolve_optimization_strategies,
     synthesize_from_cdl,
 )
 from als.pex_diff import audit_pex_capacitance, load_cap_matrix, parse_calibre_pxi_capacitance
@@ -27,7 +28,7 @@ from als.primitives import add_mos_unit, merge_contiguous_implants, mos_unit_foo
 from als.project_verifier import verify_project
 from als.renderer import render_inspection_suite, render_svg
 from als.verifier import sha256_file, verify_layout
-from als.virtuoso_emitter import check_skill_paren_balance, emit_virtuoso_skill
+from als.virtuoso_emitter import check_skill_paren_balance, compute_skill_hashes, emit_virtuoso_skill
 from als.virtuoso_runner import build_external_signoff_ledger, emit_layered_capture_skill
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -598,6 +599,127 @@ ends PM_OTA5\\%VINP
         bad_vias["total_via_cuts"] = 102
         ev_v = _evaluate_cleanup_degradation(True, True, base_fgm, bad_vias, base_coup, base_coup, crit)
         self.assertIn("cleanup_via_cuts_inflated(+2)", ev_v["rollback_reason"])
+
+    # ------------------------------------------------------------------
+    # 9. M2.1: Decoupled cleanup_routing vs avoid_aggressor_overflight + Separate Guards
+    # ------------------------------------------------------------------
+    def test_09_decoupled_cleanup_vs_overflight_and_separate_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdl_p = Path(td) / "OTA5.cdl"
+            cdl_p.write_text(OTA5_CDL, encoding="utf-8")
+
+            r00 = synthesize_from_cdl(cdl_p, "OTA5", self.pdk, n_sa_iters=60, seed=2026, cleanup_routing=False, avoid_aggressor_overflight=False)
+            r10 = synthesize_from_cdl(cdl_p, "OTA5", self.pdk, n_sa_iters=60, seed=2026, cleanup_routing=True, avoid_aggressor_overflight=False)
+            r01 = synthesize_from_cdl(cdl_p, "OTA5", self.pdk, n_sa_iters=60, seed=2026, cleanup_routing=False, avoid_aggressor_overflight=True)
+            r11 = synthesize_from_cdl(cdl_p, "OTA5", self.pdk, n_sa_iters=60, seed=2026, cleanup_routing=True, avoid_aggressor_overflight=True)
+
+            for r in (r00, r10, r01, r11):
+                self.assertTrue(r.summary["overall_feasible"])
+                self.assertIn("routing_strategy_guard", r.summary)
+                self.assertIn("routing_cleanup", r.summary)
+                self.assertIn("optimization_strategy", r.summary)
+
+            # Verify switches are genuinely decoupled
+            self.assertFalse(r10.summary["routing_strategy_guard"]["enabled"])
+            self.assertTrue(r10.summary["routing_cleanup"]["enabled"])
+            self.assertTrue(r01.summary["routing_strategy_guard"]["enabled"])
+            self.assertFalse(r01.summary["routing_cleanup"]["enabled"])
+            self.assertTrue(r11.summary["routing_strategy_guard"]["enabled"])
+            self.assertTrue(r11.summary["routing_cleanup"]["enabled"])
+            # Pure cleanup A10 must NEVER increase via count relative to A00
+            self.assertLessEqual(r10.summary["final_total_via_cuts"], r00.summary["final_total_via_cuts"])
+
+    # ------------------------------------------------------------------
+    # 10. M2.1: CLI Optimization Strategy Precedence (CLI > plan > intent > preset:auto)
+    # ------------------------------------------------------------------
+    def test_10_cli_strategy_precedence_and_auto_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            cdl_p = tdir / "OTA5.cdl"
+            cdl_p.write_text(OTA5_CDL, encoding="utf-8")
+            circ = parse_cdl_subckt(cdl_p, "OTA5")
+            from als.engines.topology_analyzer import analyze_circuit_topology
+            topo = analyze_circuit_topology(circ)
+
+            # 1. Auto preset on single-ended OTA5: merge=True, cleanup=True, share_diff=False, overflight=False
+            rep_auto = resolve_optimization_strategies(topo, circ, strategy_preset="auto")
+            self.assertTrue(rep_auto["effective"]["merge_implants"])
+            self.assertTrue(rep_auto["effective"]["cleanup_routing"])
+            self.assertFalse(rep_auto["effective"]["share_diff_common_source"])
+            self.assertFalse(rep_auto["effective"]["avoid_aggressor_overflight"])
+
+            # 2. Precedence: caller > plan > intent > preset
+            intent_s = {"optimization_strategy": {"merge_implants": "off", "share_diff_common_source": "on", "cleanup_routing": "off"}}
+            plan_s = {"optimization_strategy": {"merge_implants": "on", "cleanup_routing": "on"}}
+            rep_prec = resolve_optimization_strategies(
+                topo, circ, strategy_preset="auto",
+                plan=plan_s, intent=intent_s,
+                cleanup_routing="off",  # caller overrides plan=on!
+            )
+            self.assertTrue(rep_prec["effective"]["merge_implants"])
+            self.assertEqual(rep_prec["decisions"]["merge_implants"]["source"], "plan_config")
+            self.assertTrue(rep_prec["effective"]["share_diff_common_source"])
+            self.assertEqual(rep_prec["decisions"]["share_diff_common_source"]["source"], "intent_config")
+            self.assertFalse(rep_prec["effective"]["cleanup_routing"])
+            self.assertEqual(rep_prec["decisions"]["cleanup_routing"]["source"], "caller_override")
+
+            # 3. End-to-end general CLI with default --strategy-preset auto AND explicit CLI override
+            out_auto = tdir / "cli_auto"
+            p_auto = subprocess.run(
+                [
+                    sys.executable, "-B", str(ROOT / "scripts" / "auto_synthesize.py"),
+                    "--cdl", str(cdl_p), "--top", "OTA5", "--pdk", str(SMIC_PDK_PATH),
+                    "--out", str(out_auto), "--mode", "engineering",
+                    "--seed", "2026", "--sa-iters", "60", "--no-render",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_auto.returncode, 0, p_auto.stdout + p_auto.stderr)
+            s_auto = json.loads((out_auto / "OTA5_synthesis_report.json").read_text(encoding="utf-8"))["summary"]
+            self.assertTrue(s_auto["optimization_strategy"]["effective"]["merge_implants"])
+            self.assertTrue(s_auto["optimization_strategy"]["effective"]["cleanup_routing"])
+            self.assertFalse(s_auto["optimization_strategy"]["effective"]["share_diff_common_source"])
+            self.assertFalse(s_auto["optimization_strategy"]["effective"]["avoid_aggressor_overflight"])
+            self.assertGreaterEqual(s_auto["implant_merge"]["clusters_merged"], 2)
+
+            out_ovr = tdir / "cli_ovr"
+            p_ovr = subprocess.run(
+                [
+                    sys.executable, "-B", str(ROOT / "scripts" / "auto_synthesize.py"),
+                    "--cdl", str(cdl_p), "--top", "OTA5", "--pdk", str(SMIC_PDK_PATH),
+                    "--out", str(out_ovr), "--mode", "engineering",
+                    "--merge-implants", "off", "--cleanup-routing", "off",
+                    "--seed", "2026", "--sa-iters", "60", "--no-render",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_ovr.returncode, 0, p_ovr.stdout + p_ovr.stderr)
+            s_ovr = json.loads((out_ovr / "OTA5_synthesis_report.json").read_text(encoding="utf-8"))["summary"]
+            self.assertFalse(s_ovr["optimization_strategy"]["effective"]["merge_implants"])
+            self.assertEqual(s_ovr["optimization_strategy"]["decisions"]["merge_implants"]["source"], "caller_override")
+            self.assertFalse(s_ovr["optimization_strategy"]["effective"]["cleanup_routing"])
+
+    # ------------------------------------------------------------------
+    # 11. M2.1: Honest Raw vs Normalized Effective-Instruction SKILL Hash Binding
+    # ------------------------------------------------------------------
+    def test_11_skill_effective_instruction_hash_normalization(self) -> None:
+        sk_a = (
+            ";; Cell: OTA5 | IR SHA-256: aaaa\n"
+            'load("/tmp/run1/analog_lay_lib.il")\n\n'
+            'als_rect(cv "M1" 0.0 0.0 1.0 1.0)\n'
+            'dbSave(cv)\n'
+        )
+        sk_b = (
+            ";; Cell: OTA5 | IR SHA-256: bbbb\n"
+            'load("/tmp/run2/analog_lay_lib.il")\n'
+            'als_rect(cv "M1" 0.0 0.0 1.0 1.0)\n'
+            'dbSave(cv)\n'
+        )
+        sk_mut = sk_b.replace("1.0 1.0", "1.0 1.1")
+        ha, hb, hm = compute_skill_hashes(sk_a), compute_skill_hashes(sk_b), compute_skill_hashes(sk_mut)
+        self.assertNotEqual(ha["raw_lf_sha256"], hb["raw_lf_sha256"])
+        self.assertEqual(ha["effective_instructions_sha256"], hb["effective_instructions_sha256"])
+        self.assertNotEqual(hb["effective_instructions_sha256"], hm["effective_instructions_sha256"])
 
 
 if __name__ == "__main__":

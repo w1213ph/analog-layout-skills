@@ -304,3 +304,33 @@ def emit_virtuoso_skill(
     check_skill_paren_balance(code)
     out.write_text(code, encoding="utf-8")
     return out
+
+
+def normalize_skill_effective_instructions(code: str) -> str:
+    """Normalize a Virtuoso SKILL script to its comment-free, load-path-independent executable instructions.
+
+    Strips `;;` comment lines, blank lines, and the `load("...")` helper path wrapper while preserving
+    100% of executable PDK registrations, cell open/save calls, PCell instantiations, shapes, vias,
+    pins, labels, and OA readback calls.
+    """
+    import re
+    eff_lines: list[str] = []
+    for raw in code.replace("\r\n", "\n").splitlines():
+        s = raw.strip()
+        if not s or s.startswith(";;"):
+            continue
+        if re.match(r'^load\(".*"\)$', s):
+            continue
+        eff_lines.append(s)
+    return "\n".join(eff_lines) + "\n"
+
+
+def compute_skill_hashes(code: str) -> dict[str, str]:
+    """Return both raw LF-normalized SHA-256 and comment/load-path-normalized effective-instruction SHA-256."""
+    import hashlib
+    raw_lf = code.replace("\r\n", "\n").encode("utf-8")
+    eff_lf = normalize_skill_effective_instructions(code).encode("utf-8")
+    return {
+        "raw_lf_sha256": hashlib.sha256(raw_lf).hexdigest(),
+        "effective_instructions_sha256": hashlib.sha256(eff_lf).hexdigest(),
+    }
