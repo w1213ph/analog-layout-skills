@@ -600,6 +600,7 @@ def inspect_gds_integrity(
         }
     ok = (total_shapes > 0) and (total_offgrid == 0)
     reason = "OK" if ok else ("EMPTY_GDS" if total_shapes == 0 else f"ABSOLUTE_OFFGRID_VERTICES({total_offgrid})")
+    texts_out = sorted({t["text"] for tlist in data["cells"][top_cell]["texts"].values() for t in tlist})
     return {
         "status": "PASS" if ok else "FAIL",
         "reason": reason,
@@ -610,6 +611,7 @@ def inspect_gds_integrity(
         "mfg_grid_um": mfg_grid_um,
         "total_shapes": total_shapes,
         "total_offgrid_vertices": total_offgrid,
+        "texts": texts_out,
         "layers": layers_summary,
     }
 

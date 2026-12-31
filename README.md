@@ -100,7 +100,7 @@ python scripts/run_virtuoso_signoff.py build-ledger --layout <cell>.layout.json 
 | 03 · 混合信号分段 DAC 架构 | `sky130A` | `46.46 × 23.56` | 55.0% | 57.7% | 88.3% | 6.0% (`DevVoid 14.2%`) | `INTERNAL_CHECK_PASS` |
 | 04 · 原生 PCell 2D ABBA 电流镜 | `smic18mmrf` | `22.99 × 14.45` | 65.9% | 76.6% | 100.0% | 0.0% | `INTERNAL_CHECK_PASS` |
 | 05 · 全对称翼式示范宏（1:8 + DSG + 镜像 MIM 翼 + DNW） | `smic18mmrf` | `62.91 × 40.96` | 44.8% | 64.0% | 97.9% | 0.4% (`DevVoid 4.2%`) | `INTERNAL_CHECK_PASS` |
-| 06 · 紧实源漏共享两级 Miller OTA 端到端基准（44/44 对账 / 30 处 S/D 共享 + 2×4 Quad + Rz + 4×MIM） | `smic18mmrf` | `73.40 × 61.07` | 47.1% | 52.3% | 86.6% | 2.4% (`DevVoid 12.3%`) | `INTERNAL_CHECK_PASS`（原生 PCell Rev 6B Calibre 验证尺寸 `47.66 × 62.62 µm` `-40.4%`，达 `PHYSICAL_VERIFICATION_PASS` + xRC 后仿对比） |
+| 06 · 紧实源漏共享两级 Miller OTA 端到端基准（44/44 对账 / 30 处 S/D 共享 + 2×4 Quad + Rz + 4×MIM） | `smic18mmrf` | `73.40 × 61.07` | 47.1% | 52.3% | 86.6% | 2.4% (`DevVoid 12.3%`) | `INTERNAL_CHECK_PASS`（原生 PCell Rev 5 尺寸 `47.66 × 62.62 µm` `-40.4%`，推荐主版 Rev 6B Calibre 验证尺寸 `59.13 × 69.12 µm` 达 `PHYSICAL_VERIFICATION_PASS` + xRC 后仿对比） |
 
 | 01 · SKY130 2D ABBA 电流镜 | 02 · SKY130 Folded-Cascode OTA |
 |---|---|

@@ -18,9 +18,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from als.device_semantics import normalize_circuit
 from als.engines import synthesize_from_cdl
+from als.gds_diff import inspect_gds_integrity
 from als.gds_writer import write_gds
 from als.pdk import load_pdk
+from als.plan_checker import parse_cdl_subckt
 from als.project_verifier import verify_project
 from als.renderer import render_layout
 from als.verifier import verify_layout
@@ -89,6 +92,37 @@ def main() -> int:
 
     proj_ok = True
     if args.mode == "engineering":
+        # ALWAYS enforce independent CDL <-> IR <-> GDS port & active-device equivalence in engineering mode,
+        # even when --plan is omitted (closes EXTRA_PORT_ACCEPTED & fabricated-rail bypass)!
+        cdl_chk_errs: list[str] = []
+        src_circuit = parse_cdl_subckt(args.cdl, args.top, x_mos_models=intent_obj.get("x_mos", ()) if isinstance(intent_obj, dict) else ())
+        norm_cdl, cdl_unsup = normalize_circuit(src_circuit, pdk)
+        for ue in cdl_unsup:
+            cdl_chk_errs.append(f"UNSUPPORTED_CDL_DEVICE: {ue}")
+        cdl_ports_sorted = sorted(src_circuit.ports)
+        ir_ports_sorted = sorted({p.name for p in res.cell.pins})
+        if ir_ports_sorted != cdl_ports_sorted:
+            cdl_chk_errs.append(f"SCHEMATIC_IR_PORT_MISMATCH: IR ports {ir_ports_sorted} != CDL ports {cdl_ports_sorted}")
+        exp_ports_sorted = sorted(res.cell.expected_ports or [])
+        if exp_ports_sorted != cdl_ports_sorted:
+            cdl_chk_errs.append(f"EXPECTED_PORT_MISMATCH: cell.expected_ports {exp_ports_sorted} != CDL ports {cdl_ports_sorted}")
+        gds_int = inspect_gds_integrity(gds_p, top_cell=res.cell.name, mfg_grid_um=pdk.mfg_grid_um)
+        if gds_int.get("status") != "PASS":
+            cdl_chk_errs.append(f"GDS_INTEGRITY_FAIL: {gds_int.get('reason')}")
+        else:
+            gds_text_ports = sorted(set(gds_int.get("texts", [])))
+            if gds_text_ports != cdl_ports_sorted:
+                cdl_chk_errs.append(f"GDS_PORT_MISMATCH: GDS TEXT ports {gds_text_ports} != CDL ports {cdl_ports_sorted}")
+        # Active device count equivalence (by kind) against normalized CDL
+        from collections import Counter as _Ctr
+        cdl_active_kinds = _Ctr(d.kind for d in norm_cdl if not d.is_dummy for _ in range(max(1, d.unit_count)))
+        ir_active_kinds = _Ctr(
+            ("resistor" if d.kind == "res" else ("nmos" if d.kind.endswith("nmos") else ("pmos" if d.kind.endswith("pmos") else d.kind)))
+            for d in res.cell.devices if not d.is_dummy
+        )
+        if set(cdl_active_kinds.keys()) != set(ir_active_kinds.keys()):
+            cdl_chk_errs.append(f"SCHEMATIC_IR_ACTIVE_KIND_MISMATCH: IR kinds {dict(ir_active_kinds)} != CDL kinds {dict(cdl_active_kinds)}")
+
         if args.plan:
             pres = verify_project(
                 source_cdl=args.cdl,
@@ -103,11 +137,14 @@ def main() -> int:
                 branch_currents_mA=branch_cur,
                 current_source=args.current_source,
             )
+            if cdl_chk_errs:
+                pres["errors"] = list(pres.get("errors", [])) + [e for e in cdl_chk_errs if e not in pres.get("errors", [])]
+                pres["status"] = "FAIL"
             (out_dir / "project_verify_report.json").write_text(json.dumps(pres, indent=2), encoding="utf-8")
-            proj_ok = pres.get("status") == "INTERNAL_CHECK_PASS"
+            proj_ok = pres.get("status") == "INTERNAL_CHECK_PASS" and not cdl_chk_errs
         elif args.intent:
             # Enforce user-supplied intent.json even when --plan is omitted (NEVER silently skip intent!)
-            intent_errs = []
+            intent_errs = list(cdl_chk_errs)
             # 1. Verify every intent budget is present on cell AND not violated
             bmap = {nb.net: nb for nb in res.cell.net_budgets}
             for bnet, bcfg in (intent_obj.get("budgets") or {}).items():
@@ -137,6 +174,17 @@ def main() -> int:
             }
             (out_dir / "project_verify_report.json").write_text(json.dumps(intent_report, indent=2), encoding="utf-8")
             proj_ok = intent_report["status"] == "INTERNAL_CHECK_PASS"
+        else:
+            equiv_report = {
+                "mode": "engineering_cdl_equiv",
+                "status": "INTERNAL_CHECK_PASS" if (not cdl_chk_errs and srep.verification_level == "INTERNAL_CHECK_PASS") else "FAIL",
+                "errors": cdl_chk_errs,
+                "cdl_ports": cdl_ports_sorted,
+                "ir_ports": ir_ports_sorted,
+                "layout_verification_level": srep.verification_level,
+            }
+            (out_dir / "project_verify_report.json").write_text(json.dumps(equiv_report, indent=2), encoding="utf-8")
+            proj_ok = equiv_report["status"] == "INTERNAL_CHECK_PASS"
 
     print(
         f"[AutoSynthesize] {args.top} -> {res.selected_candidate} ({res.selected_family}) "

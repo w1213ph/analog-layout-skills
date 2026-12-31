@@ -207,6 +207,11 @@ class MatchingGroup:
     well_bbox: Optional[List[float]] = None  # enclosing N-Well bbox for WPE check
     max_rms_ratio: Optional[float] = None  # 2nd-order spatial spread ratio limit (e.g. 1.25; catches 1D ABBA quadratic imbalance!)
     max_cov_xy_delta_um2: Optional[float] = None  # optional diagonal gradient covariance difference limit
+    max_centroid_err_um: Optional[float] = None  # optional explicit centroid limit propagated from plan/intent
+    second_order_applicability: str = ""  # APPLICABLE | NOT_APPLICABLE | NOT_CHECKED
+    second_order_reason: str = ""
+    plan_matrix_rows: List[str] = field(default_factory=list)
+    plan_symbol_map: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

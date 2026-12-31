@@ -1490,14 +1490,19 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
     # 4. Matching 1st & 2nd-Order Spatial Moments, Orientation & Flanking Dummy (LOD/OSE)
     dev_map: Dict[str, DeviceInstance] = {d.name: d for d in cell.devices}
     match_fail = 0
-    max_cerr = float(rel["max_centroid_err_um"])
+    max_cerr_default = float(rel["max_centroid_err_um"])
     centroid_summaries: List[str] = []
+    matching_group_audits: List[Dict[str, Any]] = []
     for mg in cell.matching_groups:
+        max_cerr = min(max_cerr_default, float(mg.max_centroid_err_um)) if mg.max_centroid_err_um is not None else max_cerr_default
         member_centroids: Dict[str, Tuple[float, float]] = {}
         member_moments: Dict[str, Tuple[float, float, float]] = {}  # (rms_x, rms_y, cov_xy)
         active_devs_mg: List[DeviceInstance] = []
+        member_counts: Dict[str, int] = {}
+        mg_v_start = len(viols)
         for mname, dnames in mg.members.items():
             insts = [dev_map[dn] for dn in dnames if dn in dev_map]
+            member_counts[mname] = len(insts)
             if not insts:
                 match_fail += 1
                 viols.append(Violation("gate4_beyond_drc", "EMPTY_MATCH_MEMBER", "HIGH", f"Matching group '{mg.name}' member '{mname}' has 0 devices"))
@@ -1533,8 +1538,11 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
                 worst_cov_diff = max(worst_cov_diff, abs(cxyi - cxyj))
         rms_txt = "inf" if math.isinf(worst_rms_ratio) else f"{worst_rms_ratio:.2f}"
         centroid_summaries.append(f"{mg.name}(dX={worst_dx:.3f},dY={worst_dy:.3f},rmsR={rms_txt})")
+
+        centroid_st = "PASS"
         if worst_dx > max_cerr + 1e-6 or worst_dy > max_cerr + 1e-6:
             match_fail += 1
+            centroid_st = "FAIL"
             viols.append(
                 Violation(
                     "gate4_beyond_drc",
@@ -1543,26 +1551,66 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
                     f"Matching group '{mg.name}' centroid error dX={worst_dx:.3f}um, dY={worst_dy:.3f}um > max {max_cerr:.3f}um",
                 )
             )
-        if mg.max_rms_ratio is not None and worst_rms_ratio > mg.max_rms_ratio + 1e-6:
-            match_fail += 1
-            viols.append(
-                Violation(
-                    "gate4_beyond_drc",
-                    "SECOND_ORDER_MOMENT_MISMATCH",
-                    "HIGH",
-                    f"Matching group '{mg.name}' 2nd-order spatial spread ratio={rms_txt} > limit {mg.max_rms_ratio:.2f} (1st-order centroid alone does not cancel quadratic gradients!)",
+        min_cnt = min(member_counts.values()) if member_counts else 0
+        if mg.max_rms_ratio is not None:
+            if worst_rms_ratio > mg.max_rms_ratio + 1e-6:
+                match_fail += 1
+                rms_st = "FAIL"
+                viols.append(
+                    Violation(
+                        "gate4_beyond_drc",
+                        "SECOND_ORDER_MOMENT_MISMATCH",
+                        "HIGH",
+                        f"Matching group '{mg.name}' 2nd-order spatial spread ratio={rms_txt} > limit {mg.max_rms_ratio:.2f} (1st-order centroid alone does not cancel quadratic gradients!)",
+                    )
                 )
-            )
-        if mg.max_cov_xy_delta_um2 is not None and worst_cov_diff > mg.max_cov_xy_delta_um2 + 1e-6:
-            match_fail += 1
-            viols.append(
-                Violation(
-                    "gate4_beyond_drc",
-                    "COV_XY_GRADIENT_ASYMMETRY",
-                    "MEDIUM",
-                    f"Matching group '{mg.name}' xy-covariance delta={worst_cov_diff:.3f}um^2 > limit {mg.max_cov_xy_delta_um2:.3f}um^2",
+            else:
+                rms_st = "PASS"
+        elif min_cnt < 2 or mg.second_order_applicability == "NOT_APPLICABLE":
+            rms_st = "NOT_APPLICABLE"
+        else:
+            rms_st = "NOT_CHECKED"
+
+        if mg.max_cov_xy_delta_um2 is not None:
+            if worst_cov_diff > mg.max_cov_xy_delta_um2 + 1e-6:
+                match_fail += 1
+                cov_st = "FAIL"
+                viols.append(
+                    Violation(
+                        "gate4_beyond_drc",
+                        "COV_XY_GRADIENT_ASYMMETRY",
+                        "MEDIUM",
+                        f"Matching group '{mg.name}' xy-covariance delta={worst_cov_diff:.3f}um^2 > limit {mg.max_cov_xy_delta_um2:.3f}um^2",
+                    )
                 )
-            )
+            else:
+                cov_st = "PASS"
+        else:
+            n_rows_mg = len({round(d.cy, 1) for d in active_devs_mg}) if active_devs_mg else 0
+            cov_st = "NOT_APPLICABLE" if (min_cnt < 4 or n_rows_mg < 2) else "NOT_CHECKED"
+
+        has_pmos_mg = any(d.kind in ("pmos", "rf_pmos") for d in active_devs_mg)
+        matching_group_audits.append(
+            {
+                "name": mg.name,
+                "pattern": mg.pattern,
+                "active_unit_counts": member_counts,
+                "centroid_dx_um": round(worst_dx, 4),
+                "centroid_dy_um": round(worst_dy, 4),
+                "rms_ratio": None if math.isinf(worst_rms_ratio) else round(worst_rms_ratio, 4),
+                "rms_ratio_text": rms_txt,
+                "cov_xy_delta_um2": round(worst_cov_diff, 4),
+                "centroid_status": centroid_st,
+                "second_order_rms_status": rms_st,
+                "second_order_limit": mg.max_rms_ratio,
+                "second_order_reason": mg.second_order_reason,
+                "cov_xy_status": cov_st,
+                "cov_xy_limit": mg.max_cov_xy_delta_um2,
+                "has_pmos": has_pmos_mg,
+                "wpe_enabled": bool(mg.require_wpe_symmetry),
+                "wpe_status": "PENDING" if mg.require_wpe_symmetry else ("NOT_CHECKED" if has_pmos_mg else "NOT_APPLICABLE"),
+            }
+        )
         if active_devs_mg:
             orients = {d.orientation for d in active_devs_mg}
             # Single-axis gate orientation discipline (never mix 0/180-deg and 90/270-deg poly axes in matched banks!)
@@ -1661,20 +1709,36 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
                             dm.bbox.to_list(),
                         )
                     )
+    active_non_dum_cnt = sum(1 for d in cell.devices if not d.is_dummy)
+    if not cell.matching_groups:
+        match_sub_status = "NOT_CHECKED" if active_non_dum_cnt >= 2 else "NOT_APPLICABLE"
+    else:
+        match_sub_status = "PASS" if match_fail == 0 else "FAIL"
     subchecks["4_matching_centroid_dummy_lod"] = {
-        "status": "PASS" if match_fail == 0 else "FAIL",
+        "status": match_sub_status,
         "detail": (", ".join(centroid_summaries) if centroid_summaries else "no matching groups") + f"; failures={match_fail}",
     }
 
-    # 5. WPE Well-Edge Symmetry
+    # 5. WPE Well-Edge Symmetry (honest status: FAIL / NOT_CHECKED / NOT_APPLICABLE / PASS — NEVER PASS on 0 checked PMOS groups!)
     wpe_fail = 0
     max_wpe = float(rel["max_wpe_delta_um"])
+    audit_by_mg = {a["name"]: a for a in matching_group_audits}
+    unchecked_pmos_groups: List[str] = []
+    checked_wpe_groups = 0
     for mg in cell.matching_groups:
+        mg_audit = audit_by_mg.get(mg.name)
+        has_pmos_here = bool(mg_audit and mg_audit.get("has_pmos"))
         if not mg.require_wpe_symmetry:
+            if has_pmos_here:
+                unchecked_pmos_groups.append(mg.name)
             continue
+        checked_wpe_groups += 1
+        mg_wpe_fail_before = wpe_fail
         if not mg.well_bbox:
             wpe_fail += 1
             viols.append(Violation("gate4_beyond_drc", "MISSING_WPE_WELL", "HIGH", f"PMOS matching group '{mg.name}' missing shared enclosing N-Well"))
+            if mg_audit is not None:
+                mg_audit["wpe_status"] = "FAIL"
             continue
         wb = BBox(*mg.well_bbox)
         member_avg_dist: Dict[str, float] = {}
@@ -1691,22 +1755,39 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
                 dists.append(edge_d)
             if dists:
                 member_avg_dist[mname] = sum(dists) / len(dists)
+        wpe_delta_val = 0.0
         if len(member_avg_dist) >= 2:
-            delta = max(member_avg_dist.values()) - min(member_avg_dist.values())
-            if delta > max_wpe + 1e-6:
+            wpe_delta_val = max(member_avg_dist.values()) - min(member_avg_dist.values())
+            if wpe_delta_val > max_wpe + 1e-6:
                 wpe_fail += 1
                 viols.append(
                     Violation(
                         "gate4_beyond_drc",
                         "WPE_ASYMMETRY",
                         "HIGH",
-                        f"Matching group '{mg.name}' well-edge WPE delta={delta:.3f}um > max {max_wpe:.3f}um",
+                        f"Matching group '{mg.name}' well-edge WPE delta={wpe_delta_val:.3f}um > max {max_wpe:.3f}um",
                         mg.well_bbox,
                     )
                 )
+        if mg_audit is not None:
+            mg_audit["wpe_delta_um"] = round(wpe_delta_val, 4)
+            mg_audit["wpe_status"] = "FAIL" if wpe_fail > mg_wpe_fail_before else "PASS"
+
+    if wpe_fail > 0:
+        wpe_sub_status = "FAIL"
+    elif unchecked_pmos_groups:
+        wpe_sub_status = "NOT_CHECKED"
+    elif checked_wpe_groups == 0:
+        wpe_sub_status = "NOT_APPLICABLE"
+    else:
+        wpe_sub_status = "PASS"
     subchecks["5_wpe_well_symmetry"] = {
-        "status": "PASS" if wpe_fail == 0 else "FAIL",
-        "detail": f"checked {sum(1 for m in cell.matching_groups if m.require_wpe_symmetry)} well-sensitive groups; failures={wpe_fail}",
+        "status": wpe_sub_status,
+        "detail": (
+            f"checked {checked_wpe_groups} well-sensitive groups"
+            + (f", unchecked_pmos_groups={unchecked_pmos_groups}" if unchecked_pmos_groups else "")
+            + f"; failures={wpe_fail}"
+        ),
     }
 
     # 6. Differential Route Symmetry
@@ -1795,8 +1876,14 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
                         f"Chain symmetry '{cs.name}' ({cs.axis}={cs.axis_coord_um:.3f}um): stage '{stg}' center {sc:.3f}um drifts {drift:.3f}um > {cs.max_axis_drift_um:.3f}um",
                     )
                 )
+    if sym_fail > 0:
+        sym_sub_status = "FAIL"
+    elif not cell.diff_pairs and not cell.chain_symmetries:
+        sym_sub_status = "NOT_APPLICABLE"
+    else:
+        sym_sub_status = "PASS"
     subchecks["6_differential_route_symmetry"] = {
-        "status": "PASS" if sym_fail == 0 else "FAIL",
+        "status": sym_sub_status,
         "detail": (", ".join(sym_notes) if sym_notes else "no diff pairs declared") + f", chains={len(cell.chain_symmetries)}; failures={sym_fail}",
     }
 
@@ -1840,14 +1927,24 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
         "detail": f"thermal_sources={len(cell.thermal_sources)}, gate_nets_checked={len(gate_area_by_net)}; failures={th_fail}",
     }
 
-    passed_count = sum(1 for s in subchecks.values() if s["status"] == "PASS")
-    score = round(100.0 * passed_count / len(subchecks), 1)
+    applicable_subs = [s for s in subchecks.values() if s["status"] != "NOT_APPLICABLE"]
+    passed_count = sum(1 for s in applicable_subs if s["status"] == "PASS")
+    eval_total = len(applicable_subs)
+    score = round(100.0 * passed_count / max(eval_total, 1), 1)
     status = "PASS" if len(viols) == 0 else "FAIL"
     return (
         GateResult(
             name="Gate 4 · Physical Risk Pre-Screen",
             status=status,
-            metrics={"score": score, "passed_items": f"{passed_count}/7", "subchecks": subchecks},
+            metrics={
+                "score": score,
+                "passed_items": f"{passed_count}/{eval_total}",
+                "applicable_items": eval_total,
+                "not_applicable_items": len(subchecks) - eval_total,
+                "not_checked_items": sum(1 for s in subchecks.values() if s["status"] == "NOT_CHECKED"),
+                "subchecks": subchecks,
+                "matching_group_audits": matching_group_audits,
+            },
             violations=viols,
         ),
         score,
@@ -2183,8 +2280,9 @@ def _validate_stage_evidence(
     expected_source_top_cell: Optional[str] = None,
     expected_gds_sha256: Optional[str] = None,
     postsim_requirements: Optional[Dict[str, Any]] = None,
+    require_manifest_verified: bool = False,
 ) -> Tuple[bool, str]:
-    """Require REAL on-disk report file + live SHA-256 verification + independent re-parsing before accepting any external PASS!"""
+    """Require REAL on-disk report file + live SHA-256 verification + manifest provenance + independent re-parsing before accepting any external PASS!"""
     if not isinstance(evidence, dict) or not evidence:
         return False, f"Stage '{stage_key}' marked PASS without cryptographic tool evidence"
     from .virtuoso_runner import (
@@ -2199,6 +2297,12 @@ def _validate_stage_evidence(
         s_gds = rec.get("gds_sha256")
         if expected_gds_sha256 and s_gds and s_gds != expected_gds_sha256:
             return f"{label} evidence gds_sha256 {str(s_gds)[:12]} != current GDS SHA {expected_gds_sha256[:12]}"
+        # M1.4: NEVER accept a stage whose report SHA failed run_manifest verification!
+        mv = rec.get("manifest_verified")
+        if mv is False:
+            return f"{label} evidence report SHA-256 does NOT match run_manifest (manifest_verified=False)"
+        if require_manifest_verified and mv is not True:
+            return f"{label} evidence missing manifest_verified=True under runner_manifest provenance"
         return None
 
     if stage_key == "Foundry DRC (Magic / Calibre)":
@@ -2410,8 +2514,8 @@ def _validate_stage_evidence(
                 f"PEX/Post-Sim MC has failed/non-converged samples "
                 f"(failed={pdata.get('mc_failed_samples', 0)}, non_converged={pdata.get('mc_non_converged', 0)})"
             )
-        # ALWAYS require explicit per-corner measurements AND extracted netlist SHA-256 to unlock
-        # "Distributed PEX + Full-PVT/MC Post-Sim" PASS (blocks bare 1-number summary-only JSONs from TAPEOUT_READY!)
+        # ALWAYS require explicit non-empty per-corner numeric measurements, valid MC evidence,
+        # AND non-placeholder extracted netlist SHA-256 to unlock "Distributed PEX + Full-PVT/MC Post-Sim" PASS!
         c_res = pdata.get("corner_results")
         min_corners = max(2, len(req_c))
         if not isinstance(c_res, (dict, list)) or len(c_res) < min_corners:
@@ -2419,20 +2523,81 @@ def _validate_stage_evidence(
                 f"PEX/Post-Sim summary-only JSON lacks multi-corner 'corner_results' measurements "
                 f"(need >= {min_corners} corners for Full-PVT signoff)"
             )
+        _META_CORNER_KEYS = {"status", "corner", "name", "temp", "temperature", "vdd", "notes", "comment"}
+
+        def _validate_corner_payload(label_c: str, cv_obj: Any) -> Optional[str]:
+            if not isinstance(cv_obj, dict) or not cv_obj:
+                return f"PEX/Post-Sim corner '{label_c}' is empty (no measured data)"
+            if cv_obj.get("status") == "FAIL":
+                return f"PEX/Post-Sim corner '{label_c}' reported status=FAIL"
+            num_cnt = 0
+            for mk, mv_c in cv_obj.items():
+                if mk in _META_CORNER_KEYS:
+                    continue
+                if isinstance(mv_c, bool):
+                    continue
+                if isinstance(mv_c, (int, float)):
+                    if not math.isfinite(float(mv_c)):
+                        return f"PEX/Post-Sim corner '{label_c}' metric '{mk}' is non-finite ({mv_c!r})"
+                    num_cnt += 1
+                elif isinstance(mv_c, dict):
+                    val_in = mv_c.get("post", mv_c.get("value"))
+                    if val_in is not None and not isinstance(val_in, bool) and isinstance(val_in, (int, float)):
+                        if not math.isfinite(float(val_in)):
+                            return f"PEX/Post-Sim corner '{label_c}' metric '{mk}' is non-finite ({val_in!r})"
+                        num_cnt += 1
+            if num_cnt == 0:
+                return f"PEX/Post-Sim corner '{label_c}' contains 0 finite numeric measurements (empty/status-only dict rejected!)"
+            return None
+
         if isinstance(c_res, dict):
             missing_cr = req_c - set(c_res.keys())
             if missing_cr:
                 return False, f"PEX/Post-Sim 'corner_results' missing required corners {sorted(missing_cr)}"
             for ck, cv in c_res.items():
-                if isinstance(cv, dict) and cv.get("status") == "FAIL":
-                    return False, f"PEX/Post-Sim corner '{ck}' reported status=FAIL"
+                c_err = _validate_corner_payload(str(ck), cv)
+                if c_err:
+                    return False, c_err
         elif isinstance(c_res, list):
-            for entry in c_res:
-                if isinstance(entry, dict) and entry.get("status") == "FAIL":
-                    return False, f"PEX/Post-Sim corner entry reported status=FAIL: {entry}"
+            for idx_c, entry in enumerate(c_res):
+                c_err = _validate_corner_payload(str(entry.get("corner", idx_c) if isinstance(entry, dict) else idx_c), entry)
+                if c_err:
+                    return False, c_err
+
+        # Validate MC statistical evidence when declared (reject empty dict or non-finite stats!)
+        mc_stats = pdata.get("mc_stats", pdata.get("mc_results"))
+        if mc_stats is not None:
+            if not isinstance(mc_stats, dict) or not mc_stats:
+                return False, "PEX/Post-Sim 'mc_stats' is empty (requires finite numeric MC statistics)"
+            for sk, sv in mc_stats.items():
+                if isinstance(sv, (int, float)) and not isinstance(sv, bool) and not math.isfinite(float(sv)):
+                    return False, f"PEX/Post-Sim mc_stats '{sk}' is non-finite ({sv!r})"
+                elif isinstance(sv, dict):
+                    for k2, v2 in sv.items():
+                        if isinstance(v2, (int, float)) and not isinstance(v2, bool) and not math.isfinite(float(v2)):
+                            return False, f"PEX/Post-Sim mc_stats '{sk}.{k2}' is non-finite ({v2!r})"
+
         net_sha = pdata.get("extracted_netlist_sha256")
         if not _is_sha256_hex(net_sha):
             return False, "PEX/Post-Sim missing 64-hex 'extracted_netlist_sha256' binding to actual PEX netlist"
+        if len(set(str(net_sha).lower())) <= 2:
+            return False, f"PEX/Post-Sim 'extracted_netlist_sha256' is a synthetic/placeholder hash ({str(net_sha)[:12]}...)"
+        # If an extracted netlist file path is declared on postsim JSON or ledger evidence, verify live disk SHA-256!
+        net_raw_path = (
+            pdata.get("extracted_netlist_path")
+            or pdata.get("extracted_netlist_file")
+            or rec.get("extracted_netlist_path")
+            or rec.get("extracted_netlist_file")
+        )
+        if net_raw_path:
+            nfp = _resolve_evidence_file({"path": str(net_raw_path), "file": Path(str(net_raw_path)).name}, fp.parent)
+            if nfp is None and base_dir is not None:
+                nfp = _resolve_evidence_file({"path": str(net_raw_path), "file": Path(str(net_raw_path)).name}, base_dir)
+            if nfp is None:
+                return False, f"PEX/Post-Sim extracted netlist file does not exist on disk: {net_raw_path}"
+            live_nsha = sha256_file(nfp)
+            if live_nsha != str(net_sha):
+                return False, f"PEX/Post-Sim extracted netlist live SHA-256 ({live_nsha[:12]}) != declared ({str(net_sha)[:12]})"
         return True, "ok"
     return False, f"Unknown stage '{stage_key}'"
 
@@ -2900,10 +3065,11 @@ def verify_layout(
                     sub["4_matching_centroid_dummy_lod"]["status"] = "FAIL"
                 elif gv.code in ("WELL_TAP_DISTANCE_EXCEEDED", "SUBSTRATE_TAP_DISTANCE_EXCEEDED") and "3_isolation_guard_rings" in sub:
                     sub["3_isolation_guard_rings"]["status"] = "FAIL"
-                passed_c = sum(1 for s in sub.values() if s["status"] == "PASS")
-                bd_score = round(100.0 * passed_c / max(len(sub), 1), 1)
+                app_subs = [s for s in sub.values() if s["status"] != "NOT_APPLICABLE"]
+                passed_c = sum(1 for s in app_subs if s["status"] == "PASS")
+                bd_score = round(100.0 * passed_c / max(len(app_subs), 1), 1)
                 g4.metrics["score"] = bd_score
-                g4.metrics["passed_items"] = f"{passed_c}/{len(sub)}"
+                g4.metrics["passed_items"] = f"{passed_c}/{len(app_subs)}"
 
     # Engine 2 (Resistive Network MNA Solver: G·V = I): propagate caller's branch_currents_mA & current_source!
     res_rep = audit_resistive_networks(
@@ -2938,10 +3104,11 @@ def verify_layout(
             elif rv.code == "DIFF_RESISTANCE_MISMATCH":
                 if "6_differential_route_symmetry" in sub:
                     sub["6_differential_route_symmetry"]["status"] = "FAIL"
-            passed_c = sum(1 for s in sub.values() if s["status"] == "PASS")
-            bd_score = round(100.0 * passed_c / max(len(sub), 1), 1)
+            app_subs = [s for s in sub.values() if s["status"] != "NOT_APPLICABLE"]
+            passed_c = sum(1 for s in app_subs if s["status"] == "PASS")
+            bd_score = round(100.0 * passed_c / max(len(app_subs), 1), 1)
             g4.metrics["score"] = bd_score
-            g4.metrics["passed_items"] = f"{passed_c}/{len(sub)}"
+            g4.metrics["passed_items"] = f"{passed_c}/{len(app_subs)}"
     g6, hashes, review = check_artifacts_and_visual_gate(
         cell,
         visual_preview_path=visual_preview_path,
@@ -3056,10 +3223,24 @@ def verify_layout(
             exp_top = external_signoff_override.get("top_cell") or cell.name
             exp_src_top = expected_source_top_cell or external_signoff_override.get("source_top_cell") or cell.name
             ps_reqs = postsim_requirements or external_signoff_override.get("postsim_requirements")
+            req_manifest_ok = (gds_bind_src == "runner_manifest") or bool(bound_gds_sha and external_signoff_override.get("run_id"))
+            src_trace = external_signoff_override.get("source_cdl_traceability")
             for k in ext:
                 v = stages.get(k)
                 if v in VALID_EXTERNAL_STATES:
                     if v == "PASS":
+                        if k == "Foundry LVS (Netgen / Calibre)" and isinstance(src_trace, dict) and src_trace.get("independent_source_cdl_verified") is False:
+                            ext_invalid = True
+                            g6.status = "FAIL"
+                            g6.violations.append(
+                                Violation(
+                                    "gate6_artifacts",
+                                    "UNVERIFIED_LVS_SOURCE_CDL",
+                                    "CRITICAL",
+                                    f"Rejected LVS PASS: LVS source CDL failed independent traceability check against user source CDL ({src_trace.get('errors')})",
+                                )
+                            )
+                            continue
                         ok_ev, reason_ev = _validate_stage_evidence(
                             k,
                             evidence,
@@ -3068,6 +3249,7 @@ def verify_layout(
                             expected_source_top_cell=exp_src_top,
                             expected_gds_sha256=hashes.get("gds_sha256"),
                             postsim_requirements=ps_reqs,
+                            require_manifest_verified=req_manifest_ok,
                         )
                         if not ok_ev:
                             ext_invalid = True

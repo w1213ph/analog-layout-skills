@@ -161,7 +161,31 @@ def parse_cdl_subckt(cdl_path: str | Path, top_cell: str, x_mos_models: Sequence
                     if len(sub_ports) != len(conns):
                         raise ValueError(f"Port count mismatch on '{full_name}' ({model}): {len(conns)} vs {len(sub_ports)}")
                     child_map = {sp: _resolve(cn) for sp, cn in zip(sub_ports, conns)}
+                    # Propagate valid positive integer subcircuit multiplier `m`/`mr` cleanly (exact SPICE semantics!),
+                    # and NEVER silently drop invalid `m` or unconsumed subcircuit parameters!
+                    parent_m_scale = 1
+                    inherited_subckt_errs: Dict[str, str] = {}
+                    for uk, uv in unparsed_params.items():
+                        inherited_subckt_errs[f"subckt_unparsed({full_name}.{uk})"] = str(uv)
+                    for pk, pv in params.items():
+                        if pk in ("m", "mr"):
+                            if math.isfinite(pv) and pv > 0.0 and abs(pv - round(pv)) <= 1e-6:
+                                parent_m_scale *= int(round(pv))
+                            else:
+                                inherited_subckt_errs[f"subckt_invalid_m({full_name}.{pk})"] = str(pv)
+                        else:
+                            inherited_subckt_errs[f"subckt_unsupported({full_name}.{pk})"] = str(pv)
+                    idx_before = len(flat_devs)
                     _flatten(model, full_name, child_map, stack | {cell_name})
+                    for ch_dev in flat_devs[idx_before:]:
+                        if inherited_subckt_errs:
+                            ch_dev.unparsed_params.update(inherited_subckt_errs)
+                        if parent_m_scale != 1:
+                            m_key = "m" if "m" in ch_dev.params else ("mr" if "mr" in ch_dev.params else "m")
+                            cur_m = ch_dev.params.get(m_key, 1.0)
+                            # Preserve invalid child m untouched so downstream validation catches child errors too!
+                            if math.isfinite(cur_m) and cur_m > 0.0 and abs(cur_m - round(cur_m)) <= 1e-6:
+                                ch_dev.params[m_key] = float(int(round(cur_m)) * parent_m_scale)
                 elif (model in x_mos_set or "mos" in model.lower() or "n18" in model.lower() or "p18" in model.lower() or "n33" in model.lower() or "p33" in model.lower()) and len(conns) == 4:
                     flat_devs.append(
                         FlattenedDevice(full_name, "M", model, {"D": _resolve(conns[0]), "G": _resolve(conns[1]), "S": _resolve(conns[2]), "B": _resolve(conns[3])}, params, unparsed_params, stmt)
@@ -253,12 +277,19 @@ def detect_layout_candidates(circuit: ParsedCircuit) -> Dict[str, Any]:
     # High-current power-FET candidate: multi-unit MOS directly bridging a supply rail to a top-level port
     port_set = set(circuit.ports)
     for m in mos_list:
-        w_um = m.params.get("w", 0.0) * 1e6
-        mult = m.params.get("m", 1.0) * m.params.get("nf", 1.0)
+        m_par = float(m.params.get("m", 1.0))
+        nf_v = float(m.params.get("nf", 1.0))
+        if "fw" in m.params or "wf" in m.params:
+            fw_raw = m.params.get("fw", m.params.get("wf", 0.0))
+            eff_w_um = (fw_raw * 1e6 if 0.0 < fw_raw < 1e-3 else fw_raw) * nf_v * m_par
+        else:
+            w_raw = m.params.get("w", 0.0)
+            eff_w_um = (w_raw * 1e6 if 0.0 < w_raw < 1e-3 else w_raw) * m_par
+        mult = m_par * nf_v
         on_supply = net_classes.get(m.terminals["S"]) in ("power", "ground")
         on_port = m.terminals["D"] in port_set
-        if on_supply and on_port and (w_um * mult >= 40.0 or mult >= 4):
-            power_fets.append({"inst": m.inst_path, "model": m.model, "total_w_um": round(w_um * mult, 3), "collect_ends": [f"{m.inst_path}.S", f"{m.inst_path}.D"]})
+        if on_supply and on_port and (eff_w_um >= 40.0 or mult >= 4):
+            power_fets.append({"inst": m.inst_path, "model": m.model, "total_w_um": round(eff_w_um, 3), "collect_ends": [f"{m.inst_path}.S", f"{m.inst_path}.D"]})
 
     return {
         "net_classes": net_classes,
@@ -615,9 +646,20 @@ def verify_plan_against_cdl(
         eff_sizes: Dict[str, float] = {}
         for sym, dev_name in smap.items():
             d = dev_map[dev_name]
-            base_u = max(1, int(round(d.params.get("m", 1.0) * d.params.get("nf", 1.0))))
-            w_um = d.params.get("w", 0.0) * 1e6
-            eff_w = (w_um * base_u) if w_um > 0 else float(base_u)
+            m_par = float(d.params.get("m", 1.0))
+            nf_v = float(d.params.get("nf", 1.0))
+            base_u = max(1, int(round(m_par * nf_v)))
+            if "fw" in d.params or "wf" in d.params:
+                fw_raw = float(d.params.get("fw", d.params.get("wf", 0.0)))
+                fw_um = fw_raw * 1e6 if 0.0 < fw_raw < 1e-3 else fw_raw
+                w_um = fw_um * nf_v
+                eff_w = (fw_um * nf_v * m_par) if fw_um > 0 else float(base_u)
+            else:
+                w_raw = float(d.params.get("w", 0.0))
+                w_um = w_raw * 1e6 if 0.0 < w_raw < 1e-3 else w_raw
+                # Canonical total-width convention (matching device_semantics.normalize_mos_params):
+                # w is total width per instance (w = fw * nf), so effective total width is w * m!
+                eff_w = (w_um * m_par) if w_um > 0 else float(base_u)
             eff_sizes[sym] = eff_w
             cnt = len(pts[sym])
             if unit_w_override is not None and w_um > 0:
@@ -650,11 +692,20 @@ def verify_plan_against_cdl(
             ry_ = math.sqrt(sum((y - my) ** 2 for _, y in plist) / len(plist))
             stats[k] = (mx, my, rx, ry_)
         skeys = sorted(stats.keys())
+        explicit_1d_waiver = (
+            ext_limits.get("max_rms_ratio") is None
+            and mg.get("max_rms_ratio") is None
+            and mg.get("second_order_applicability") in ("NOT_APPLICABLE", "NOT_CHECKED")
+            and bool(str(mg.get("second_order_waiver_reason", "")).strip())
+            and len(rows) == 1
+        )
         for i in range(len(skeys)):
             for j in range(i + 1, len(skeys)):
                 a, b = stats[skeys[i]], stats[skeys[j]]
                 if abs(a[0] - b[0]) > max_cerr + 1e-6 or abs(a[1] - b[1]) > max_cerr + 1e-6:
                     gates["P3_matching_collectors"].append(f"Match '{mg_name}' centroid mismatch between {skeys[i]}/{skeys[j]}")
+                if explicit_1d_waiver:
+                    continue
                 for ra, rb in ((a[2], b[2]), (a[3], b[3])):
                     ratio = 1.0 if (ra <= 1e-6 and rb <= 1e-6) else (float("inf") if min(ra, rb) <= 1e-6 else max(ra, rb) / min(ra, rb))
                     mg_lim = min(max_rms, float(mg.get("max_rms_ratio", max_rms)))

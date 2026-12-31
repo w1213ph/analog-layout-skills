@@ -69,19 +69,46 @@ SMIC_PDK_PATH = ROOT / "profiles" / "smic18mmrf.json"
 def _make_valid_plan(cdl_p: Path, top_cell: str, td: Path, cell: LayoutCell | None = None) -> Path:
     draft = init_plan_draft(cdl_p, top_cell)
     cell_b_map = {b.net: b for b in cell.net_budgets} if cell is not None else {}
+    used_layers_by_net: dict[str, set[str]] = {}
+    if cell is not None:
+        for r in cell.rects:
+            if r.net and r.layer.startswith("M") and r.layer[1:].isdigit():
+                used_layers_by_net.setdefault(r.net, set()).add(r.layer)
+        for p_pin in cell.pins:
+            if p_pin.layer.startswith("M") and p_pin.layer[1:].isdigit():
+                used_layers_by_net.setdefault(p_pin.name, set()).add(p_pin.layer)
     for net, ninfo in draft.get("nets", {}).items():
         if ninfo.get("class") in ("sensitive", "bias"):
             cb = cell_b_map.get(net)
             ninfo["max_r_ohm"] = float(cb.max_r_ohm if (cb and cb.max_r_ohm is not None) else 120.0)
             ninfo["max_c_total_fF"] = float(cb.max_c_total_fF if (cb and cb.max_c_total_fF is not None) else 120.0)
+        lyrs_u = used_layers_by_net.get(net, set())
+        if lyrs_u:
+            merged_l = sorted(set(ninfo.get("allowed_layers", ["M1", "M2"])) | lyrs_u)
+            ninfo["allowed_layers"] = merged_l
+            if any(int(l[1:]) > 2 for l in merged_l if l.startswith("M") and l[1:].isdigit()):
+                ninfo["layer_exception"] = "Top-level M3 port exit / vertical M4 routing lane"
+    ir_mg_rows: dict[str, int] = {}
+    if cell is not None:
+        dmap_l = {d.name: d for d in cell.devices}
+        for ir_mg in cell.matching_groups:
+            ys = sorted({round(dmap_l[dn].cy, 0) for dl in ir_mg.members.values() for dn in dl if dn in dmap_l})
+            ir_mg_rows[ir_mg.name] = len(ys)
     for mg in draft.get("match_groups", []):
         mems = mg.get("members", [])
         if len(mems) == 2:
             mg["symbol_map"] = {"A": mems[0], "B": mems[1]}
             mg["split_factor"] = 1
-            mg["rows"] = ["ABBA", "BAAB"]
-            mg["pitch_um"] = [3.0, 4.0]
-            mg["max_rms_ratio"] = 1.5
+            if ir_mg_rows.get(mg["name"], 2) == 1:
+                mg["rows"] = ["AABBBBAA"]
+                mg["pitch_um"] = [3.0, 4.0]
+                mg["max_rms_ratio"] = None
+                mg["second_order_applicability"] = "NOT_CHECKED"
+                mg["second_order_waiver_reason"] = "1D single-row 4-unit ABBA load cancels 1st-order centroid; 2nd-order enforced on 2D diff quad"
+            else:
+                mg["rows"] = ["ABBA", "BAAB"]
+                mg["pitch_um"] = [3.0, 4.0]
+                mg["max_rms_ratio"] = 1.5
     draft["floorplans"] = {
         "frame_um": [40.0, 50.0],
         "selected": {
@@ -174,9 +201,12 @@ def _write_clean_calibre_reports(
             "metrics": [{"metric": "dc_gain_db", "pre": 40.0, "post": 39.8, "status": "PASS"}],
         }
     else:
+        netlist_p = td / f"{top_cell}.pex.netlist"
+        netlist_p.write_text(f"* Synthetic extracted netlist for {top_cell}\nR1 VINP n1 2.4\nC1 VOUT AVSS 12.5f\n", encoding="utf-8")
         pex_obj = {
             "overall": "PASS",
-            "extracted_netlist_sha256": "a" * 64,
+            "extracted_netlist_file": netlist_p.name,
+            "extracted_netlist_sha256": sha256_file(netlist_p),
             "corners": ["TT", "FF", "SS", "SF", "FS"],
             "temperatures": [-40, 27, 125],
             "corner_results": {
@@ -186,6 +216,7 @@ def _write_clean_calibre_reports(
             "mc_samples": 100,
             "mc_failed_samples": mc_failed_samples,
             "mc_non_converged": 0,
+            "mc_stats": {"vos_mv": {"mean": 0.08, "std": 1.42}},
             "metrics": [{"metric": "dc_gain_db", "pre": 40.0, "post": 39.8, "status": "PASS"}],
         }
     pex_p.write_text(json.dumps(pex_obj, indent=2), encoding="utf-8")

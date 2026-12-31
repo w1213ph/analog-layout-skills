@@ -377,11 +377,13 @@ def verify_project(
                     f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR BJT effective units/area={ig['area_um2']:.3f} != CDL {cg['area_um2']:.3f}"
                 )
 
-    # 3. Constraint Completeness Lock (prevents clearing matching_groups / net_budgets / diff_pairs!)
-    # Match each required plan matching group by exact name OR by exact electrical member coverage!
-    ir_mgs = {mg.name for mg in cell.matching_groups}
-    ir_mg_member_sets: List[Set[str]] = []
+    # 3. Constraint Completeness + Independent Plan-to-Physical Matching Audit (NO name-only bypass!)
+    # Match each required plan matching group by exact name OR by exact electrical member coverage,
+    # then independently re-verify centroid, 2nd-order moments (rmsR / cov_xy), orientation, WPE,
+    # active member traceability, and plan-matrix dimensionality directly on cell.devices!
+    ir_mg_by_name = {mg.name: mg for mg in cell.matching_groups}
     dev_by_name = {d.name: d for d in cell.devices}
+    ir_mg_member_pairs: List[Tuple[Any, Set[str]]] = []
     for mg in cell.matching_groups:
         mset: Set[str] = set()
         for ulist in mg.members.values():
@@ -390,21 +392,255 @@ def verify_project(
                 if d_ir and d_ir.member:
                     mset.add(d_ir.member)
                 mset.add(un)
-        ir_mg_member_sets.append(mset)
+        ir_mg_member_pairs.append((mg, mset))
+
+    plan_limits = plan.get("limits", {}) if isinstance(plan.get("limits"), dict) else {}
+    intent_limits = intent.get("limits", {}) if isinstance(intent.get("limits"), dict) else {}
+    matching_audit: List[Dict[str, Any]] = []
     missing_mgs: List[str] = []
+
+    def _norm_limit_min(*vals: Any) -> Optional[float]:
+        nums = [float(v) for v in vals if v is not None and not isinstance(v, bool)]
+        return min(nums) if nums else None
+
     for mg_p in plan.get("match_groups", []):
         mname = mg_p.get("name")
         if not mname:
             continue
-        if mname in ir_mgs:
-            continue
+        ir_mg = ir_mg_by_name.get(mname)
         req_mems = set(mg_p.get("members") or [])
-        if req_mems and any(req_mems.issubset(ms) for ms in ir_mg_member_sets):
+        if ir_mg is None and req_mems:
+            for cand_mg, ms in ir_mg_member_pairs:
+                if req_mems.issubset(ms):
+                    ir_mg = cand_mg
+                    break
+        if ir_mg is None:
+            missing_mgs.append(mname)
             continue
-        missing_mgs.append(mname)
+
+        # Resolve effective strict limits from intent + plan + matching group
+        req_cerr = _norm_limit_min(
+            intent_limits.get("max_centroid_um"),
+            plan_limits.get("max_centroid_um"),
+            mg_p.get("max_centroid_um"),
+            mg_p.get("max_centroid_err_um"),
+            pdk.reliability.get("max_centroid_err_um", 0.15),
+        )
+        req_rms = _norm_limit_min(
+            intent_limits.get("max_rms_ratio"),
+            mg_p.get("max_rms_ratio"),
+        )
+        explicit_1d_waiver = (
+            req_rms is None
+            and mg_p.get("second_order_applicability") in ("NOT_APPLICABLE", "NOT_CHECKED")
+            and bool(str(mg_p.get("second_order_waiver_reason", "")).strip())
+            and len(mg_p.get("rows") or []) <= 1
+        )
+        if req_rms is None and not explicit_1d_waiver:
+            req_rms = _norm_limit_min(plan_limits.get("max_rms_ratio"))
+        req_cov = _norm_limit_min(
+            intent_limits.get("max_cov_xy_delta_um2"),
+            plan_limits.get("max_cov_xy_delta_um2"),
+            mg_p.get("max_cov_xy_delta_um2"),
+        )
+        req_same_orient = bool(mg_p.get("require_same_orientation", True))
+
+        # Check that IR did not loosen an explicit plan constraint
+        if req_rms is not None and ir_mg.max_rms_ratio is not None and ir_mg.max_rms_ratio > req_rms + 1e-6:
+            errors.append(f"WEAKENED_IR_MATCH_LIMIT({mname}.max_rms_ratio): IR={ir_mg.max_rms_ratio} > plan={req_rms}")
+        if req_cov is not None and ir_mg.max_cov_xy_delta_um2 is not None and ir_mg.max_cov_xy_delta_um2 > req_cov + 1e-6:
+            errors.append(f"WEAKENED_IR_MATCH_LIMIT({mname}.max_cov_xy_delta_um2): IR={ir_mg.max_cov_xy_delta_um2} > plan={req_cov}")
+
+        # Independent physical measurement directly on cell.devices!
+        member_centroids: Dict[str, Tuple[float, float]] = {}
+        member_moments: Dict[str, Tuple[float, float, float]] = {}
+        active_devs_mg: List[Any] = []
+        member_unit_counts: Dict[str, int] = {}
+        mg_errs: List[str] = []
+        for mem_k, dnames in ir_mg.members.items():
+            insts = [dev_by_name[dn] for dn in dnames if dn in dev_by_name and not dev_by_name[dn].is_dummy]
+            member_unit_counts[mem_k] = len(insts)
+            if not insts:
+                mg_errs.append(f"PLAN_MATCH_EMPTY_MEMBER({mname}.{mem_k}): 0 active physical units found in IR")
+                continue
+            active_devs_mg.extend(insts)
+            cx = sum(i.cx for i in insts) / len(insts)
+            cy = sum(i.cy for i in insts) / len(insts)
+            rms_x = math.sqrt(sum((i.cx - cx) ** 2 for i in insts) / len(insts))
+            rms_y = math.sqrt(sum((i.cy - cy) ** 2 for i in insts) / len(insts))
+            cov_xy = sum((i.cx - cx) * (i.cy - cy) for i in insts) / len(insts)
+            member_centroids[mem_k] = (cx, cy)
+            member_moments[mem_k] = (rms_x, rms_y, cov_xy)
+
+        keys_m = list(member_centroids.keys())
+        worst_dx, worst_dy = 0.0, 0.0
+        worst_rms_ratio = 1.0
+        worst_cov_diff = 0.0
+        for ii in range(len(keys_m)):
+            for jj in range(ii + 1, len(keys_m)):
+                ki, kj = keys_m[ii], keys_m[jj]
+                worst_dx = max(worst_dx, abs(member_centroids[ki][0] - member_centroids[kj][0]))
+                worst_dy = max(worst_dy, abs(member_centroids[ki][1] - member_centroids[kj][1]))
+                rxi, ryi, cxyi = member_moments[ki]
+                rxj, ryj, cxyj = member_moments[kj]
+                for ra, rb in ((rxi, rxj), (ryi, ryj)):
+                    if ra <= 1e-6 and rb <= 1e-6:
+                        ratio = 1.0
+                    elif min(ra, rb) <= 1e-6:
+                        ratio = float("inf")
+                    else:
+                        ratio = max(ra, rb) / min(ra, rb)
+                    worst_rms_ratio = max(worst_rms_ratio, ratio)
+                worst_cov_diff = max(worst_cov_diff, abs(cxyi - cxyj))
+
+        rms_txt = "inf" if math.isinf(worst_rms_ratio) else f"{worst_rms_ratio:.3f}"
+        if req_cerr is not None and (worst_dx > req_cerr + 1e-6 or worst_dy > req_cerr + 1e-6):
+            mg_errs.append(
+                f"PLAN_MATCH_CENTROID_MISMATCH({mname}): physical dX={worst_dx:.3f}um, dY={worst_dy:.3f}um > plan limit {req_cerr:.3f}um"
+            )
+        if req_rms is not None and worst_rms_ratio > req_rms + 1e-6:
+            mg_errs.append(
+                f"PLAN_MATCH_SECOND_ORDER_MISMATCH({mname}): physical rmsR={rms_txt} > plan max_rms_ratio={req_rms:.2f}"
+            )
+        if req_cov is not None and worst_cov_diff > req_cov + 1e-6:
+            mg_errs.append(
+                f"PLAN_MATCH_COV_XY_MISMATCH({mname}): physical cov_xy_delta={worst_cov_diff:.3f}um2 > plan limit {req_cov:.3f}um2"
+            )
+
+        # Orientation & PMOS WPE physical verification
+        orients = sorted({d.orientation for d in active_devs_mg})
+        if req_same_orient and len(orients) > 1:
+            mg_errs.append(f"PLAN_MATCH_ORIENTATION_MISMATCH({mname}): active units mix orientations {orients}")
+        pmos_act = [d for d in active_devs_mg if d.kind in ("pmos", "rf_pmos")]
+        wpe_delta_um: Optional[float] = None
+        if pmos_act:
+            if not ir_mg.require_wpe_symmetry or not ir_mg.well_bbox:
+                mg_errs.append(f"PLAN_MATCH_WPE_NOT_ENABLED({mname}): PMOS matching group lacks require_wpe_symmetry or enclosing well_bbox")
+            else:
+                wb_x0, wb_y0, wb_x1, wb_y1 = [float(v) for v in ir_mg.well_bbox]
+                mem_wpe = {}
+                for mem_k, dnames in ir_mg.members.items():
+                    ds = [
+                        min(dev_by_name[dn].x0 - wb_x0, wb_x1 - dev_by_name[dn].x1, dev_by_name[dn].y0 - wb_y0, wb_y1 - dev_by_name[dn].y1)
+                        for dn in dnames if dn in dev_by_name and not dev_by_name[dn].is_dummy
+                    ]
+                    if ds:
+                        mem_wpe[mem_k] = sum(ds) / len(ds)
+                if len(mem_wpe) >= 2:
+                    wpe_delta_um = max(mem_wpe.values()) - min(mem_wpe.values())
+                    max_wpe_lim = float(pdk.reliability.get("max_wpe_delta_um", 0.35))
+                    if wpe_delta_um > max_wpe_lim + 1e-6:
+                        mg_errs.append(
+                            f"PLAN_MATCH_WPE_ASYMMETRY({mname}): physical WPE delta={wpe_delta_um:.3f}um > {max_wpe_lim:.3f}um"
+                        )
+
+        # Plan matrix traceability: verify physical row dimensionality & active member coverage vs plan rows!
+        plan_rows = mg_p.get("rows") or []
+        plan_smap = mg_p.get("symbol_map") or {}
+        phys_ys: List[float] = []
+        for d in sorted(active_devs_mg, key=lambda x: x.cy):
+            if not phys_ys or abs(d.cy - phys_ys[-1]) > 0.50:
+                phys_ys.append(d.cy)
+        phys_row_cnt = len(phys_ys)
+        plan_row_cnt = len(plan_rows)
+        if plan_row_cnt >= 2 and phys_row_cnt < 2 and req_rms is not None and worst_rms_ratio > req_rms + 1e-6:
+            mg_errs.append(
+                f"PLAN_MATRIX_TRACEABILITY_MISMATCH({mname}): plan declares {plan_row_cnt}-row 2D matrix, but physical layout has only {phys_row_cnt} row(s)"
+            )
+        # If plan explicitly marks exact_unit_grid (e.g. unit-traceable plans), verify exact row & slot count!
+        if mg_p.get("exact_unit_grid") and plan_rows:
+            plan_slots = sum(1 for rstr in plan_rows for ch in rstr if (not plan_smap or ch in plan_smap))
+            if phys_row_cnt != plan_row_cnt:
+                mg_errs.append(
+                    f"PLAN_MATRIX_ROW_COUNT_MISMATCH({mname}): plan rows={plan_row_cnt} != physical rows={phys_row_cnt}"
+                )
+            if len(active_devs_mg) != plan_slots:
+                mg_errs.append(
+                    f"PLAN_MATRIX_UNIT_COUNT_MISMATCH({mname}): plan active slots={plan_slots} != physical units={len(active_devs_mg)}"
+                )
+
+        errors.extend(mg_errs)
+        matching_audit.append(
+            {
+                "name": mname,
+                "ir_group": ir_mg.name,
+                "status": "FAIL" if mg_errs else "PASS",
+                "active_units": member_unit_counts,
+                "phys_rows": phys_row_cnt,
+                "plan_rows": plan_row_cnt,
+                "orientations": orients,
+                "dX_um": round(worst_dx, 4),
+                "dY_um": round(worst_dy, 4),
+                "rms_ratio": None if math.isinf(worst_rms_ratio) else round(worst_rms_ratio, 4),
+                "rms_ratio_text": rms_txt,
+                "plan_max_rms_ratio": req_rms,
+                "cov_xy_delta_um2": round(worst_cov_diff, 4),
+                "plan_max_cov_xy_delta_um2": req_cov,
+                "wpe_delta_um": round(wpe_delta_um, 4) if wpe_delta_um is not None else None,
+                "errors": mg_errs,
+            }
+        )
+
     missing_mgs.sort()
     if missing_mgs:
         errors.append(f"MISSING_IR_MATCHING_GROUPS: {missing_mgs} required by plan.json but absent from LayoutCell IR")
+
+    # M1.3: Per-Net Actual Metal / Pin / Via Layer Enforcement against plan.json allowed_layers!
+    _ROUTING_METALS = {"LI1", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9"}
+    _DEFAULT_VIA_ENDPOINTS: Dict[str, Tuple[str, ...]] = {
+        "CONT": ("M1",), "LICON": ("M1",), "MCON": ("M1",),
+        "V1": ("M1", "M2"), "VIA1": ("M1", "M2"),
+        "V2": ("M2", "M3"), "VIA2": ("M2", "M3"),
+        "V3": ("M3", "M4"), "VIA3": ("M3", "M4"),
+        "V4": ("M4", "M5"), "VIA4": ("M4", "M5"),
+        "V5": ("M5", "M6"), "VIA5": ("M5", "M6"),
+        "V6": ("M6", "M7"), "VIA6": ("M6", "M7"),
+    }
+
+    def _via_metal_endpoints(vlayer: str) -> Tuple[str, ...]:
+        vl = vlayer.upper()
+        vspec = pdk.vias.get(vlayer) or pdk.vias.get(vl) or {}
+        bot = str(vspec.get("bot_layer", "")).upper()
+        top = str(vspec.get("top_layer", "")).upper()
+        ends = tuple(l for l in (bot, top) if l in _ROUTING_METALS)
+        return ends if ends else _DEFAULT_VIA_ENDPOINTS.get(vl, ())
+
+    for net, ninfo in sorted(plan.get("nets", {}).items()):
+        allowed_raw = ninfo.get("allowed_layers") or []
+        allowed_m = {str(l).upper() for l in allowed_raw if str(l).upper() in _ROUTING_METALS}
+        if not allowed_m:
+            continue
+        # LI1 is local contact interconnect below M1 (and maps to M1 GDS in single-contact PDKs like SMIC18)
+        eff_allowed_m = allowed_m | ({"LI1"} if "M1" in allowed_m else set())
+        used_metals: Set[str] = set()
+        bad_metals: Set[str] = set()
+        bad_vias: Set[str] = set()
+        for r in cell.rects:
+            if r.net == net:
+                rl = r.layer.upper()
+                if rl in _ROUTING_METALS:
+                    used_metals.add(rl)
+                    if rl not in eff_allowed_m:
+                        bad_metals.add(rl)
+        for p_pin in cell.pins:
+            if p_pin.name == net:
+                pl = p_pin.layer.upper()
+                if pl in _ROUTING_METALS:
+                    used_metals.add(pl)
+                    if pl not in eff_allowed_m:
+                        bad_metals.add(pl)
+        for v_arr in cell.vias:
+            if v_arr.net == net:
+                v_ends = _via_metal_endpoints(v_arr.via_type)
+                disallowed_ends = [l for l in v_ends if l not in eff_allowed_m]
+                if disallowed_ends:
+                    bad_vias.add(f"{v_arr.via_type}({'/'.join(v_ends)})")
+                    bad_metals.update(disallowed_ends)
+        if bad_metals or bad_vias:
+            errors.append(
+                f"PLAN_ALLOWED_LAYERS_VIOLATION({net}): allowed={sorted(allowed_m)}, "
+                f"disallowed_metal={sorted(bad_metals)}, disallowed_vias={sorted(bad_vias)}"
+            )
 
     req_budgets: Dict[str, Dict[str, float]] = {}
     for net, ninfo in plan.get("nets", {}).items():
@@ -473,7 +709,14 @@ def verify_project(
     if "EXTERNAL_SIGNOFF_FAILED" in g6_codes:
         ext_tool_failures.append("EXTERNAL_SIGNOFF_FAILED")
     if rep.verification_level == "FAIL":
-        errors.append(f"LAYOUT_6GATE_FAIL: verify_layout returned FAIL (g6={sorted(g6_codes)})")
+        detail_msgs = [
+            f"{v.code}: {v.message}"
+            for g in rep.gates.values()
+            for v in g.violations
+            if v.severity in ("CRITICAL", "HIGH", "ERROR")
+        ][:4]
+        suffix = f" | {'; '.join(detail_msgs)}" if detail_msgs else ""
+        errors.append(f"LAYOUT_6GATE_FAIL: verify_layout returned FAIL (g6={sorted(g6_codes)}){suffix}")
 
     # 5. Separated GDS Integrity (ABSOLUTE off-grid == 0) + GDS <-> IR Equivalence!
     gds_integrity: Optional[Dict[str, Any]] = None
@@ -540,6 +783,7 @@ def verify_project(
         "cdl_sha256": circuit.cdl_sha256,
         "plan_status": plan_res["status"],
         "device_reconciliation": device_reconciliation,
+        "matching_audit": matching_audit,
         "errors": errors,
         "plan_report": plan_res,
         "layout_gates": {k: {"status": g.status, "violations": len(g.violations)} for k, g in rep.gates.items()},

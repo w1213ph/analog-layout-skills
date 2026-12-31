@@ -146,8 +146,8 @@ class TestExamplesAndBackends(unittest.TestCase):
             intent_p, plan_p = mod.emit_ota_intent_and_plan(cdl_p, td / "intent.json", td / "plan.json")
             cell = mod.build_two_stage_miller_ota(smic_pdk_path)
             self.assertAlmostEqual(cell.symmetry_axis_x or 0.0, 0.0, places=3)
-            self.assertEqual(len(cell.devices), 44)
-            self.assertEqual(len([d for d in cell.devices if not d.is_dummy]), 32)
+            self.assertEqual(len(cell.devices), 55)
+            self.assertEqual(len([d for d in cell.devices if not d.is_dummy]), 41)
             ir_p = cell.save_json(td / f"{cell.name}.layout.json")
             gds_p = td / f"{cell.name}.gds"
             il_pcell_p = td / f"{cell.name}_pcell.il"

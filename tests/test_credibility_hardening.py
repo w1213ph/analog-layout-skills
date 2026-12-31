@@ -347,6 +347,9 @@ class TestCredibilityHardening(unittest.TestCase):
                 if ninfo["class"] in ("sensitive", "bias"):
                     ninfo["max_r_ohm"] = ninfo.get("max_r_ohm") or 50.0
                     ninfo["max_c_total_fF"] = ninfo.get("max_c_total_fF") or 40.0
+                if net in ("IOUT", "IREF", "VG"):
+                    ninfo["allowed_layers"] = ["M1", "M2", "M3"]
+                    ninfo["layer_exception"] = "Top-level M3 port exit pad"
             draft["floorplans"]["alternatives"][0]["rejected_reason"] = "1D ABBA fails quadratic gradient"
             plan_p = td / "plan.json"
             plan_p.write_text(json.dumps(draft), encoding="utf-8")

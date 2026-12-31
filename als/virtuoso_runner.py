@@ -418,6 +418,89 @@ def parse_calibre_xrc_logs(
     }
 
 
+def prepare_isolated_run_dir(
+    base_root: str | Path,
+    run_tag: str,
+    test_lib_name: str,
+) -> Dict[str, str]:
+    """Create a dedicated, non-overlapping signoff/experiment directory so historical runs are never overwritten."""
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(run_tag)).strip("_") or "run"
+    safe_lib = re.sub(r"[^A-Za-z0-9_]+", "_", str(test_lib_name)).strip("_") or "ALS_ISO_LIB"
+    run_dir = Path(base_root) / safe_tag
+    run_dir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "run_tag": safe_tag,
+        "run_dir": str(run_dir.resolve()),
+        "test_lib_name": safe_lib,
+    }
+    (run_dir / "run_isolation.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return meta
+
+
+def verify_source_cdl_traceability(
+    source_cdl_path: str | Path,
+    lvs_cdl_path: Optional[str | Path],
+    source_top_cell: str,
+    lvs_top_cell: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Independently verify that LVS/pre-sim reference netlist traces back to user source CDL (zero IR reverse-construction)."""
+    from .plan_checker import parse_cdl_subckt
+
+    src_p = Path(source_cdl_path)
+    src_sha = sha256_file(src_p)
+    src_circ = parse_cdl_subckt(src_p, source_top_cell)
+    src_active = [d for d in src_circ.devices if len(set(d.terminals.values())) > 1]
+    res: Dict[str, Any] = {
+        "source_cdl_file": src_p.name,
+        "source_cdl_sha256": src_sha,
+        "source_top_cell": source_top_cell,
+        "source_ports": sorted(src_circ.ports),
+        "source_active_device_count": len(src_active),
+        "independent_source_cdl_verified": True,
+        "same_file_sha": True,
+        "errors": [],
+    }
+    if lvs_cdl_path is None:
+        return res
+    lvs_p = Path(lvs_cdl_path)
+    lvs_sha = sha256_file(lvs_p)
+    res["lvs_cdl_file"] = lvs_p.name
+    res["lvs_cdl_sha256"] = lvs_sha
+    res["same_file_sha"] = (lvs_sha == src_sha)
+    if lvs_sha == src_sha:
+        return res
+    lvs_top = lvs_top_cell or source_top_cell
+    errs: List[str] = []
+    try:
+        lvs_circ = parse_cdl_subckt(lvs_p, lvs_top)
+    except Exception as exc:
+        errs.append(f"LVS_CDL_PARSE_ERROR: {exc}")
+        res["independent_source_cdl_verified"] = False
+        res["errors"] = errs
+        return res
+    if sorted(lvs_circ.ports) != sorted(src_circ.ports):
+        errs.append(f"LVS_CDL_PORT_MISMATCH: lvs={sorted(lvs_circ.ports)} != source={sorted(src_circ.ports)}")
+    lvs_active = [d for d in lvs_circ.devices if len(set(d.terminals.values())) > 1]
+    if len(lvs_active) != len(src_active):
+        errs.append(f"LVS_CDL_ACTIVE_DEVICE_COUNT_MISMATCH: lvs={len(lvs_active)} != source={len(src_active)}")
+
+    def _sig_counts(devs: Sequence[Any]) -> Dict[Tuple[Any, ...], int]:
+        out_c: Dict[Tuple[Any, ...], int] = {}
+        for d in devs:
+            t_sig = tuple(sorted((k, v) for k, v in d.terminals.items()))
+            sk = (d.prefix.upper(), d.model.lower(), t_sig)
+            out_c[sk] = out_c.get(sk, 0) + 1
+        return out_c
+
+    if _sig_counts(lvs_active) != _sig_counts(src_active):
+        errs.append("LVS_CDL_TOPOLOGY_MISMATCH: active device terminals/models differ from user source CDL")
+    res["lvs_ports"] = sorted(lvs_circ.ports)
+    res["lvs_active_device_count"] = len(lvs_active)
+    res["independent_source_cdl_verified"] = len(errs) == 0
+    res["errors"] = errs
+    return res
+
+
 def build_external_signoff_ledger(
     layout_json_path: str | Path,
     top_cell: str,
@@ -429,8 +512,10 @@ def build_external_signoff_ledger(
     density_summary_path: Optional[str | Path] = None,
     pex_postsim_status: str = "NOT RUN",
     pex_postsim_report_path: Optional[str | Path] = None,
+    extracted_netlist_path: Optional[str | Path] = None,
     gds_path: Optional[str | Path] = None,
     cdl_path: Optional[str | Path] = None,
+    lvs_cdl_path: Optional[str | Path] = None,
     run_manifest_path: Optional[str | Path] = None,
     allow_module_drc_ignoring_chip_border: bool = True,
     out_path: Optional[str | Path] = None,
@@ -524,6 +609,11 @@ def build_external_signoff_ledger(
             "sha256": psha,
             "status": "PASS" if p_ok else "FAIL",
         }
+        if extracted_netlist_path:
+            np_ext = Path(extracted_netlist_path)
+            evidence["pex_postsim"]["extracted_netlist_file"] = np_ext.name
+            evidence["pex_postsim"]["extracted_netlist_path"] = str(np_ext.resolve())
+            evidence["pex_postsim"]["extracted_netlist_sha256"] = sha256_file(np_ext)
         if gds_sha:
             evidence["pex_postsim"]["gds_sha256"] = gds_sha
             evidence["pex_postsim"]["manifest_verified"] = _check_manifest_output("pex_postsim", psha)
@@ -551,6 +641,9 @@ def build_external_signoff_ledger(
     if cdl_path:
         cp = Path(cdl_path)
         ledger["bound_cdl_sha256"] = sha256_file(cp)
+        ledger["source_cdl_traceability"] = verify_source_cdl_traceability(
+            cp, lvs_cdl_path, source_top_cell=src_cell, lvs_top_cell=src_cell
+        )
     if out_path is not None:
         op = Path(out_path)
         op.parent.mkdir(parents=True, exist_ok=True)

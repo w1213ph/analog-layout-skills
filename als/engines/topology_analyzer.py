@@ -373,9 +373,10 @@ def analyze_circuit_topology(
         flv, mdl, dn, gn, sn, bn, l_um = key
         dims = [_mos_dims(x) for x in grp]
         tot_w = round(sum(x[4] for x in dims), 4)
-        # Count physical units: if nf==1 and m in (2,4) on single-finger spec, 1 unit folded to nf=m; else m units!
-        phys_u = sum(1 if (x[2] == 1 and x[3] in (2, 4)) else x[3] for x in dims)
-        eff_nf = dims[0][3] if (dims[0][2] == 1 and dims[0][3] in (2, 4)) else dims[0][2]
+        # Count physical units: fold even single-finger multiplicity (nf==1, m=2k) into k double-finger units (nf=2)
+        # preserving exact W_eff while enabling clean S/D abutment & matching symmetry (synchronized with auto_synthesizer.py)!
+        phys_u = sum((x[3] // 2) if (x[2] == 1 and x[3] >= 2 and x[3] % 2 == 0) else x[3] for x in dims)
+        eff_nf = 2 if (dims[0][2] == 1 and dims[0][3] >= 2 and dims[0][3] % 2 == 0) else dims[0][2]
         logical_mos.append(
             _LogicalMos(
                 lid=f"LMOS_{idx}",
@@ -1077,23 +1078,111 @@ def analyze_circuit_topology(
             and da_n not in supply_set and db_n not in supply_set
             and da_n not in existing_diff_flat and db_n not in existing_diff_flat
             and _net_topo_sig(da_n) == _net_topo_sig(db_n)
+            and (da_n in port_set) == (db_n in port_set)
         ):
             dpair = tuple(sorted([da_n, db_n]))
             if dpair not in diff_net_pairs:
                 diff_net_pairs.append(dpair)
                 existing_diff_flat.update(dpair)
 
+    # Pure-graph multi-stage differential signal propagation (ZERO net-name hardcoding!):
+    # Propagate established differential pairs through identical matched logical MOS stages (e.g. 2nd-stage
+    # common-source gain pairs XM_G1/XM_G2 driven by N_M1/N_M2 -> VOUTN/VOUTP, or cascode stages)
+    # whenever both drains are distinct non-supply topologically isomorphic nodes.
+    propagated = True
+    while propagated:
+        propagated = False
+        for na, nb in list(diff_net_pairs):
+            # Case A: Gate-driven differential stage (G_a=na, G_b=nb, identical model/size/S/B -> distinct isomorphic drains)
+            ga_devs = [m_l for m_l in logical_mos if m_l.g_net == na]
+            gb_devs = [m_l for m_l in logical_mos if m_l.g_net == nb]
+            for da_m in ga_devs:
+                da_d = da_m.d_net
+                if not da_d or da_d in supply_set or da_d in existing_diff_flat:
+                    continue
+                cands_b = [
+                    db_m for db_m in gb_devs
+                    if db_m.flavor == da_m.flavor
+                    and db_m.model == da_m.model
+                    and abs(db_m.total_w_eff - da_m.total_w_eff) <= 1e-2
+                    and abs(db_m.l_um - da_m.l_um) <= 1e-3
+                    and db_m.s_net == da_m.s_net
+                    and db_m.b_net == da_m.b_net
+                    and db_m.d_net not in ("", da_d)
+                    and db_m.d_net not in supply_set
+                    and db_m.d_net not in existing_diff_flat
+                ]
+                if len(cands_b) == 1:
+                    db_d = cands_b[0].d_net
+                    if _net_topo_sig(da_d) == _net_topo_sig(db_d) and (da_d in port_set) == (db_d in port_set):
+                        dpair = tuple(sorted([da_d, db_d]))
+                        if dpair not in diff_net_pairs:
+                            diff_net_pairs.append(dpair)
+                            existing_diff_flat.update(dpair)
+                            propagated = True
+            # Case B: Source-driven differential cascode stage (S_a=na, S_b=nb, identical model/size/G/B -> distinct isomorphic drains)
+            sa_devs = [m_l for m_l in logical_mos if m_l.s_net == na]
+            sb_devs = [m_l for m_l in logical_mos if m_l.s_net == nb]
+            for da_m in sa_devs:
+                da_d = da_m.d_net
+                if not da_d or da_d in supply_set or da_d in existing_diff_flat:
+                    continue
+                cands_b = [
+                    db_m for db_m in sb_devs
+                    if db_m.flavor == da_m.flavor
+                    and db_m.model == da_m.model
+                    and abs(db_m.total_w_eff - da_m.total_w_eff) <= 1e-2
+                    and abs(db_m.l_um - da_m.l_um) <= 1e-3
+                    and db_m.g_net == da_m.g_net
+                    and db_m.b_net == da_m.b_net
+                    and db_m.d_net not in ("", da_d)
+                    and db_m.d_net not in supply_set
+                    and db_m.d_net not in existing_diff_flat
+                ]
+                if len(cands_b) == 1:
+                    db_d = cands_b[0].d_net
+                    if _net_topo_sig(da_d) == _net_topo_sig(db_d) and (da_d in port_set) == (db_d in port_set):
+                        dpair = tuple(sorted([da_d, db_d]))
+                        if dpair not in diff_net_pairs:
+                            diff_net_pairs.append(dpair)
+                            existing_diff_flat.update(dpair)
+                            propagated = True
+
     diff_partner_map: Dict[str, str] = {}
     for na, nb in diff_net_pairs:
         diff_partner_map[na] = nb
         diff_partner_map[nb] = na
+
+    # Upgrade pure 2-way stacked differential cascode pairs (e.g. Telescopic Cascode directly above a 2D quad
+    # diff pair, where net_fanout == 2 on both differential nodes — NOT a 3-way folded summing node tied to a
+    # wide 1-row current mirror!) from 1D ABBA to 2D Common-Centroid Quad (AB/BA -> exact 0% mirror parity & rmsR=1.0).
+    for blk in blocks:
+        phys_cnt = int(blk.unit_params.get("physical_unit_count") or 0)
+        if (
+            blk.block_type == "cascode_stack"
+            and len(blk.ratios) == 2
+            and len(set(blk.ratios.values())) == 1
+            and phys_cnt >= 4
+            and phys_cnt % 4 == 0
+            and any(
+                na in blk.nets and nb in blk.nets
+                and sum(1 for other_b in blocks if na in other_b.nets and nb in other_b.nets) == 2
+                for na, nb in diff_net_pairs
+            )
+        ):
+            blk.matching_policy = "2D_COMMON_CENTROID"
 
     output_nets: Set[str] = set()
     for blk in blocks:
         if blk.high_swing_output:
             for n in blk.nets:
                 if n in port_set and n not in supply_set and n not in diff_partner_map and n not in diode_nets:
-                    output_nets.add(n)
+                    pt_roles_b = net_pin_roles.get(n, set())
+                    # NEVER mislabel a pure-gate bias/input port (e.g. VBIAS feeding a gain stage gate) as an output!
+                    has_drv = any(r.endswith(".D") or r.endswith(".E") or r.endswith(".C") for r in pt_roles_b)
+                    has_g = any(r.endswith(".G") for r in pt_roles_b)
+                    if has_drv and not has_g:
+                        output_nets.add(n)
     # General pure-graph single-ended output port detection (covers 5-T OTA, single-stage amp, folded cascode, etc.):
     # Any external port (non-supply, non-diff-pair, non-diode, non-clock) driven by MOS drain(s) and driving 0 internal MOS gates!
     for pt in port_set:

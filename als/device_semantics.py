@@ -29,6 +29,7 @@ Calibrated directly against live Foundry OA CDF semantics:
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -73,6 +74,55 @@ class NormalizedDevice:
 
 def _to_um(val: float) -> float:
     return val * 1e6 if (0.0 < val < 1e-3) else val
+
+
+def _extract_explicit_param(params: Dict[str, float], keys: Sequence[str]) -> Tuple[Optional[str], Optional[float]]:
+    """Return `(matched_key, raw_value)` using strict key membership (NEVER `or`, which treats 0.0 as missing!)."""
+    for k in keys:
+        if k in params:
+            return k, params[k]
+    return None, None
+
+
+def _validate_positive_dim(
+    params: Dict[str, float],
+    keys: Sequence[str],
+    inst_path: str,
+    model: str,
+    dim_label: str,
+    src_hint: str,
+) -> Tuple[Optional[float], Optional[str]]:
+    k, raw = _extract_explicit_param(params, keys)
+    if k is None or raw is None:
+        return None, None
+    try:
+        fv = float(raw)
+    except (TypeError, ValueError):
+        return None, f"INVALID_DEVICE_PARAM: '{inst_path}' ({model}) non-numeric {dim_label} '{k}={raw}'{src_hint}"
+    if not math.isfinite(fv) or fv <= 0.0:
+        return None, f"INVALID_DEVICE_PARAM: '{inst_path}' ({model}) {dim_label} '{k}={fv}' must be finite and > 0{src_hint}"
+    return fv, None
+
+
+def _validate_positive_int(
+    params: Dict[str, float],
+    keys: Sequence[str],
+    default: int,
+    inst_path: str,
+    model: str,
+    param_label: str,
+    src_hint: str,
+) -> Tuple[int, Optional[str]]:
+    k, raw = _extract_explicit_param(params, keys)
+    if k is None or raw is None:
+        return default, None
+    try:
+        fv = float(raw)
+    except (TypeError, ValueError):
+        return 0, f"INVALID_DEVICE_PARAM: '{inst_path}' ({model}) non-numeric {param_label} '{k}={raw}'{src_hint}"
+    if not math.isfinite(fv) or fv <= 0.0 or abs(fv - round(fv)) > 1e-6:
+        return 0, f"INVALID_DEVICE_PARAM: '{inst_path}' ({model}) {param_label} '{k}={fv}' must be a positive integer{src_hint}"
+    return int(round(fv)), None
 
 
 def classify_device_kind(dev: FlattenedDevice, pdk: Optional[PDKProfile] = None) -> Optional[str]:
@@ -168,25 +218,29 @@ def normalize_mos_params(
     dspec = pdk.devices.get(flavor, {}) if pdk is not None else {}
     w_is_total = bool(dspec.get("w_is_total_width", True))
 
-    raw_l = params.get("l") or params.get("lr") or 0.5e-6
+    _, raw_l = _extract_explicit_param(params, ("l", "lr"))
+    if raw_l is None:
+        raw_l = 0.5e-6
     l_um = round(_to_um(float(raw_l)), 4)
-    raw_nf = params.get("nf", params.get("fingers"))
-    nf = max(1, int(round(float(raw_nf)))) if raw_nf is not None else 1
-    m = max(1, int(round(float(params.get("m", params.get("mr", 1.0))))))
 
-    if "fw" in params or "wf" in params:
-        raw_fw = params.get("fw", params.get("wf", 1e-6))
+    _, raw_nf = _extract_explicit_param(params, ("nf", "fingers"))
+    nf = int(round(float(raw_nf))) if raw_nf is not None else 1
+    _, raw_m = _extract_explicit_param(params, ("m", "mr"))
+    m = int(round(float(raw_m))) if raw_m is not None else 1
+
+    fw_k, raw_fw = _extract_explicit_param(params, ("fw", "wf"))
+    if fw_k is not None and raw_fw is not None:
         fw_um = _to_um(float(raw_fw))
-        w_eff = fw_um * nf * m
+        w_eff = fw_um * nf * m if (nf > 0 and m > 0 and fw_um > 0) else 0.0
     else:
-        raw_w = params.get("w", 1e-6)
-        w_um = _to_um(float(raw_w))
+        _, raw_w = _extract_explicit_param(params, ("w",))
+        w_um = _to_um(float(raw_w if raw_w is not None else 1e-6))
         if raw_nf is not None and nf > 1 and w_is_total:
             fw_um = w_um / float(nf)
-            w_eff = w_um * m
+            w_eff = w_um * m if (m > 0 and w_um > 0) else 0.0
         else:
             fw_um = w_um
-            w_eff = fw_um * nf * m
+            w_eff = fw_um * nf * m if (nf > 0 and m > 0 and fw_um > 0) else 0.0
 
     return round(fw_um, 4), round(l_um, 4), nf, m, round(w_eff, 4)
 
@@ -198,8 +252,12 @@ def normalize_device(dev: FlattenedDevice, pdk: Optional[PDKProfile] = None) -> 
     if kind is None:
         return None, f"UNSUPPORTED_DEVICE_MODEL: '{dev.inst_path}' (prefix={dev.prefix}, model={dev.model}){src_hint}"
 
-    # Strict parameter evaluation guard: NEVER silently default unresolved expressions like w={W_IN}!
+    # Strict parameter evaluation guard: NEVER silently default unresolved expressions like w={W_IN}
+    # OR unsupported/invalid hierarchical subcircuit call parameters!
     unparsed = getattr(dev, "unparsed_params", None) or {}
+    subckt_errs = {k: v for k, v in unparsed.items() if str(k).startswith("subckt_")}
+    if subckt_errs:
+        return None, f"UNSUPPORTED_SUBCKT_PARAM: '{dev.inst_path}' ({dev.model}) inherited invalid/unsupported subcircuit parameter(s) {subckt_errs}{src_hint}"
     crit_unparsed = {
         k: v for k, v in unparsed.items()
         if k in ("w", "fw", "wf", "l", "lr", "nf", "fingers", "m", "mr", "s", "seg", "segments", "segw", "segl", "wr", "area", "r", "c", "val", "value")
@@ -215,9 +273,21 @@ def normalize_device(dev: FlattenedDevice, pdk: Optional[PDKProfile] = None) -> 
         has_l = any(k in dev.params for k in ("l", "lr"))
         if not has_w or not has_l:
             return None, f"MISSING_MOS_DIMENSIONS: '{dev.inst_path}' ({dev.model}) requires explicit numeric w/fw and l (got params={dev.params}){src_hint}"
+        _, w_err = _validate_positive_dim(dev.params, ("fw", "wf", "w"), dev.inst_path, dev.model, "width", src_hint)
+        if w_err:
+            return None, w_err
+        _, l_err = _validate_positive_dim(dev.params, ("l", "lr"), dev.inst_path, dev.model, "length", src_hint)
+        if l_err:
+            return None, l_err
+        nf_chk, nf_err = _validate_positive_int(dev.params, ("nf", "fingers"), 1, dev.inst_path, dev.model, "nf", src_hint)
+        if nf_err:
+            return None, nf_err
+        m_chk, m_err = _validate_positive_int(dev.params, ("m", "mr"), 1, dev.inst_path, dev.model, "m", src_hint)
+        if m_err:
+            return None, m_err
         fw_um, l_um, nf, m, w_eff = normalize_mos_params(dev.params, pdk=pdk, flavor=kind)
-        if fw_um <= 0.0 or l_um <= 0.0 or w_eff <= 0.0:
-            return None, f"INVALID_MOS_DIMENSIONS: '{dev.inst_path}' ({dev.model}) non-positive fw={fw_um}, l={l_um}{src_hint}"
+        if fw_um <= 0.0 or l_um <= 0.0 or w_eff <= 0.0 or nf != nf_chk or m != m_chk:
+            return None, f"INVALID_MOS_DIMENSIONS: '{dev.inst_path}' ({dev.model}) invalid fw={fw_um}, l={l_um}, nf={nf}, m={m}{src_hint}"
         is_dum = len(set(terms.values())) == 1
         return (
             NormalizedDevice(
@@ -243,17 +313,27 @@ def normalize_device(dev: FlattenedDevice, pdk: Optional[PDKProfile] = None) -> 
         terms = _extract_two_port_terminals(dev)
         if not terms or not terms.get("PLUS") or not terms.get("MINUS"):
             return None, f"MISSING_RESISTOR_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}{src_hint}"
-        rw = dev.params.get("w") or dev.params.get("segw")
-        rl = dev.params.get("l") or dev.params.get("segl")
-        if rw is None or rl is None:
+        rw_k, rw = _extract_explicit_param(dev.params, ("w", "segw"))
+        rl_k, rl = _extract_explicit_param(dev.params, ("l", "segl"))
+        if rw_k is None or rl_k is None:
             return None, (
                 f"UNSUPPORTED_VALUE_ONLY_RESISTOR: '{dev.inst_path}' (model={dev.model}) lacks explicit physical w/l "
                 f"geometry (refusing silent 2x10um fallback!){src_hint}"
             )
-        w_um = round(_to_um(float(rw)), 4)
-        l_um = round(_to_um(float(rl)), 4)
-        m_par = max(1, int(round(float(dev.params.get("m", dev.params.get("mr", 1.0))))))
-        s_ser = max(1, int(round(float(dev.params.get("s", dev.params.get("segments", dev.params.get("seg", 1.0)))))))
+        rw_v, rw_err = _validate_positive_dim(dev.params, ("w", "segw"), dev.inst_path, dev.model, "width", src_hint)
+        if rw_err or rw_v is None:
+            return None, rw_err
+        rl_v, rl_err = _validate_positive_dim(dev.params, ("l", "segl"), dev.inst_path, dev.model, "length", src_hint)
+        if rl_err or rl_v is None:
+            return None, rl_err
+        m_par, m_err = _validate_positive_int(dev.params, ("m", "mr"), 1, dev.inst_path, dev.model, "m", src_hint)
+        if m_err:
+            return None, m_err
+        s_ser, s_err = _validate_positive_int(dev.params, ("s", "segments", "seg"), 1, dev.inst_path, dev.model, "s", src_hint)
+        if s_err:
+            return None, s_err
+        w_um = round(_to_um(float(rw_v)), 4)
+        l_um = round(_to_um(float(rl_v)), 4)
         unit_cnt = m_par * s_ser
         sq_unit = l_um / max(w_um, 1e-4)
         # Parallel m divides squares, series s multiplies squares!
@@ -285,16 +365,24 @@ def normalize_device(dev: FlattenedDevice, pdk: Optional[PDKProfile] = None) -> 
         terms = _extract_two_port_terminals(dev)
         if not terms or not terms.get("PLUS") or not terms.get("MINUS"):
             return None, f"MISSING_CAPACITOR_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}{src_hint}"
-        cw = dev.params.get("w") or dev.params.get("wr")
-        cl = dev.params.get("l") or dev.params.get("lr")
-        if cw is None or cl is None:
+        cw_k, _ = _extract_explicit_param(dev.params, ("w", "wr"))
+        cl_k, _ = _extract_explicit_param(dev.params, ("l", "lr"))
+        if cw_k is None or cl_k is None:
             return None, (
                 f"UNSUPPORTED_VALUE_ONLY_CAPACITOR: '{dev.inst_path}' (model={dev.model}) lacks explicit physical w/l "
                 f"geometry (refusing silent 8x8um fallback!){src_hint}"
             )
-        w_um = round(_to_um(float(cw)), 4)
-        l_um = round(_to_um(float(cl)), 4)
-        m_par = max(1, int(round(float(dev.params.get("m", dev.params.get("mr", 1.0))))))
+        cw_v, cw_err = _validate_positive_dim(dev.params, ("w", "wr"), dev.inst_path, dev.model, "width", src_hint)
+        if cw_err or cw_v is None:
+            return None, cw_err
+        cl_v, cl_err = _validate_positive_dim(dev.params, ("l", "lr"), dev.inst_path, dev.model, "length", src_hint)
+        if cl_err or cl_v is None:
+            return None, cl_err
+        m_par, m_err = _validate_positive_int(dev.params, ("m", "mr"), 1, dev.inst_path, dev.model, "m", src_hint)
+        if m_err:
+            return None, m_err
+        w_um = round(_to_um(float(cw_v)), 4)
+        l_um = round(_to_um(float(cl_v)), 4)
         is_dum = (terms["PLUS"] == terms["MINUS"])
         dspec = pdk.devices.get("mim_cap", {}) if pdk is not None else {}
         top_l = str(dspec.get("top_plate_layer", "M6" if (pdk and "M6" in pdk.layers) else "M5"))
@@ -323,7 +411,9 @@ def normalize_device(dev: FlattenedDevice, pdk: Optional[PDKProfile] = None) -> 
         terms = _extract_bjt_terminals(dev)
         if not terms or any(not v for v in terms.values()):
             return None, f"MISSING_BJT_TERMINALS: '{dev.inst_path}' ({dev.model}) terminals={dev.terminals}"
-        m_par = max(1, int(round(float(dev.params.get("m", dev.params.get("area", 1.0))))))
+        m_par, m_err = _validate_positive_int(dev.params, ("m", "area"), 1, dev.inst_path, dev.model, "m/area", src_hint)
+        if m_err:
+            return None, m_err
         dspec = pdk.devices.get("bjt", {}) if pdk is not None else {}
         qw = float(dspec.get("default_unit_w_um", 7.2))
         qh = float(dspec.get("default_unit_h_um", 7.2))
@@ -352,7 +442,9 @@ def normalize_device(dev: FlattenedDevice, pdk: Optional[PDKProfile] = None) -> 
         terms = _extract_two_port_terminals(dev)
         if not terms or not terms.get("PLUS") or not terms.get("MINUS"):
             return None, f"MISSING_DIODE_TERMINALS: '{dev.inst_path}' ({dev.model})"
-        m_par = max(1, int(round(float(dev.params.get("m", 1.0)))))
+        m_par, m_err = _validate_positive_int(dev.params, ("m",), 1, dev.inst_path, dev.model, "m", src_hint)
+        if m_err:
+            return None, m_err
         return (
             NormalizedDevice(
                 inst_path=dev.inst_path,

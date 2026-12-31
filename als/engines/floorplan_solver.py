@@ -272,7 +272,7 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
 
         # Exact row-count contract matching auto_synthesizer.py so materialized MOS rows NEVER overflow their bbox!
         is_2d_quad = (
-            blk.block_type == "diff_pair"
+            blk.block_type in ("diff_pair", "cascode_stack")
             and blk.matching_policy == "2D_COMMON_CENTROID"
             and n_active >= 4
             and n_active % 2 == 0
