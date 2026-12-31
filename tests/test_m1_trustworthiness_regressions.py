@@ -331,7 +331,7 @@ class TestM1TrustworthinessRegressions(unittest.TestCase):
                         "corners": reqs["required_corners"],
                         "temperatures": reqs["required_temperatures"],
                         "corner_results": {
-                            c: {"dc_gain_db": 81.2, "phase_margin_deg": 78.5, "status": "PASS"}
+                            c: {**{m: 1.0 for m in reqs["required_metrics"]}, "status": "PASS"}
                             for c in reqs["required_corners"]
                         },
                         "mc_samples": reqs["min_mc_samples"],
@@ -583,6 +583,302 @@ class TestM1TrustworthinessRegressions(unittest.TestCase):
         diag_bad, _ = _diagnose_routing_feedback(stripped, res.topology, res.routing, pdk=self.pdk)
         self.assertIn("VINP", diag_bad["missing_critical_nets"])
         self.assertEqual(diag_bad["critical_net_coverage_status"], "INCOMPLETE")
+
+    # ------------------------------------------------------------------
+    # M1 Patch Item 1: Strict Post-Sim Evidence (netlist file, MC stats, required per-corner metrics, unique corners)
+    # ------------------------------------------------------------------
+    def test_08_m1_patch_postsim_strict_netlist_mc_metrics_and_unique_corners(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            cdl_p = self.ex06_mod.emit_ota_cdl(tdir / "ota.cdl")
+            intent_p, plan_p = self.ex06_mod.emit_ota_intent_and_plan(cdl_p, tdir / "intent.json", tdir / "plan.json")
+            cell = self.ex06_mod.build_two_stage_miller_ota(SMIC_PDK_PATH)
+            ir_p = cell.save_json(tdir / "ota.layout.json")
+            gds_p = tdir / "ota.gds"
+            svg_p = tdir / "ota.svg"
+            write_gds(cell, self.pdk, gds_p)
+            render_svg(cell, self.pdk, svg_p)
+
+            top = "smic18mmrf_miller_ota"
+            drc_p = tdir / "drc.sum"
+            drc_p.write_text(f"Layout Primary Cell: {top}\nRULECHECK M1_1 .... TOTAL Result Count = 0\nTOTAL DRC RuleChecks Executed: 1\nTOTAL DRC Results Generated: 0\n", encoding="utf-8")
+            lvs_p = tdir / "lvs.rep"
+            lvs_p.write_text(f"  CORRECT        {top}    {top}\n", encoding="utf-8")
+            ant_p = tdir / "ant.sum"
+            ant_p.write_text(f"Layout Primary Cell: {top}\nRULECHECK ANT_1 .... TOTAL Result Count = 0\nTOTAL DRC RuleChecks Executed: 1\nTOTAL DRC Results Generated: 0\n", encoding="utf-8")
+            erc_p = tdir / "erc.sum"
+            erc_p.write_text(f"Layout Primary Cell: {top}\nRULECHECK ERC_1 .... TOTAL Result Count = 0\nTOTAL DRC RuleChecks Executed: 1\nTOTAL DRC Results Generated: 0\n", encoding="utf-8")
+            dens_p = tdir / "dens.sum"
+            dens_p.write_text(f"Layout Primary Cell: {top}\nRULECHECK DENS_1 .... TOTAL Result Count = 0\nTOTAL DRC RuleChecks Executed: 1\nTOTAL DRC Results Generated: 0\n", encoding="utf-8")
+            net_p = tdir / "synth_only.pex"
+            net_p.write_text("* SYNTHETIC TEST NETLIST\nR1 VINP n1 1.0\nC1 VOUT AVSS 12f\n", encoding="utf-8")
+            reqs = json.loads(intent_p.read_text(encoding="utf-8"))["postsim_requirements"]
+            rev_p = tdir / "review.json"
+            rev_p.write_text(
+                json.dumps(
+                    {
+                        k: {
+                            "reviewer": "m1_patch_qa",
+                            "timestamp": "2026-12-31T00:00:00Z",
+                            "bound_layout_sha256": cell.sha256(),
+                            "preview_sha256": sha256_file(svg_p),
+                            "status": "PASS",
+                        }
+                        for k in ("visual_review", "human_approval")
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            full_corners = {c: {m: 1.0 for m in reqs["required_metrics"]} for c in reqs["required_corners"]}
+            sparse_corners = {c: {"unrelated": 1.0} for c in reqs["required_corners"]}
+            dup_corners = [{"corner": "TT_27", **full_corners["TT_27"]}] * len(reqs["required_corners"])
+
+            def _run_case(tag: str, post_override: dict) -> dict:
+                base_post = {
+                    "overall": "PASS",
+                    "corners": list(reqs["required_corners"]),
+                    "temperatures": list(reqs["required_temperatures"]),
+                    "mc_samples": int(reqs["min_mc_samples"]),
+                    "mc_failed_samples": 0,
+                    "mc_non_converged": 0,
+                    "mc_stats": {"samples": int(reqs["min_mc_samples"]), "mean": 0.05, "std": 1.2},
+                    "extracted_netlist_path": str(net_p.resolve()),
+                    "extracted_netlist_sha256": sha256_file(net_p),
+                    "corner_results": full_corners,
+                    "metrics": [{"metric": m, "post": 1.0, "status": "PASS"} for m in reqs["required_metrics"]],
+                }
+                for k_ov, v_ov in post_override.items():
+                    if v_ov is None:
+                        base_post.pop(k_ov, None)
+                    else:
+                        base_post[k_ov] = v_ov
+                pp = tdir / f"{tag}_post.json"
+                pp.write_text(json.dumps(base_post, indent=2), encoding="utf-8")
+                mf = tdir / f"{tag}_manifest.json"
+                mf.write_text(
+                    json.dumps(
+                        {
+                            "run_id": f"m1_patch_{tag}",
+                            "input_gds_sha256": sha256_file(gds_p),
+                            "outputs": {
+                                "calibre_drc": sha256_file(drc_p),
+                                "calibre_lvs": sha256_file(lvs_p),
+                                "calibre_antenna": sha256_file(ant_p),
+                                "calibre_erc": sha256_file(erc_p),
+                                "calibre_density": sha256_file(dens_p),
+                                "pex_postsim": sha256_file(pp),
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                lp = tdir / f"{tag}_ledger.json"
+                build_external_signoff_ledger(
+                    ir_p, top,
+                    drc_summary_path=drc_p, lvs_report_path=lvs_p,
+                    antenna_summary_path=ant_p, erc_summary_path=erc_p, density_summary_path=dens_p,
+                    pex_postsim_report_path=pp, gds_path=gds_p, cdl_path=cdl_p, lvs_cdl_path=cdl_p,
+                    run_manifest_path=mf, out_path=lp,
+                )
+                return verify_project(
+                    cdl_p, top, plan_p, ir_p, SMIC_PDK_PATH,
+                    intent_path=intent_p, gds_path=gds_p, preview_path=svg_p,
+                    external_signoff_path=lp, review_signoff_path=rev_p,
+                    mode="engineering", require_level="tapeout",
+                )
+
+            # Positive control MUST pass TAPEOUT_READY
+            ok = _run_case("all_ok", {})
+            self.assertEqual(ok["status"], "TAPEOUT_READY", ok["errors"])
+            self.assertEqual(ok["exit_code"], 0)
+
+            # 1. Missing extracted_netlist_path (even with valid non-placeholder hash + mc_stats) -> FAIL
+            no_path = _run_case("no_path", {"extracted_netlist_path": None})
+            self.assertNotEqual(no_path["exit_code"], 0)
+            self.assertIn("extracted_netlist_path", " ".join(no_path["errors"]))
+
+            # 2. Missing mc_stats (only declaring mc_samples=100) -> FAIL
+            no_mc = _run_case("no_mc_stats", {"mc_stats": None})
+            self.assertNotEqual(no_mc["exit_code"], 0)
+            self.assertIn("mc_stats", " ".join(no_mc["errors"]))
+
+            # 3. Unrelated numeric value per corner (missing required_metrics) -> FAIL
+            unrel = _run_case("unrelated_metric", {"corner_results": sparse_corners})
+            self.assertNotEqual(unrel["exit_code"], 0)
+            self.assertIn("missing required per-corner metrics", " ".join(unrel["errors"]))
+
+            # 4. Duplicate TT_27 repeated 5 times in corner_results list -> FAIL
+            dups = _run_case("dup_corners", {"corner_results": dup_corners})
+            self.assertNotEqual(dups["exit_code"], 0)
+            self.assertIn("duplicate corner", " ".join(dups["errors"]))
+
+            # 5. Contradictory mc_stats sample count (50 != mc_samples 100) -> FAIL
+            bad_mc_n = _run_case("bad_mc_n", {"mc_stats": {"samples": 50, "mean": 0.05, "std": 1.2}})
+            self.assertNotEqual(bad_mc_n["exit_code"], 0)
+            self.assertIn("mc_stats samples", " ".join(bad_mc_n["errors"]))
+
+    # ------------------------------------------------------------------
+    # M1 Patch Item 2: Source-Backed Matching Member Identity & exact_unit_grid Slot Verification
+    # ------------------------------------------------------------------
+    def test_09_m1_patch_matching_merged_member_and_exact_unit_grid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            cdl_p = self.ex06_mod.emit_ota_cdl(tdir / "ota.cdl")
+            intent_p, plan_p = self.ex06_mod.emit_ota_intent_and_plan(cdl_p, tdir / "intent.json", tdir / "plan.json")
+            cell = self.ex06_mod.build_two_stage_miller_ota(SMIC_PDK_PATH)
+            ir_p = cell.save_json(tdir / "ota.layout.json")
+            gds_p = tdir / "ota.gds"
+            svg_p = tdir / "ota.svg"
+            write_gds(cell, self.pdk, gds_p)
+            render_svg(cell, self.pdk, svg_p)
+
+            # 2a. Positive baseline: exact_unit_grid mode recorded & matched with identity transform
+            res_ok = verify_project(
+                cdl_p, "smic18mmrf_miller_ota", plan_p, ir_p, SMIC_PDK_PATH,
+                intent_path=intent_p, gds_path=gds_p, preview_path=svg_p, mode="engineering",
+            )
+            self.assertEqual(res_ok["exit_code"], 0, res_ok["errors"])
+            ma_ok = {a["name"]: a for a in res_ok["matching_audit"]}
+            self.assertEqual(ma_ok["MIRROR_IBIAS_IN"]["matching_mode"], "exact_unit_grid")
+            self.assertEqual(ma_ok["MIRROR_IBIAS_IN"]["matched_grid_transform"], "identity")
+
+            # 2b. Negative: merging MIRROR_VN_MIR members into 'single_merged_member' MUST FAIL BOTH verify_layout & verify_project!
+            merged_cell = copy.deepcopy(cell)
+            mg_vn = next(g for g in merged_cell.matching_groups if g.name == "MIRROR_VN_MIR")
+            mg_vn.members = {"single_merged_member": sum(mg_vn.members.values(), [])}
+            rep_merged = verify_layout(merged_cell, self.pdk, require_constraints=True)
+            self.assertEqual(rep_merged.verification_level, "FAIL")
+            g4_codes = {v.code for v in rep_merged.gates["gate4_beyond_drc"].violations}
+            self.assertIn("INVALID_SINGLE_MEMBER_MATCH_GROUP", g4_codes)
+            merged_ir_p = merged_cell.save_json(tdir / "merged.layout.json")
+            res_merged = verify_project(
+                cdl_p, "smic18mmrf_miller_ota", plan_p, merged_ir_p, SMIC_PDK_PATH,
+                intent_path=intent_p, gds_path=gds_p, preview_path=svg_p, mode="engineering",
+            )
+            self.assertEqual(res_merged["status"], "FAIL")
+            self.assertNotEqual(res_merged["exit_code"], 0)
+            self.assertTrue(
+                any("PLAN_MATCH_MERGED_MEMBERS(MIRROR_VN_MIR" in e for e in res_merged["errors"]),
+                res_merged["errors"],
+            )
+
+            # 2c. Negative: changing exact_unit_grid of MIRROR_IBIAS_IN to a different valid 2x9 matrix MUST FAIL!
+            plan_diff_slots = json.loads(plan_p.read_text(encoding="utf-8"))
+            mg_bi = next(g for g in plan_diff_slots["match_groups"] if g["name"] == "MIRROR_IBIAS_IN")
+            mg_bi["rows"] = ["BACCBCCCC", "CCCCBCCAB"]
+            diff_plan_p = tdir / "diff_slots_plan.json"
+            diff_plan_p.write_text(json.dumps(plan_diff_slots, indent=2), encoding="utf-8")
+            res_diff_slots = verify_project(
+                cdl_p, "smic18mmrf_miller_ota", diff_plan_p, ir_p, SMIC_PDK_PATH,
+                intent_path=intent_p, gds_path=gds_p, preview_path=svg_p, mode="engineering",
+            )
+            self.assertEqual(res_diff_slots["status"], "FAIL")
+            self.assertNotEqual(res_diff_slots["exit_code"], 0)
+            self.assertTrue(
+                any("PLAN_EXACT_UNIT_GRID_MISMATCH(MIRROR_IBIAS_IN)" in e for e in res_diff_slots["errors"]),
+                res_diff_slots["errors"],
+            )
+
+            # 2d. Positive symmetry transform: vertical mirror (flip_y) of exact_unit_grid MUST PASS!
+            plan_flipy = json.loads(plan_p.read_text(encoding="utf-8"))
+            mg_bi_fy = next(g for g in plan_flipy["match_groups"] if g["name"] == "MIRROR_IBIAS_IN")
+            mg_bi_fy["rows"] = list(reversed(mg_bi_fy["rows"]))
+            flipy_plan_p = tdir / "flipy_plan.json"
+            flipy_plan_p.write_text(json.dumps(plan_flipy, indent=2), encoding="utf-8")
+            res_flipy = verify_project(
+                cdl_p, "smic18mmrf_miller_ota", flipy_plan_p, ir_p, SMIC_PDK_PATH,
+                intent_path=intent_p, gds_path=gds_p, preview_path=svg_p, mode="engineering",
+            )
+            self.assertEqual(res_flipy["exit_code"], 0, res_flipy["errors"])
+            ma_fy = {a["name"]: a for a in res_flipy["matching_audit"]}
+            self.assertIn(ma_fy["MIRROR_IBIAS_IN"]["matched_grid_transform"], ("flip_x", "flip_y"))
+
+            # 2e. Statistical-only semantics: setting exact_unit_grid=False explicitly reports statistical_moments_only
+            plan_stat = json.loads(plan_p.read_text(encoding="utf-8"))
+            mg_bi_st = next(g for g in plan_stat["match_groups"] if g["name"] == "MIRROR_IBIAS_IN")
+            mg_bi_st["exact_unit_grid"] = False
+            mg_bi_st["rows"] = ["BACCBCCCC", "CCCCBCCAB"]
+            stat_plan_p = tdir / "stat_only_plan.json"
+            stat_plan_p.write_text(json.dumps(plan_stat, indent=2), encoding="utf-8")
+            res_stat = verify_project(
+                cdl_p, "smic18mmrf_miller_ota", stat_plan_p, ir_p, SMIC_PDK_PATH,
+                intent_path=intent_p, gds_path=gds_p, preview_path=svg_p, mode="engineering",
+            )
+            self.assertEqual(res_stat["exit_code"], 0, res_stat["errors"])
+            ma_st = {a["name"]: a for a in res_stat["matching_audit"]}
+            self.assertEqual(ma_st["MIRROR_IBIAS_IN"]["matching_mode"], "statistical_moments_only")
+
+    # ------------------------------------------------------------------
+    # M1 Patch Item 3: Example 06 General CLI End-to-End Audit (with-plan regression + no-plan explicit dummy/refinger check)
+    # ------------------------------------------------------------------
+    def test_10_m1_patch_example06_general_cli_frozen_plan_and_noplan_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            cdl_p = self.ex06_mod.emit_ota_cdl(tdir / "ota.cdl")
+            intent_p, plan_p = self.ex06_mod.emit_ota_intent_and_plan(cdl_p, tdir / "intent.json", tdir / "plan.json")
+
+            # 3a. General CLI WITH frozen plan + intent on untouched Example 06 CDL:
+            #     Retained as explicit M1->M2 capability gap regression (1D mirrors + explicit 1-finger dummies -> honest FAIL!).
+            out_wp = tdir / "cli_withplan"
+            proc_wp = subprocess.run(
+                [
+                    sys.executable, "-B", str(ROOT / "scripts" / "auto_synthesize.py"),
+                    "--cdl", str(cdl_p), "--top", "smic18mmrf_miller_ota",
+                    "--pdk", str(SMIC_PDK_PATH), "--out", str(out_wp),
+                    "--plan", str(plan_p), "--intent", str(intent_p),
+                    "--mode", "engineering", "--seed", "2026", "--sa-iters", "140", "--no-render",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_wp.returncode, 1, "General CLI with frozen 2D plan MUST honestly FAIL until M2 2D auto-array upgrade!")
+            rep_wp = json.loads((out_wp / "project_verify_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_wp["status"], "FAIL")
+            self.assertTrue(any("PLAN_MATCH_SECOND_ORDER_MISMATCH(MIRROR_VN_MIR)" in e for e in rep_wp["errors"]), rep_wp["errors"])
+            self.assertTrue(any("PLAN_MATCH_SECOND_ORDER_MISMATCH(MIRROR_IBIAS_IN)" in e for e in rep_wp["errors"]), rep_wp["errors"])
+            self.assertTrue(any("SCHEMATIC_IR_DUMMY_COUNT_MISMATCH" in e for e in rep_wp["errors"]), rep_wp["errors"])
+
+            # 3b. General CLI WITHOUT --plan on untouched Example 06 CDL:
+            #     MUST STILL independently audit active topology, explicit CDL dummies, refingering & constraint scope
+            #     (catching the 4 single-finger vs 2 double-finger explicit PMOS dummy discrepancy instead of silent exit=0!).
+            out_np = tdir / "cli_noplan"
+            proc_np = subprocess.run(
+                [
+                    sys.executable, "-B", str(ROOT / "scripts" / "auto_synthesize.py"),
+                    "--cdl", str(cdl_p), "--top", "smic18mmrf_miller_ota",
+                    "--pdk", str(SMIC_PDK_PATH), "--out", str(out_np),
+                    "--mode", "engineering", "--seed", "2026", "--sa-iters", "140", "--no-render",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_np.returncode, 1, "No-plan CLI MUST catch explicit CDL dummy mismatch on Example 06 CDL!")
+            rep_np = json.loads((out_np / "project_verify_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_np["status"], "FAIL")
+            self.assertTrue(any("SCHEMATIC_IR_DUMMY_COUNT_MISMATCH" in e for e in rep_np["errors"]), rep_np["errors"])
+            self.assertTrue(rep_np.get("refingering_audit"), "No-plan CLI must emit structured refingering_audit!")
+            self.assertFalse(rep_np["constraint_scope_audit"]["plan_supplied"])
+            self.assertIn("plan_exact_unit_grid", rep_np["constraint_scope_audit"]["unchecked_without_plan"])
+
+            # 3c. Positive control: clean CDL without explicit CDL dummy conflict (CASCODE_4T) MUST PASS no-plan CLI
+            #     with full refingering_audit + honest constraint_scope_audit!
+            cas_cdl = tdir / "CASCODE_4T.cdl"
+            cas_cdl.write_text(CASCODE_4T_CDL, encoding="utf-8")
+            out_cas = tdir / "cli_cascode"
+            proc_cas = subprocess.run(
+                [
+                    sys.executable, "-B", str(ROOT / "scripts" / "auto_synthesize.py"),
+                    "--cdl", str(cas_cdl), "--top", "CASCODE_4T",
+                    "--pdk", str(SMIC_PDK_PATH), "--out", str(out_cas),
+                    "--mode", "engineering", "--seed", "2026", "--sa-iters", "100", "--no-render",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_cas.returncode, 0, proc_cas.stdout + proc_cas.stderr)
+            rep_cas = json.loads((out_cas / "project_verify_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_cas["status"], "INTERNAL_CHECK_PASS")
+            self.assertEqual(rep_cas["device_reconciliation"]["dummy_mode"], "layout_only_dummies_lvs_filtered")
+            self.assertTrue(all(r["weff_preserved"] for r in rep_cas["refingering_audit"]))
+            self.assertIn("explicit_cdl_dummies", rep_cas["constraint_scope_audit"]["checked_scopes"])
 
 
 if __name__ == "__main__":

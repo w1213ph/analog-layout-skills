@@ -18,13 +18,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from als.device_semantics import normalize_circuit
 from als.engines import synthesize_from_cdl
 from als.gds_diff import inspect_gds_integrity
 from als.gds_writer import write_gds
 from als.pdk import load_pdk
-from als.plan_checker import parse_cdl_subckt
-from als.project_verifier import verify_project
+from als.project_verifier import verify_project, verify_schematic_ir_equivalence
 from als.renderer import render_layout
 from als.verifier import verify_layout
 
@@ -92,20 +90,13 @@ def main() -> int:
 
     proj_ok = True
     if args.mode == "engineering":
-        # ALWAYS enforce independent CDL <-> IR <-> GDS port & active-device equivalence in engineering mode,
-        # even when --plan is omitted (closes EXTRA_PORT_ACCEPTED & fabricated-rail bypass)!
-        cdl_chk_errs: list[str] = []
-        src_circuit = parse_cdl_subckt(args.cdl, args.top, x_mos_models=intent_obj.get("x_mos", ()) if isinstance(intent_obj, dict) else ())
-        norm_cdl, cdl_unsup = normalize_circuit(src_circuit, pdk)
-        for ue in cdl_unsup:
-            cdl_chk_errs.append(f"UNSUPPORTED_CDL_DEVICE: {ue}")
-        cdl_ports_sorted = sorted(src_circuit.ports)
-        ir_ports_sorted = sorted({p.name for p in res.cell.pins})
-        if ir_ports_sorted != cdl_ports_sorted:
-            cdl_chk_errs.append(f"SCHEMATIC_IR_PORT_MISMATCH: IR ports {ir_ports_sorted} != CDL ports {cdl_ports_sorted}")
-        exp_ports_sorted = sorted(res.cell.expected_ports or [])
-        if exp_ports_sorted != cdl_ports_sorted:
-            cdl_chk_errs.append(f"EXPECTED_PORT_MISMATCH: cell.expected_ports {exp_ports_sorted} != CDL ports {cdl_ports_sorted}")
+        # ALWAYS enforce full independent CDL <-> IR <-> GDS equivalence in engineering mode,
+        # even when --plan is omitted: ports, active topology/models/dimensions, explicit CDL dummies,
+        # refingering conservation, and honest reporting of checked vs unchecked constraint scopes!
+        eq_res = verify_schematic_ir_equivalence(args.cdl, args.top, res.cell, pdk, intent=intent_obj)
+        cdl_chk_errs: list[str] = list(eq_res["errors"])
+        cdl_ports_sorted = eq_res["cdl_ports"]
+        ir_ports_sorted = eq_res["ir_ports"]
         gds_int = inspect_gds_integrity(gds_p, top_cell=res.cell.name, mfg_grid_um=pdk.mfg_grid_um)
         if gds_int.get("status") != "PASS":
             cdl_chk_errs.append(f"GDS_INTEGRITY_FAIL: {gds_int.get('reason')}")
@@ -113,15 +104,30 @@ def main() -> int:
             gds_text_ports = sorted(set(gds_int.get("texts", [])))
             if gds_text_ports != cdl_ports_sorted:
                 cdl_chk_errs.append(f"GDS_PORT_MISMATCH: GDS TEXT ports {gds_text_ports} != CDL ports {cdl_ports_sorted}")
-        # Active device count equivalence (by kind) against normalized CDL
-        from collections import Counter as _Ctr
-        cdl_active_kinds = _Ctr(d.kind for d in norm_cdl if not d.is_dummy for _ in range(max(1, d.unit_count)))
-        ir_active_kinds = _Ctr(
-            ("resistor" if d.kind == "res" else ("nmos" if d.kind.endswith("nmos") else ("pmos" if d.kind.endswith("pmos") else d.kind)))
-            for d in res.cell.devices if not d.is_dummy
+
+        checked_scopes = [
+            "cdl_ports",
+            "gds_integrity_and_ports",
+            "active_topology_models_and_dimensions",
+            "explicit_cdl_dummies",
+            "refingering_equivalence",
+            "6_gate_internal_layout",
+        ]
+        if args.intent:
+            checked_scopes.append("frozen_intent_budgets_diff_pairs_limits")
+        if args.plan:
+            checked_scopes.append("frozen_plan_P0_P3_matching_and_layers")
+        unchecked_without_plan = (
+            []
+            if args.plan
+            else ["plan_allowed_layers", "plan_exact_unit_grid", "plan_matching_groups", "plan_floorplan_alternatives"]
         )
-        if set(cdl_active_kinds.keys()) != set(ir_active_kinds.keys()):
-            cdl_chk_errs.append(f"SCHEMATIC_IR_ACTIVE_KIND_MISMATCH: IR kinds {dict(ir_active_kinds)} != CDL kinds {dict(cdl_active_kinds)}")
+        constraint_scope_audit = {
+            "plan_supplied": bool(args.plan),
+            "intent_supplied": bool(args.intent),
+            "checked_scopes": checked_scopes,
+            "unchecked_without_plan": unchecked_without_plan,
+        }
 
         if args.plan:
             pres = verify_project(
@@ -140,12 +146,13 @@ def main() -> int:
             if cdl_chk_errs:
                 pres["errors"] = list(pres.get("errors", [])) + [e for e in cdl_chk_errs if e not in pres.get("errors", [])]
                 pres["status"] = "FAIL"
+            pres["constraint_scope_audit"] = constraint_scope_audit
             (out_dir / "project_verify_report.json").write_text(json.dumps(pres, indent=2), encoding="utf-8")
             proj_ok = pres.get("status") == "INTERNAL_CHECK_PASS" and not cdl_chk_errs
         elif args.intent:
-            # Enforce user-supplied intent.json even when --plan is omitted (NEVER silently skip intent!)
+            # Enforce user-supplied intent.json + full CDL/dummy/refingering equivalence even when --plan is omitted!
             intent_errs = list(cdl_chk_errs)
-            # 1. Verify every intent budget is present on cell AND not violated
+            # 1. Verify every intent budget is present on cell AND not weakened
             bmap = {nb.net: nb for nb in res.cell.net_budgets}
             for bnet, bcfg in (intent_obj.get("budgets") or {}).items():
                 if bnet not in bmap:
@@ -166,10 +173,30 @@ def main() -> int:
                     continue
                 if pair not in cell_dps:
                     intent_errs.append(f"INTENT_DIFF_PAIR_MISSING: {pair} not registered in cell.diff_pairs")
+            # 3. Verify any frozen intent.limits matching limits (max_centroid_um, max_rms_ratio, max_cov_xy_delta_um2)
+            ilims = intent_obj.get("limits") or {}
+            g4_audits = srep.gates["gate4_beyond_drc"].metrics.get("matching_group_audits", [])
+            if ilims.get("max_rms_ratio") is not None:
+                lim_r = float(ilims["max_rms_ratio"])
+                for ma in g4_audits:
+                    rr = ma.get("rms_ratio")
+                    if rr is None or float(rr) > lim_r + 1e-6:
+                        intent_errs.append(f"INTENT_MATCH_RMS_VIOLATION({ma['name']}): rmsR={ma.get('rms_ratio_text')} > intent limit {lim_r:.2f}")
+            if ilims.get("max_centroid_um") is not None:
+                lim_c = float(ilims["max_centroid_um"])
+                for ma in g4_audits:
+                    dx, dy = ma.get("centroid_dx_um"), ma.get("centroid_dy_um")
+                    if dx is None or dy is None or float(dx) > lim_c + 1e-6 or float(dy) > lim_c + 1e-6:
+                        intent_errs.append(f"INTENT_MATCH_CENTROID_VIOLATION({ma['name']}): dX={dx}, dY={dy} > intent limit {lim_c:.3f}")
             intent_report = {
                 "mode": "engineering_intent_only",
                 "status": "INTERNAL_CHECK_PASS" if (not intent_errs and srep.verification_level == "INTERNAL_CHECK_PASS") else "FAIL",
                 "errors": intent_errs,
+                "cdl_ports": cdl_ports_sorted,
+                "ir_ports": ir_ports_sorted,
+                "device_reconciliation": eq_res["device_reconciliation"],
+                "refingering_audit": eq_res["refingering_audit"],
+                "constraint_scope_audit": constraint_scope_audit,
                 "layout_verification_level": srep.verification_level,
             }
             (out_dir / "project_verify_report.json").write_text(json.dumps(intent_report, indent=2), encoding="utf-8")
@@ -181,6 +208,9 @@ def main() -> int:
                 "errors": cdl_chk_errs,
                 "cdl_ports": cdl_ports_sorted,
                 "ir_ports": ir_ports_sorted,
+                "device_reconciliation": eq_res["device_reconciliation"],
+                "refingering_audit": eq_res["refingering_audit"],
+                "constraint_scope_audit": constraint_scope_audit,
                 "layout_verification_level": srep.verification_level,
             }
             (out_dir / "project_verify_report.json").write_text(json.dumps(equiv_report, indent=2), encoding="utf-8")

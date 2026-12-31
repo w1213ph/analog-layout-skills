@@ -139,6 +139,8 @@ class TestRedTeamRound3AndFuzz(unittest.TestCase):
         erc_f.write_text("Layout Primary Cell: sky130_abba_current_mirror\nRULECHECK ERC_1 ......... TOTAL Result Count = 0 (0)\nTOTAL DRC RuleChecks Executed: 1\nTOTAL DRC Results Generated: 0 (0)\n", encoding="utf-8")
         dens_f = td / "dens.sum"
         dens_f.write_text("Layout Primary Cell: sky130_abba_current_mirror\nRULECHECK DENS_1 ........ TOTAL Result Count = 0 (0)\nTOTAL DRC RuleChecks Executed: 1\nTOTAL DRC Results Generated: 0 (0)\n", encoding="utf-8")
+        net_f = td / "postsim.pex.netlist"
+        net_f.write_text("R1 n1 n2 1.2\nC1 n1 0 0.4f\n", encoding="utf-8")
         sim_f = td / "postsim.json"
         if postsim_payload is None:
             postsim_payload = {
@@ -148,7 +150,9 @@ class TestRedTeamRound3AndFuzz(unittest.TestCase):
                 "mc_samples": 200,
                 "mc_failed_samples": 0,
                 "mc_non_converged": 0,
-                "extracted_netlist_sha256": hashlib.sha256(b"R1 n1 n2 1.2\nC1 n1 0 0.4f\n").hexdigest(),
+                "mc_stats": {"samples": 200, "vos_mv": {"mean": 0.04, "std": 1.15}},
+                "extracted_netlist_file": net_f.name,
+                "extracted_netlist_sha256": hashlib.sha256(net_f.read_bytes()).hexdigest(),
                 "corner_results": {
                     "TT": {"dc_gain_db": 59.8, "phase_margin_deg": 64.5, "status": "PASS"},
                     "FF": {"dc_gain_db": 59.1, "phase_margin_deg": 63.9, "status": "PASS"},

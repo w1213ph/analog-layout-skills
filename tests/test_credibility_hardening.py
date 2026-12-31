@@ -447,12 +447,15 @@ class TestCredibilityHardening(unittest.TestCase):
             erc_f.write_text(f"Layout Primary Cell: {cell.name}\nRULECHECK ERC_1 ......... TOTAL Result Count = 0 (0)\nTOTAL DRC RuleChecks Executed: 1\nTOTAL DRC Results Generated: 0 (0)\n", encoding="utf-8")
             dens_f = td / "dens.sum"
             dens_f.write_text(f"Layout Primary Cell: {cell.name}\nRULECHECK DENS_1 ........ TOTAL Result Count = 0 (0)\nTOTAL DRC RuleChecks Executed: 1\nTOTAL DRC Results Generated: 0 (0)\n", encoding="utf-8")
+            net_f = td / "sim.pex.netlist"
+            net_f.write_text("R1 n1 n2 1.0\nC1 n1 0 0.5f\n", encoding="utf-8")
             sim_f = td / "sim.json"
             sim_f.write_text(
                 json.dumps(
                     {
                         "overall": "PASS",
-                        "extracted_netlist_sha256": hashlib.sha256(b"R1 n1 n2 1.0\nC1 n1 0 0.5f\n").hexdigest(),
+                        "extracted_netlist_file": net_f.name,
+                        "extracted_netlist_sha256": hashlib.sha256(net_f.read_bytes()).hexdigest(),
                         "corners": ["TT", "FF", "SS"],
                         "temperatures": [-40, 27, 125],
                         "corner_results": {
@@ -463,6 +466,7 @@ class TestCredibilityHardening(unittest.TestCase):
                         "mc_samples": 100,
                         "mc_failed_samples": 0,
                         "mc_non_converged": 0,
+                        "mc_stats": {"samples": 100, "mean": 64.5, "std": 0.4},
                         "metrics": [{"metric": "PM", "pre": 65.0, "post": 64.5, "status": "PASS"}],
                     }
                 ),

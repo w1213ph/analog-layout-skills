@@ -1520,6 +1520,44 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
         worst_dx, worst_dy = 0.0, 0.0
         worst_rms_ratio = 1.0
         worst_cov_diff = 0.0
+        if len(keys) < 2:
+            match_fail += 1
+            centroid_st = "FAIL"
+            rms_st = "FAIL"
+            cov_st = "FAIL"
+            rms_txt = "N/A(<2_members)"
+            centroid_summaries.append(f"{mg.name}(INVALID_MEMBERS={len(keys)})")
+            viols.append(
+                Violation(
+                    "gate4_beyond_drc",
+                    "INVALID_SINGLE_MEMBER_MATCH_GROUP",
+                    "CRITICAL",
+                    f"Matching group '{mg.name}' has only {len(keys)} active member(s) (< 2 required for matching; single-member groups cannot pass RMS=1.0!)",
+                )
+            )
+            has_pmos_mg = any(d.kind in ("pmos", "rf_pmos") for d in active_devs_mg)
+            matching_group_audits.append(
+                {
+                    "name": mg.name,
+                    "pattern": mg.pattern,
+                    "active_unit_counts": member_counts,
+                    "centroid_dx_um": None,
+                    "centroid_dy_um": None,
+                    "rms_ratio": None,
+                    "rms_ratio_text": rms_txt,
+                    "cov_xy_delta_um2": None,
+                    "centroid_status": centroid_st,
+                    "second_order_rms_status": rms_st,
+                    "second_order_limit": mg.max_rms_ratio,
+                    "second_order_reason": mg.second_order_reason,
+                    "cov_xy_status": cov_st,
+                    "cov_xy_limit": mg.max_cov_xy_delta_um2,
+                    "has_pmos": has_pmos_mg,
+                    "wpe_enabled": bool(mg.require_wpe_symmetry),
+                    "wpe_status": "FAIL" if has_pmos_mg else "NOT_APPLICABLE",
+                }
+            )
+            continue
         for i in range(len(keys)):
             for j in range(i + 1, len(keys)):
                 ki, kj = keys[i], keys[j]
@@ -2496,41 +2534,48 @@ def _validate_stage_evidence(
         if req_m and not req_m.issubset(measured_names):
             return False, f"PEX/Post-Sim missing required metrics {sorted(req_m - measured_names)}"
         req_c = set(reqs.get("required_corners", []))
+        raw_top_corners = pdata.get("corners")
+        top_corners_set: Set[str] = set()
+        if isinstance(raw_top_corners, list):
+            if len(raw_top_corners) != len(set(str(x) for x in raw_top_corners)):
+                return False, f"PEX/Post-Sim 'corners' list contains duplicate corner entries: {raw_top_corners}"
+            top_corners_set = {str(x) for x in raw_top_corners}
         if req_c:
-            meas_c = set(pdata.get("corners", []))
-            if not req_c.issubset(meas_c):
-                return False, f"PEX/Post-Sim missing required PVT corners {sorted(req_c - meas_c)}"
+            if not req_c.issubset(top_corners_set):
+                return False, f"PEX/Post-Sim missing required PVT corners {sorted(req_c - top_corners_set)}"
         req_t = set(reqs.get("required_temperatures", []))
         if req_t:
             meas_t = set(pdata.get("temperatures", []))
             if not req_t.issubset(meas_t):
                 return False, f"PEX/Post-Sim missing required temperatures {sorted(req_t - meas_t)}"
         min_mc = reqs.get("min_mc_samples")
-        if min_mc is not None and int(pdata.get("mc_samples", 0)) < int(min_mc):
-            return False, f"PEX/Post-Sim mc_samples={pdata.get('mc_samples', 0)} < required {min_mc}"
+        declared_mc = int(pdata.get("mc_samples", 0) or 0)
+        if min_mc is not None and declared_mc < int(min_mc):
+            return False, f"PEX/Post-Sim mc_samples={declared_mc} < required {min_mc}"
         # Reject any failed or non-converged Monte Carlo samples
         if int(pdata.get("mc_failed_samples", 0)) > 0 or int(pdata.get("mc_non_converged", 0)) > 0:
             return False, (
                 f"PEX/Post-Sim MC has failed/non-converged samples "
                 f"(failed={pdata.get('mc_failed_samples', 0)}, non_converged={pdata.get('mc_non_converged', 0)})"
             )
-        # ALWAYS require explicit non-empty per-corner numeric measurements, valid MC evidence,
-        # AND non-placeholder extracted netlist SHA-256 to unlock "Distributed PEX + Full-PVT/MC Post-Sim" PASS!
+        # ALWAYS require explicit non-empty per-corner numeric measurements covering required metrics,
+        # unique required corners, mandatory MC statistical details, AND traceable on-disk extracted netlist!
         c_res = pdata.get("corner_results")
-        min_corners = max(2, len(req_c))
+        min_corners = max(2, len(req_c), len(top_corners_set))
         if not isinstance(c_res, (dict, list)) or len(c_res) < min_corners:
             return False, (
                 f"PEX/Post-Sim summary-only JSON lacks multi-corner 'corner_results' measurements "
-                f"(need >= {min_corners} corners for Full-PVT signoff)"
+                f"(need >= {min_corners} unique corners for Full-PVT signoff)"
             )
         _META_CORNER_KEYS = {"status", "corner", "name", "temp", "temperature", "vdd", "notes", "comment"}
+        expected_corner_metrics = set(req_m) if req_m else set(measured_names)
 
         def _validate_corner_payload(label_c: str, cv_obj: Any) -> Optional[str]:
             if not isinstance(cv_obj, dict) or not cv_obj:
                 return f"PEX/Post-Sim corner '{label_c}' is empty (no measured data)"
             if cv_obj.get("status") == "FAIL":
                 return f"PEX/Post-Sim corner '{label_c}' reported status=FAIL"
-            num_cnt = 0
+            corner_metric_keys: Set[str] = set()
             for mk, mv_c in cv_obj.items():
                 if mk in _META_CORNER_KEYS:
                     continue
@@ -2539,65 +2584,137 @@ def _validate_stage_evidence(
                 if isinstance(mv_c, (int, float)):
                     if not math.isfinite(float(mv_c)):
                         return f"PEX/Post-Sim corner '{label_c}' metric '{mk}' is non-finite ({mv_c!r})"
-                    num_cnt += 1
+                    corner_metric_keys.add(str(mk))
                 elif isinstance(mv_c, dict):
+                    if mv_c.get("status") == "FAIL":
+                        return f"PEX/Post-Sim corner '{label_c}' metric '{mk}' reported status=FAIL"
                     val_in = mv_c.get("post", mv_c.get("value"))
                     if val_in is not None and not isinstance(val_in, bool) and isinstance(val_in, (int, float)):
                         if not math.isfinite(float(val_in)):
                             return f"PEX/Post-Sim corner '{label_c}' metric '{mk}' is non-finite ({val_in!r})"
-                        num_cnt += 1
-            if num_cnt == 0:
+                        corner_metric_keys.add(str(mk))
+            if not corner_metric_keys:
                 return f"PEX/Post-Sim corner '{label_c}' contains 0 finite numeric measurements (empty/status-only dict rejected!)"
+            if expected_corner_metrics:
+                missing_cm = expected_corner_metrics - corner_metric_keys
+                if missing_cm:
+                    return (
+                        f"PEX/Post-Sim corner '{label_c}' missing required per-corner metrics {sorted(missing_cm)} "
+                        f"(got {sorted(corner_metric_keys)})"
+                    )
             return None
 
+        seen_corners: Set[str] = set()
         if isinstance(c_res, dict):
-            missing_cr = req_c - set(c_res.keys())
-            if missing_cr:
-                return False, f"PEX/Post-Sim 'corner_results' missing required corners {sorted(missing_cr)}"
             for ck, cv in c_res.items():
-                c_err = _validate_corner_payload(str(ck), cv)
+                cname = str(ck).strip()
+                if not cname:
+                    return False, "PEX/Post-Sim 'corner_results' contains empty corner key"
+                seen_corners.add(cname)
+                c_err = _validate_corner_payload(cname, cv)
                 if c_err:
                     return False, c_err
         elif isinstance(c_res, list):
             for idx_c, entry in enumerate(c_res):
-                c_err = _validate_corner_payload(str(entry.get("corner", idx_c) if isinstance(entry, dict) else idx_c), entry)
+                if not isinstance(entry, dict):
+                    return False, f"PEX/Post-Sim 'corner_results' entry #{idx_c} must be a dict"
+                cname = str(entry.get("corner") or entry.get("name") or "").strip()
+                if not cname:
+                    return False, f"PEX/Post-Sim 'corner_results' entry #{idx_c} missing unique 'corner' name"
+                if cname in seen_corners:
+                    return False, f"PEX/Post-Sim 'corner_results' contains duplicate corner '{cname}'"
+                seen_corners.add(cname)
+                c_err = _validate_corner_payload(cname, entry)
                 if c_err:
                     return False, c_err
+        if len(seen_corners) < min_corners:
+            return False, f"PEX/Post-Sim 'corner_results' has only {len(seen_corners)} unique corners (need >= {min_corners})"
+        if req_c and not req_c.issubset(seen_corners):
+            return False, f"PEX/Post-Sim 'corner_results' missing required corners {sorted(req_c - seen_corners)}"
+        if top_corners_set and not top_corners_set.issubset(seen_corners):
+            return False, f"PEX/Post-Sim top-level 'corners' claims {sorted(top_corners_set - seen_corners)} unsupported by 'corner_results'"
 
-        # Validate MC statistical evidence when declared (reject empty dict or non-finite stats!)
+        # Mandatory MC statistical evidence whenever MC is required or claimed (omitting mc_stats CANNOT bypass!)
         mc_stats = pdata.get("mc_stats", pdata.get("mc_results"))
-        if mc_stats is not None:
+        mc_required = (min_mc is not None and int(min_mc) > 0) or (declared_mc > 0)
+        if mc_required or mc_stats is not None:
             if not isinstance(mc_stats, dict) or not mc_stats:
-                return False, "PEX/Post-Sim 'mc_stats' is empty (requires finite numeric MC statistics)"
+                return False, "PEX/Post-Sim missing or empty 'mc_stats' (requires finite numeric MC statistical details)"
+            _SAMPLE_CNT_KEYS = {"samples", "n_samples", "mc_samples", "count"}
+            stat_metric_cnt = 0
+            stats_samples_val: Optional[int] = None
             for sk, sv in mc_stats.items():
-                if isinstance(sv, (int, float)) and not isinstance(sv, bool) and not math.isfinite(float(sv)):
-                    return False, f"PEX/Post-Sim mc_stats '{sk}' is non-finite ({sv!r})"
+                if isinstance(sv, bool):
+                    continue
+                if isinstance(sv, (int, float)):
+                    if not math.isfinite(float(sv)):
+                        return False, f"PEX/Post-Sim mc_stats '{sk}' is non-finite ({sv!r})"
+                    if sk in _SAMPLE_CNT_KEYS:
+                        if float(sv) <= 0 or abs(float(sv) - round(float(sv))) > 1e-6:
+                            return False, f"PEX/Post-Sim mc_stats '{sk}'={sv!r} must be a positive integer"
+                        stats_samples_val = int(round(float(sv)))
+                    else:
+                        stat_metric_cnt += 1
                 elif isinstance(sv, dict):
+                    sub_num = 0
                     for k2, v2 in sv.items():
-                        if isinstance(v2, (int, float)) and not isinstance(v2, bool) and not math.isfinite(float(v2)):
-                            return False, f"PEX/Post-Sim mc_stats '{sk}.{k2}' is non-finite ({v2!r})"
+                        if isinstance(v2, bool):
+                            continue
+                        if isinstance(v2, (int, float)):
+                            if not math.isfinite(float(v2)):
+                                return False, f"PEX/Post-Sim mc_stats '{sk}.{k2}' is non-finite ({v2!r})"
+                            if k2 in _SAMPLE_CNT_KEYS:
+                                if float(v2) <= 0 or abs(float(v2) - round(float(v2))) > 1e-6:
+                                    return False, f"PEX/Post-Sim mc_stats '{sk}.{k2}'={v2!r} must be a positive integer"
+                                if stats_samples_val is None:
+                                    stats_samples_val = int(round(float(v2)))
+                            else:
+                                sub_num += 1
+                    if sub_num > 0:
+                        stat_metric_cnt += 1
+            if stat_metric_cnt == 0:
+                return False, "PEX/Post-Sim 'mc_stats' contains 0 finite statistical measurements (mean/std/sigma required!)"
+            if stats_samples_val is not None:
+                if min_mc is not None and stats_samples_val < int(min_mc):
+                    return False, f"PEX/Post-Sim mc_stats samples={stats_samples_val} < required {min_mc}"
+                if declared_mc > 0 and stats_samples_val != declared_mc:
+                    return False, f"PEX/Post-Sim mc_stats samples={stats_samples_val} contradicts top-level mc_samples={declared_mc}"
 
         net_sha = pdata.get("extracted_netlist_sha256")
         if not _is_sha256_hex(net_sha):
             return False, "PEX/Post-Sim missing 64-hex 'extracted_netlist_sha256' binding to actual PEX netlist"
         if len(set(str(net_sha).lower())) <= 2:
             return False, f"PEX/Post-Sim 'extracted_netlist_sha256' is a synthetic/placeholder hash ({str(net_sha)[:12]}...)"
-        # If an extracted netlist file path is declared on postsim JSON or ledger evidence, verify live disk SHA-256!
+        # MANDATORY traceable on-disk extracted netlist file (omitting path CANNOT bypass verification!)
         net_raw_path = (
             pdata.get("extracted_netlist_path")
             or pdata.get("extracted_netlist_file")
             or rec.get("extracted_netlist_path")
             or rec.get("extracted_netlist_file")
         )
-        if net_raw_path:
-            nfp = _resolve_evidence_file({"path": str(net_raw_path), "file": Path(str(net_raw_path)).name}, fp.parent)
-            if nfp is None and base_dir is not None:
-                nfp = _resolve_evidence_file({"path": str(net_raw_path), "file": Path(str(net_raw_path)).name}, base_dir)
-            if nfp is None:
-                return False, f"PEX/Post-Sim extracted netlist file does not exist on disk: {net_raw_path}"
-            live_nsha = sha256_file(nfp)
-            if live_nsha != str(net_sha):
-                return False, f"PEX/Post-Sim extracted netlist live SHA-256 ({live_nsha[:12]}) != declared ({str(net_sha)[:12]})"
+        if not net_raw_path or not str(net_raw_path).strip():
+            return False, "PEX/Post-Sim missing mandatory 'extracted_netlist_path'/'extracted_netlist_file' for traceable on-disk PEX netlist verification"
+        nfp = _resolve_evidence_file({"path": str(net_raw_path), "file": Path(str(net_raw_path)).name}, fp.parent)
+        if nfp is None and base_dir is not None:
+            nfp = _resolve_evidence_file({"path": str(net_raw_path), "file": Path(str(net_raw_path)).name}, base_dir)
+        if nfp is None:
+            return False, f"PEX/Post-Sim extracted netlist file does not exist on disk: {net_raw_path}"
+        if nfp.stat().st_size == 0:
+            return False, f"PEX/Post-Sim extracted netlist file is empty: {net_raw_path}"
+        live_nsha = sha256_file(nfp)
+        if live_nsha != str(net_sha):
+            return False, f"PEX/Post-Sim extracted netlist live SHA-256 ({live_nsha[:12]}) != declared ({str(net_sha)[:12]})"
+        # Optional simulation log traceability check when declared
+        sim_log_raw = pdata.get("sim_log_path") or pdata.get("sim_log_file") or rec.get("sim_log_path") or rec.get("sim_log_file")
+        if sim_log_raw:
+            lfp = _resolve_evidence_file({"path": str(sim_log_raw), "file": Path(str(sim_log_raw)).name}, fp.parent)
+            if lfp is None and base_dir is not None:
+                lfp = _resolve_evidence_file({"path": str(sim_log_raw), "file": Path(str(sim_log_raw)).name}, base_dir)
+            if lfp is None:
+                return False, f"PEX/Post-Sim simulation log file does not exist on disk: {sim_log_raw}"
+            log_sha = pdata.get("sim_log_sha256")
+            if log_sha and sha256_file(lfp) != str(log_sha):
+                return False, f"PEX/Post-Sim simulation log SHA-256 mismatch for {sim_log_raw}"
         return True, "ok"
     return False, f"Unknown stage '{stage_key}'"
 

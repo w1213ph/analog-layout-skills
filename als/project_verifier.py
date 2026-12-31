@@ -159,68 +159,45 @@ def _topo_key_ir(
     return (kind, flavor, tuple(sorted(nets.items())))
 
 
-def verify_project(
+def verify_schematic_ir_equivalence(
     source_cdl: str | Path,
     top_cell: str,
-    plan_path: str | Path,
-    layout_path: str | Path,
-    pdk_path: str | Path,
-    intent_path: Optional[str | Path] = None,
-    gds_path: Optional[str | Path] = None,
-    preview_path: Optional[str | Path] = None,
-    external_signoff_path: Optional[str | Path] = None,
-    review_signoff_path: Optional[str | Path] = None,
-    mode: str = "engineering",
-    require_level: str = "internal",
-    gds_mode: str = "flat",  # "flat" | "native_pcell"
-    branch_currents_mA: Optional[Dict[str, float]] = None,
-    current_source: str = "ESTIMATED",
+    cell: LayoutCell,
+    pdk: Any,
+    intent: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Run unified end-to-end verification across CDL, Intent, Plan, Layout IR, GDS, and on-disk signoff reports."""
-    if mode not in ("engineering", "precheck"):
-        raise ValueError(f"Unsupported mode '{mode}' (expected 'engineering' or 'precheck')")
-    if require_level not in _REQ_TO_RANK:
-        raise ValueError(f"Unsupported require_level '{require_level}' (expected internal|physical|tapeout)")
-    if gds_mode not in ("flat", "native_pcell"):
-        raise ValueError(f"Unsupported gds_mode '{gds_mode}' (expected flat|native_pcell)")
-
-    plan = json.loads(Path(plan_path).read_text(encoding="utf-8-sig"))
-    intent = json.loads(Path(intent_path).read_text(encoding="utf-8-sig")) if intent_path else {}
-    pdk = load_pdk(pdk_path)
-    cell = LayoutCell.load_json(layout_path)
-
+    """Independently verify CDL <-> LayoutCell IR equivalence (ports, active topology/models/dimensions,
+    explicit CDL dummies, and MOS refingering conservation). Shared by `verify_project` AND
+    `scripts/auto_synthesize.py --mode engineering` even when `--plan` is omitted!"""
+    intent_d = intent or {}
     errors: List[str] = []
-    stale_flags: List[str] = []
-    ext_tool_failures: List[str] = []
 
-    # 1. Authoritative CDL <-> Plan Gate (P0-P3)
-    plan_res = verify_plan_against_cdl(plan_path, source_cdl, top_cell, intent_path=intent_path)
-    if plan_res["status"] != "PASS":
-        errors.append(f"PLAN_GATE_BLOCKED: first_blocked_gate={plan_res['first_blocked_gate']}")
-        if any("SHA-256 mismatch" in m for m in plan_res["gates"].get("P0_circuit", [])):
-            stale_flags.append("STALE_PLAN_CDL_SHA")
-
-    # 2. Schematic <-> IR Port, Device Support, Topology & Effective-Dimension Equivalence
-    circuit = parse_cdl_subckt(source_cdl, top_cell, x_mos_models=intent.get("x_mos", ()))
-    _, unsupported_cdl_errs = normalize_circuit(circuit, pdk)
+    circuit = parse_cdl_subckt(source_cdl, top_cell, x_mos_models=intent_d.get("x_mos", ()))
+    norm_cdl, unsupported_cdl_errs = normalize_circuit(circuit, pdk)
     for uerr in unsupported_cdl_errs:
         errors.append(f"UNSUPPORTED_CDL_DEVICE: {uerr}")
+
     ir_ports = sorted({p.name for p in cell.pins})
     cdl_ports = sorted(circuit.ports)
     if ir_ports != cdl_ports:
         errors.append(f"SCHEMATIC_IR_PORT_MISMATCH: IR ports {ir_ports} != CDL ports {cdl_ports}")
+    if cell.expected_ports:
+        exp_ports = sorted(cell.expected_ports)
+        if exp_ports != cdl_ports:
+            errors.append(f"EXPECTED_PORT_MISMATCH: cell.expected_ports {exp_ports} != CDL ports {cdl_ports}")
 
-    # Group active devices by (kind, model_flavor, exact L, electrical terminals) -> prevents model-flavor swap AND mixed-L W/L cheating!
-    model_map = {str(k).lower(): str(v).lower() for k, v in intent.get("model_map", {}).items()}
-    asym_models = {str(m).lower() for m in intent.get("asymmetric_sd_models", [])}
-    strict_cap_pol = bool(intent.get("strict_cap_polarity", False))
+    model_map = {str(k).lower(): str(v).lower() for k, v in intent_d.get("model_map", {}).items()}
+    asym_models = {str(m).lower() for m in intent_d.get("asymmetric_sd_models", [])}
+    strict_cap_pol = bool(intent_d.get("strict_cap_polarity", False))
 
     cdl_groups: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
-        lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "squares": 0.0, "models": set()}
+        lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "squares": 0.0, "models": set(), "insts": [], "mos_specs": []}
     )
     cdl_dummies: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
-        lambda: {"count": 0, "weff_um": 0.0, "models": set()}
+        lambda: {"count": 0, "weff_um": 0.0, "models": set(), "insts": [], "mos_specs": []}
     )
+    cdl_dev_tkey: Dict[str, Tuple[Any, ...]] = {}
+    cdl_dev_weff: Dict[str, float] = {}
     active_cdl_count = 0
     dummy_cdl_count = 0
     for d in circuit.devices:
@@ -229,10 +206,11 @@ def verify_project(
         mapped_m = model_map.get(m_low, m_low)
         flavor = _extract_model_flavor(mapped_m)
         if k in ("nmos", "pmos"):
-            _, l_um, _, _, mos_weff = normalize_mos_params(d.params, pdk=pdk, flavor=k)
+            fw_um_c, l_um, nf_c, m_c, mos_weff = normalize_mos_params(d.params, pdk=pdk, flavor=k)
             w_um = mos_weff
             m_val = 1.0
         else:
+            fw_um_c, nf_c, m_c = 0.0, 1, 1
             m_val = float(d.params.get("m", d.params.get("mr", 1.0)))
             w_um = float(d.params.get("w", d.params.get("wr", 0.0))) * 1e6
             l_um = float(d.params.get("l", d.params.get("lr", 0.0))) * 1e6
@@ -245,17 +223,23 @@ def verify_project(
             dg = cdl_dummies[dkey]
             dg["count"] += 1
             dg["models"].add(mapped_m)
+            dg["insts"].append(d.inst_path)
             if k in ("nmos", "pmos"):
                 dg["weff_um"] += mos_weff
+                dg["mos_specs"].append((round(fw_um_c, 4), round(l_um, 4), nf_c, m_c))
             continue
         active_cdl_count += 1
         asym_sd = (m_low in asym_models) or bool(set(flavor.split("+")) & _ASYM_SD_TOKENS)
         tkey = _topo_key_cdl(k, d.terminals, flavor, l_key, asym_sd=asym_sd, strict_cap_pol=strict_cap_pol)
+        cdl_dev_tkey[d.inst_path] = tkey
+        cdl_dev_weff[d.inst_path] = mos_weff
         g = cdl_groups[tkey]
         g["count"] += 1
         g["models"].add(mapped_m)
+        g["insts"].append(d.inst_path)
         if k in ("nmos", "pmos"):
             g["weff_um"] += mos_weff
+            g["mos_specs"].append((round(fw_um_c, 4), round(l_um, 4), nf_c, m_c))
         elif k == "mim_cap":
             g["area_um2"] += w_um * l_um * m_val
         elif k == "resistor" and w_um > 0 and l_um > 0:
@@ -265,11 +249,12 @@ def verify_project(
             g["area_um2"] += float(d.params.get("area", 1.0)) * m_val
 
     ir_groups: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
-        lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "squares": 0.0, "models": set()}
+        lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "squares": 0.0, "models": set(), "insts": [], "mos_specs": []}
     )
     ir_dummies: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
-        lambda: {"count": 0, "weff_um": 0.0, "models": set()}
+        lambda: {"count": 0, "weff_um": 0.0, "models": set(), "insts": [], "mos_specs": []}
     )
+    ir_dev_tkey: Dict[str, Tuple[Any, ...]] = {}
     active_ir_count = 0
     dummy_ir_count = 0
     for dev in cell.devices:
@@ -288,21 +273,26 @@ def verify_project(
             dg = ir_dummies[dkey]
             dg["count"] += 1
             dg["models"].add(ir_model)
+            dg["insts"].append(dev.name)
             if k in ("nmos", "pmos"):
                 fw = float(dev.params.get("fw_um", 0.0))
                 nf = float(dev.params.get("nf", 1.0))
                 dg["weff_um"] += fw * nf * m_val
+                dg["mos_specs"].append((round(fw, 4), round(lv, 4), int(round(nf)), int(round(m_val))))
             continue
         active_ir_count += 1
         asym_sd = (ir_model in asym_models) or bool(set(flavor.split("+")) & _ASYM_SD_TOKENS)
         tkey = _topo_key_ir(k, dev.nets, flavor, l_key, asym_sd=asym_sd, strict_cap_pol=strict_cap_pol)
+        ir_dev_tkey[dev.name] = tkey
         g = ir_groups[tkey]
         g["count"] += 1
         g["models"].add(ir_model)
+        g["insts"].append(dev.name)
         if k in ("nmos", "pmos"):
             fw = float(dev.params.get("fw_um", 0.0))
             nf = float(dev.params.get("nf", 1.0))
             g["weff_um"] += fw * nf * m_val
+            g["mos_specs"].append((round(fw, 4), round(lv, 4), int(round(nf)), int(round(m_val))))
         elif k == "mim_cap":
             wu = float(dev.params.get("w_um", 0.0))
             lu = float(dev.params.get("l_um", 0.0))
@@ -345,6 +335,7 @@ def verify_project(
         "total_physical_ir_count": active_ir_count + dummy_ir_count,
     }
 
+    refingering_audit: List[Dict[str, Any]] = []
     for tkey in sorted(set(cdl_groups.keys()) | set(ir_groups.keys()), key=str):
         cg = cdl_groups.get(tkey)
         ig = ir_groups.get(tkey)
@@ -357,10 +348,31 @@ def verify_project(
         if model_map and not (cg["models"] & ig["models"]):
             errors.append(f"SCHEMATIC_IR_MODEL_MISMATCH({tkey}): CDL mapped models {sorted(cg['models'])} != IR models {sorted(ig['models'])}")
         if kind in ("nmos", "pmos"):
+            weff_ok = True
             if cg["weff_um"] > 0 and abs(ig["weff_um"] - cg["weff_um"]) / cg["weff_um"] > 0.01:
+                weff_ok = False
                 errors.append(
                     f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR W_eff={ig['weff_um']:.3f}um != CDL W_eff={cg['weff_um']:.3f}um"
                 )
+            cdl_sig_set = sorted(set(cg["mos_specs"]))
+            ir_sig_set = sorted(set(ig["mos_specs"]))
+            cdl_total_units = sum(sp[3] for sp in cg["mos_specs"])
+            ir_total_units = sum(sp[3] for sp in ig["mos_specs"])
+            refingered = (cdl_total_units != ir_total_units) or ({(s[0], s[2]) for s in cdl_sig_set} != {(s[0], s[2]) for s in ir_sig_set})
+            refingering_audit.append(
+                {
+                    "cdl_insts": sorted(cg["insts"]),
+                    "kind": kind,
+                    "l_um": tkey[2],
+                    "cdl_weff_um": round(cg["weff_um"], 4),
+                    "ir_weff_um": round(ig["weff_um"], 4),
+                    "cdl_units_fw_nf_m": cdl_sig_set,
+                    "ir_units_fw_nf_m": ir_sig_set,
+                    "ir_physical_units": ir_total_units,
+                    "refingered": refingered,
+                    "weff_preserved": weff_ok,
+                }
+            )
         elif kind == "mim_cap":
             if cg["area_um2"] > 0 and abs(ig["area_um2"] - cg["area_um2"]) / cg["area_um2"] > 0.01:
                 errors.append(
@@ -376,6 +388,93 @@ def verify_project(
                 errors.append(
                     f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR BJT effective units/area={ig['area_um2']:.3f} != CDL {cg['area_um2']:.3f}"
                 )
+
+    return {
+        "status": "PASS" if not errors else "FAIL",
+        "errors": errors,
+        "circuit": circuit,
+        "norm_cdl": norm_cdl,
+        "cdl_ports": cdl_ports,
+        "ir_ports": ir_ports,
+        "device_reconciliation": device_reconciliation,
+        "refingering_audit": refingering_audit,
+        "cdl_dev_tkey": cdl_dev_tkey,
+        "cdl_dev_weff": cdl_dev_weff,
+        "ir_dev_tkey": ir_dev_tkey,
+    }
+
+
+def _transform_grid(grid: List[str], transform: str) -> Optional[List[str]]:
+    """Apply a symmetry transform to a 2D symbol grid (list of equal-length row strings)."""
+    if not grid:
+        return []
+    if transform == "identity":
+        return list(grid)
+    if transform == "flip_x":
+        return [r[::-1] for r in grid]
+    if transform == "flip_y":
+        return list(reversed(grid))
+    if transform == "rot180":
+        return [r[::-1] for r in reversed(grid)]
+    if transform in ("rot90", "rot270"):
+        if len({len(r) for r in grid}) != 1:
+            return None
+        nrows, ncols = len(grid), len(grid[0])
+        if transform == "rot90":
+            return ["".join(grid[nrows - 1 - r][c] for r in range(nrows)) for c in range(ncols)]
+        return ["".join(grid[r][ncols - 1 - c] for r in range(nrows)) for c in range(ncols)]
+    return None
+
+
+def verify_project(
+    source_cdl: str | Path,
+    top_cell: str,
+    plan_path: str | Path,
+    layout_path: str | Path,
+    pdk_path: str | Path,
+    intent_path: Optional[str | Path] = None,
+    gds_path: Optional[str | Path] = None,
+    preview_path: Optional[str | Path] = None,
+    external_signoff_path: Optional[str | Path] = None,
+    review_signoff_path: Optional[str | Path] = None,
+    mode: str = "engineering",
+    require_level: str = "internal",
+    gds_mode: str = "flat",  # "flat" | "native_pcell"
+    branch_currents_mA: Optional[Dict[str, float]] = None,
+    current_source: str = "ESTIMATED",
+) -> Dict[str, Any]:
+    """Run unified end-to-end verification across CDL, Intent, Plan, Layout IR, GDS, and on-disk signoff reports."""
+    if mode not in ("engineering", "precheck"):
+        raise ValueError(f"Unsupported mode '{mode}' (expected 'engineering' or 'precheck')")
+    if require_level not in _REQ_TO_RANK:
+        raise ValueError(f"Unsupported require_level '{require_level}' (expected internal|physical|tapeout)")
+    if gds_mode not in ("flat", "native_pcell"):
+        raise ValueError(f"Unsupported gds_mode '{gds_mode}' (expected flat|native_pcell)")
+
+    plan = json.loads(Path(plan_path).read_text(encoding="utf-8-sig"))
+    intent = json.loads(Path(intent_path).read_text(encoding="utf-8-sig")) if intent_path else {}
+    pdk = load_pdk(pdk_path)
+    cell = LayoutCell.load_json(layout_path)
+
+    errors: List[str] = []
+    stale_flags: List[str] = []
+    ext_tool_failures: List[str] = []
+
+    # 1. Authoritative CDL <-> Plan Gate (P0-P3)
+    plan_res = verify_plan_against_cdl(plan_path, source_cdl, top_cell, intent_path=intent_path)
+    if plan_res["status"] != "PASS":
+        errors.append(f"PLAN_GATE_BLOCKED: first_blocked_gate={plan_res['first_blocked_gate']}")
+        if any("SHA-256 mismatch" in m for m in plan_res["gates"].get("P0_circuit", [])):
+            stale_flags.append("STALE_PLAN_CDL_SHA")
+
+    # 2. Schematic <-> IR Port, Device Support, Topology, Effective-Dimension, Dummy & Refingering Equivalence
+    eq_res = verify_schematic_ir_equivalence(source_cdl, top_cell, cell, pdk, intent=intent)
+    errors.extend(eq_res["errors"])
+    circuit = eq_res["circuit"]
+    device_reconciliation = eq_res["device_reconciliation"]
+    refingering_audit = eq_res["refingering_audit"]
+    cdl_dev_tkey = eq_res["cdl_dev_tkey"]
+    ir_dev_tkey = eq_res["ir_dev_tkey"]
 
     # 3. Constraint Completeness + Independent Plan-to-Physical Matching Audit (NO name-only bypass!)
     # Match each required plan matching group by exact name OR by exact electrical member coverage,
@@ -451,19 +550,93 @@ def verify_project(
         if req_cov is not None and ir_mg.max_cov_xy_delta_um2 is not None and ir_mg.max_cov_xy_delta_um2 > req_cov + 1e-6:
             errors.append(f"WEAKENED_IR_MATCH_LIMIT({mname}.max_cov_xy_delta_um2): IR={ir_mg.max_cov_xy_delta_um2} > plan={req_cov}")
 
-        # Independent physical measurement directly on cell.devices!
-        member_centroids: Dict[str, Tuple[float, float]] = {}
-        member_moments: Dict[str, Tuple[float, float, float]] = {}
-        active_devs_mg: List[Any] = []
-        member_unit_counts: Dict[str, int] = {}
+        # Independent source-backed member identity reconstruction (NEVER trust ir_mg.members keys alone!):
+        # Resolve each active IR device to its authoritative CDL member via electrical topology + member label.
+        req_mems_list = list(mg_p.get("members") or [])
+        plan_rows = mg_p.get("rows") or []
+        plan_smap = mg_p.get("symbol_map") or {}
+        matching_mode = "exact_unit_grid" if mg_p.get("exact_unit_grid") else "statistical_moments_only"
+        if not req_mems_list and plan_smap:
+            req_mems_list = list(plan_smap.values())
+        req_mems_set = set(req_mems_list)
+        rev_smap: Dict[str, str] = {str(v): str(k) for k, v in plan_smap.items()}
+        req_tkey_to_mems: Dict[Tuple[Any, ...], List[str]] = defaultdict(list)
+        for rm in req_mems_list:
+            tk_r = cdl_dev_tkey.get(rm)
+            if tk_r is not None:
+                req_tkey_to_mems[tk_r].append(rm)
+
+        def _resolve_src_member(dev_obj: Any) -> Optional[str]:
+            tk_d = ir_dev_tkey.get(dev_obj.name)
+            cands = req_tkey_to_mems.get(tk_d, []) if tk_d is not None else []
+            if len(cands) == 1:
+                return cands[0]
+            if dev_obj.member in req_mems_set:
+                if not cands or dev_obj.member in cands:
+                    return dev_obj.member
+            if f"X{dev_obj.member}" in req_mems_set:
+                cand_x = f"X{dev_obj.member}"
+                if not cands or cand_x in cands:
+                    return cand_x
+            if dev_obj.name in req_mems_set:
+                return dev_obj.name
+            return None
+
         mg_errs: List[str] = []
+        active_devs_mg: List[Any] = []
+        seen_ir_dev_names: Set[str] = set()
+        ir_bucket_to_src: Dict[str, Set[str]] = {}
+        src_reconstructed_buckets: Dict[str, List[Any]] = defaultdict(list)
+
+        if len(ir_mg.members) < max(2, len(req_mems_set)):
+            mg_errs.append(
+                f"PLAN_MATCH_INSUFFICIENT_MEMBERS({mname}): IR group '{ir_mg.name}' has {len(ir_mg.members)} member bucket(s), "
+                f"but requires >= {max(2, len(req_mems_set))} distinct source members ({sorted(req_mems_set)})"
+            )
+
         for mem_k, dnames in ir_mg.members.items():
             insts = [dev_by_name[dn] for dn in dnames if dn in dev_by_name and not dev_by_name[dn].is_dummy]
-            member_unit_counts[mem_k] = len(insts)
             if not insts:
                 mg_errs.append(f"PLAN_MATCH_EMPTY_MEMBER({mname}.{mem_k}): 0 active physical units found in IR")
                 continue
-            active_devs_mg.extend(insts)
+            found_src_mems: Set[str] = set()
+            for inst_d in insts:
+                if inst_d.name not in seen_ir_dev_names:
+                    active_devs_mg.append(inst_d)
+                    seen_ir_dev_names.add(inst_d.name)
+                if req_mems_set:
+                    rm_resolved = _resolve_src_member(inst_d)
+                    if rm_resolved is None:
+                        mg_errs.append(
+                            f"PLAN_MATCH_FOREIGN_DEVICE({mname}.{mem_k}): active unit '{inst_d.name}' (member={inst_d.member!r}) "
+                            f"does not match any required source member in {sorted(req_mems_set)}"
+                        )
+                    else:
+                        found_src_mems.add(rm_resolved)
+                        src_reconstructed_buckets[rm_resolved].append(inst_d)
+                else:
+                    src_reconstructed_buckets[mem_k].append(inst_d)
+            ir_bucket_to_src[mem_k] = found_src_mems
+            if len(found_src_mems) > 1:
+                mg_errs.append(
+                    f"PLAN_MATCH_MERGED_MEMBERS({mname}.{mem_k}): single IR member bucket merges distinct source CDL members {sorted(found_src_mems)}"
+                )
+
+        if req_mems_set:
+            missing_src_mems = sorted(req_mems_set - set(src_reconstructed_buckets.keys()))
+            if missing_src_mems:
+                mg_errs.append(
+                    f"PLAN_MATCH_MISSING_SOURCE_MEMBERS({mname}): required CDL member(s) {missing_src_mems} have 0 active units in IR group '{ir_mg.name}'"
+                )
+
+        # Compute 1st/2nd-order moments independently on source-reconstructed member buckets!
+        member_centroids: Dict[str, Tuple[float, float]] = {}
+        member_moments: Dict[str, Tuple[float, float, float]] = {}
+        member_unit_counts: Dict[str, int] = {}
+        for mem_k, insts in src_reconstructed_buckets.items():
+            member_unit_counts[mem_k] = len(insts)
+            if not insts:
+                continue
             cx = sum(i.cx for i in insts) / len(insts)
             cy = sum(i.cy for i in insts) / len(insts)
             rms_x = math.sqrt(sum((i.cx - cx) ** 2 for i in insts) / len(insts))
@@ -476,38 +649,45 @@ def verify_project(
         worst_dx, worst_dy = 0.0, 0.0
         worst_rms_ratio = 1.0
         worst_cov_diff = 0.0
-        for ii in range(len(keys_m)):
-            for jj in range(ii + 1, len(keys_m)):
-                ki, kj = keys_m[ii], keys_m[jj]
-                worst_dx = max(worst_dx, abs(member_centroids[ki][0] - member_centroids[kj][0]))
-                worst_dy = max(worst_dy, abs(member_centroids[ki][1] - member_centroids[kj][1]))
-                rxi, ryi, cxyi = member_moments[ki]
-                rxj, ryj, cxyj = member_moments[kj]
-                for ra, rb in ((rxi, rxj), (ryi, ryj)):
-                    if ra <= 1e-6 and rb <= 1e-6:
-                        ratio = 1.0
-                    elif min(ra, rb) <= 1e-6:
-                        ratio = float("inf")
-                    else:
-                        ratio = max(ra, rb) / min(ra, rb)
-                    worst_rms_ratio = max(worst_rms_ratio, ratio)
-                worst_cov_diff = max(worst_cov_diff, abs(cxyi - cxyj))
+        if len(keys_m) < 2:
+            mg_errs.append(
+                f"PLAN_MATCH_SINGLE_MEMBER_INVALID({mname}): only {len(keys_m)} distinct source member(s) reconstructed (< 2 required; cannot pass RMS=1.0)"
+            )
+            worst_rms_ratio = float("inf")
+        else:
+            for ii in range(len(keys_m)):
+                for jj in range(ii + 1, len(keys_m)):
+                    ki, kj = keys_m[ii], keys_m[jj]
+                    worst_dx = max(worst_dx, abs(member_centroids[ki][0] - member_centroids[kj][0]))
+                    worst_dy = max(worst_dy, abs(member_centroids[ki][1] - member_centroids[kj][1]))
+                    rxi, ryi, cxyi = member_moments[ki]
+                    rxj, ryj, cxyj = member_moments[kj]
+                    for ra, rb in ((rxi, rxj), (ryi, ryj)):
+                        if ra <= 1e-6 and rb <= 1e-6:
+                            ratio = 1.0
+                        elif min(ra, rb) <= 1e-6:
+                            ratio = float("inf")
+                        else:
+                            ratio = max(ra, rb) / min(ra, rb)
+                        worst_rms_ratio = max(worst_rms_ratio, ratio)
+                    worst_cov_diff = max(worst_cov_diff, abs(cxyi - cxyj))
 
         rms_txt = "inf" if math.isinf(worst_rms_ratio) else f"{worst_rms_ratio:.3f}"
-        if req_cerr is not None and (worst_dx > req_cerr + 1e-6 or worst_dy > req_cerr + 1e-6):
-            mg_errs.append(
-                f"PLAN_MATCH_CENTROID_MISMATCH({mname}): physical dX={worst_dx:.3f}um, dY={worst_dy:.3f}um > plan limit {req_cerr:.3f}um"
-            )
-        if req_rms is not None and worst_rms_ratio > req_rms + 1e-6:
-            mg_errs.append(
-                f"PLAN_MATCH_SECOND_ORDER_MISMATCH({mname}): physical rmsR={rms_txt} > plan max_rms_ratio={req_rms:.2f}"
-            )
-        if req_cov is not None and worst_cov_diff > req_cov + 1e-6:
-            mg_errs.append(
-                f"PLAN_MATCH_COV_XY_MISMATCH({mname}): physical cov_xy_delta={worst_cov_diff:.3f}um2 > plan limit {req_cov:.3f}um2"
-            )
+        if len(keys_m) >= 2:
+            if req_cerr is not None and (worst_dx > req_cerr + 1e-6 or worst_dy > req_cerr + 1e-6):
+                mg_errs.append(
+                    f"PLAN_MATCH_CENTROID_MISMATCH({mname}): physical dX={worst_dx:.3f}um, dY={worst_dy:.3f}um > plan limit {req_cerr:.3f}um"
+                )
+            if req_rms is not None and worst_rms_ratio > req_rms + 1e-6:
+                mg_errs.append(
+                    f"PLAN_MATCH_SECOND_ORDER_MISMATCH({mname}): physical rmsR={rms_txt} > plan max_rms_ratio={req_rms:.2f}"
+                )
+            if req_cov is not None and worst_cov_diff > req_cov + 1e-6:
+                mg_errs.append(
+                    f"PLAN_MATCH_COV_XY_MISMATCH({mname}): physical cov_xy_delta={worst_cov_diff:.3f}um2 > plan limit {req_cov:.3f}um2"
+                )
 
-        # Orientation & PMOS WPE physical verification
+        # Orientation & PMOS WPE physical verification (computed on source-reconstructed members!)
         orients = sorted({d.orientation for d in active_devs_mg})
         if req_same_orient and len(orients) > 1:
             mg_errs.append(f"PLAN_MATCH_ORIENTATION_MISMATCH({mname}): active units mix orientations {orients}")
@@ -519,10 +699,10 @@ def verify_project(
             else:
                 wb_x0, wb_y0, wb_x1, wb_y1 = [float(v) for v in ir_mg.well_bbox]
                 mem_wpe = {}
-                for mem_k, dnames in ir_mg.members.items():
+                for mem_k, insts_w in src_reconstructed_buckets.items():
                     ds = [
-                        min(dev_by_name[dn].x0 - wb_x0, wb_x1 - dev_by_name[dn].x1, dev_by_name[dn].y0 - wb_y0, wb_y1 - dev_by_name[dn].y1)
-                        for dn in dnames if dn in dev_by_name and not dev_by_name[dn].is_dummy
+                        min(d_w.x0 - wb_x0, wb_x1 - d_w.x1, d_w.y0 - wb_y0, wb_y1 - d_w.y1)
+                        for d_w in insts_w if not d_w.is_dummy
                     ]
                     if ds:
                         mem_wpe[mem_k] = sum(ds) / len(ds)
@@ -534,22 +714,30 @@ def verify_project(
                             f"PLAN_MATCH_WPE_ASYMMETRY({mname}): physical WPE delta={wpe_delta_um:.3f}um > {max_wpe_lim:.3f}um"
                         )
 
-        # Plan matrix traceability: verify physical row dimensionality & active member coverage vs plan rows!
-        plan_rows = mg_p.get("rows") or []
-        plan_smap = mg_p.get("symbol_map") or {}
-        phys_ys: List[float] = []
+        # Plan matrix traceability: cluster physical active units into 2D rows & columns!
+        phys_row_clusters: List[List[Any]] = []
         for d in sorted(active_devs_mg, key=lambda x: x.cy):
-            if not phys_ys or abs(d.cy - phys_ys[-1]) > 0.50:
-                phys_ys.append(d.cy)
-        phys_row_cnt = len(phys_ys)
+            if not phys_row_clusters or abs(d.cy - phys_row_clusters[-1][0].cy) > 0.50:
+                phys_row_clusters.append([d])
+            else:
+                phys_row_clusters[-1].append(d)
+        phys_row_cnt = len(phys_row_clusters)
         plan_row_cnt = len(plan_rows)
         if plan_row_cnt >= 2 and phys_row_cnt < 2 and req_rms is not None and worst_rms_ratio > req_rms + 1e-6:
             mg_errs.append(
                 f"PLAN_MATRIX_TRACEABILITY_MISMATCH({mname}): plan declares {plan_row_cnt}-row 2D matrix, but physical layout has only {phys_row_cnt} row(s)"
             )
-        # If plan explicitly marks exact_unit_grid (e.g. unit-traceable plans), verify exact row & slot count!
-        if mg_p.get("exact_unit_grid") and plan_rows:
-            plan_slots = sum(1 for rstr in plan_rows for ch in rstr if (not plan_smap or ch in plan_smap))
+
+        # Exact-unit-grid slot-by-slot positional verification (distinguished explicitly from statistical_moments_only!)
+        phys_unit_grid: Optional[List[str]] = None
+        exp_plan_grid: Optional[List[str]] = None
+        matched_grid_transform: Optional[str] = None
+        if matching_mode == "exact_unit_grid" and plan_rows:
+            exp_plan_grid = [
+                "".join(ch for ch in str(rstr) if (not plan_smap or ch in plan_smap))
+                for rstr in plan_rows
+            ]
+            plan_slots = sum(len(r) for r in exp_plan_grid)
             if phys_row_cnt != plan_row_cnt:
                 mg_errs.append(
                     f"PLAN_MATRIX_ROW_COUNT_MISMATCH({mname}): plan rows={plan_row_cnt} != physical rows={phys_row_cnt}"
@@ -558,16 +746,52 @@ def verify_project(
                 mg_errs.append(
                     f"PLAN_MATRIX_UNIT_COUNT_MISMATCH({mname}): plan active slots={plan_slots} != physical units={len(active_devs_mg)}"
                 )
+            if plan_smap and phys_row_cnt == plan_row_cnt and len(active_devs_mg) == plan_slots:
+                built_rows: List[str] = []
+                unmapped_grid_devs: List[str] = []
+                for rc in phys_row_clusters:
+                    rc_sorted = sorted(rc, key=lambda x: x.cx)
+                    row_chars: List[str] = []
+                    for d_cell in rc_sorted:
+                        src_m = _resolve_src_member(d_cell)
+                        sym_c = rev_smap.get(src_m, "") if src_m else ""
+                        if not sym_c:
+                            unmapped_grid_devs.append(d_cell.name)
+                            row_chars.append("?")
+                        else:
+                            row_chars.append(sym_c)
+                    built_rows.append("".join(row_chars))
+                phys_unit_grid = built_rows
+                if unmapped_grid_devs:
+                    mg_errs.append(
+                        f"PLAN_EXACT_UNIT_GRID_UNMAPPED({mname}): cannot map physical unit(s) {unmapped_grid_devs[:6]} to plan symbol_map {plan_smap}"
+                    )
+                else:
+                    allowed_xfs = list(mg_p.get("allowed_grid_transforms") or ["identity", "flip_x", "flip_y", "rot180"])
+                    for xf in allowed_xfs:
+                        cand_g = _transform_grid(exp_plan_grid, str(xf))
+                        if cand_g is not None and phys_unit_grid == cand_g:
+                            matched_grid_transform = str(xf)
+                            break
+                    if matched_grid_transform is None:
+                        mg_errs.append(
+                            f"PLAN_EXACT_UNIT_GRID_MISMATCH({mname}): physical 2D unit grid {phys_unit_grid} "
+                            f"does not match plan exact_unit_grid {exp_plan_grid} under allowed transforms {allowed_xfs}"
+                        )
 
         errors.extend(mg_errs)
         matching_audit.append(
             {
                 "name": mname,
                 "ir_group": ir_mg.name,
+                "matching_mode": matching_mode,
                 "status": "FAIL" if mg_errs else "PASS",
                 "active_units": member_unit_counts,
                 "phys_rows": phys_row_cnt,
                 "plan_rows": plan_row_cnt,
+                "physical_unit_grid": phys_unit_grid,
+                "expected_plan_grid": exp_plan_grid,
+                "matched_grid_transform": matched_grid_transform,
                 "orientations": orients,
                 "dX_um": round(worst_dx, 4),
                 "dY_um": round(worst_dy, 4),
@@ -783,6 +1007,7 @@ def verify_project(
         "cdl_sha256": circuit.cdl_sha256,
         "plan_status": plan_res["status"],
         "device_reconciliation": device_reconciliation,
+        "refingering_audit": refingering_audit,
         "matching_audit": matching_audit,
         "errors": errors,
         "plan_report": plan_res,
