@@ -423,6 +423,7 @@ def _materialize_candidate(
     plan: Optional[Dict[str, Any]] = None,
     merge_implants: bool = False,
     share_diff_common_source: bool = False,
+    lod_strategy: str = "baseline_1d",
 ) -> Tuple[LayoutCell, List[RoutingSpec], Dict[str, Any]]:
     """Materialize a 2D FloorplanCandidate using unified `NormalizedDevice` semantics + 4-tier co-design."""
     cell = LayoutCell(
@@ -593,18 +594,33 @@ def _materialize_candidate(
         def _bkey(it_obj: Tuple[NormalizedDevice, float, float, int]) -> Tuple[str, str]:
             return (it_obj[0].terminals.get("G", ""), it_obj[0].terminals.get("D", ""))
 
-        def _row_rms_obj(r0_cur: List[Tuple[NormalizedDevice, float, float, int]]) -> Tuple[float, float]:
+        def _row_rms_obj(r0_cur: List[Tuple[NormalizedDevice, float, float, int]]) -> Tuple[float, float, float]:
             ms_by_b: Dict[Tuple[str, str], List[float]] = defaultdict(list)
+            edge_cnt_by_b: Dict[Tuple[str, str], int] = defaultdict(int)
+            tot_cnt_by_b: Dict[Tuple[str, str], int] = defaultdict(int)
             for ci_o, it_o in enumerate(r0_cur):
+                bk_o = _bkey(it_o)
                 # Include representative vertical contribution (dy/2)^2 / dx^2 ~ 1.5 so physical 2D RMS ratio is minimized!
                 r2_eff = (ci_o - cx) ** 2 + 1.5
-                ms_by_b[_bkey(it_o)].append(r2_eff)
+                ms_by_b[bk_o].append(r2_eff)
+                tot_cnt_by_b[bk_o] += 1
+                if ci_o == 0 or ci_o == ncols - 1:
+                    edge_cnt_by_b[bk_o] += 1
             means = [sum(vs) / len(vs) for vs in ms_by_b.values() if vs]
             if len(means) < 2:
-                return (1.0, 0.0)
+                return (0.0, 1.0, 0.0)
+            # Jointly balance outer-edge LOD slot fraction across equal-multiplicity branches!
+            # (When r0 puts A on left edge and B on right edge, exact 180-deg r1 puts B on left and A on right -> 0% LOD mismatch!)
+            by_mult: Dict[int, List[float]] = defaultdict(list)
+            for bk_o, tc_o in tot_cnt_by_b.items():
+                by_mult[tc_o].append(edge_cnt_by_b[bk_o] / float(max(tc_o, 1)))
+            edge_imbal = 0.0
+            for frac_list in by_mult.values():
+                if len(frac_list) >= 2:
+                    edge_imbal = max(edge_imbal, max(frac_list) - min(frac_list))
             ratio = math.sqrt(max(means) / max(min(means), 1e-9))
             spread = max(means) - min(means)
-            return (round(ratio, 6), round(spread, 6))
+            return (round(edge_imbal, 6), round(ratio, 6), round(spread, 6))
 
         best_obj = _row_rms_obj(r0_out)
         for _ in range(ncols * 2):
@@ -751,11 +767,33 @@ def _materialize_candidate(
                 pb.block_type == "diff_pair"
                 or bool(fblk.unit_params.get("is_diff_gain_pair", False))
             )
+            lod_mode_blk = str(lod_strategy or "baseline_1d").strip().lower()
+            is_matched_load_mir_blk = (
+                fblk.block_type in ("current_mirror", "active_load", "cascode_stack")
+                and len(by_logical) >= 2
+                and fblk.matching_policy != "NONE"
+            )
+            all_equal_logical = (len({len(v) for v in by_logical.values()}) == 1)
+            single_common_g_blk = (len({k[0] for k in by_logical.keys() if k[0]}) <= 1)
             if (
                 not row_chunks
                 and len(by_logical) >= 2
-                and fblk.matching_policy == "2D_COMMON_CENTROID"
-                and (n_rows >= 2 or (pm_cfg and pm_cfg.get("max_rms_ratio") is not None and float(pm_cfg["max_rms_ratio"]) <= 1.50))
+                and (
+                    (
+                        fblk.matching_policy == "2D_COMMON_CENTROID"
+                        and (n_rows >= 2 or (pm_cfg and pm_cfg.get("max_rms_ratio") is not None and float(pm_cfg["max_rms_ratio"]) <= 1.50))
+                    )
+                    or (
+                        lod_mode_blk in ("2d_quad", "auto")
+                        and pm_cfg is None
+                        and is_matched_load_mir_blk
+                        and all_equal_logical
+                        and single_common_g_blk
+                        and n_rows >= 2
+                        and len(expanded_units) >= 4
+                        and all(len(v) >= 2 and len(v) % 2 == 0 for v in by_logical.values())
+                    )
+                )
                 and not is_diff_gate_blk
             ):
                 bal_2d = _build_2d_rms_balanced_mos_rows(expanded_units)
@@ -938,7 +976,12 @@ def _materialize_candidate(
 
             for r_i, chunk in enumerate(row_chunks):
                 specs: List[Dict[str, Any]] = []
-                # Determine symmetric edge dummy pairs per row (consume ALL explicit CDL dummies when last pool consumer!)
+                # Determine symmetric edge dummy pairs per row:
+                #   1. Explicit CDL dummy pool conservation
+                #   2. LOD-saturation end-dummy extension when `lod_strategy` is `extended_dummy` or `auto` on 1D strips
+                sd_w_pre = float(pdk.devices.get(pb.flavor, {}).get("sd_width_um", 0.50))
+                lod_sat_um = float(pdk.reliability.get("lod_saturation_um", 5.0))
+                od_edge_um = float(pdk.devices.get(pb.flavor, {}).get("lod_outer_sd_um", 0.48))
                 extra_edge_pairs = 1
                 if (
                     fblk.requires_dummies
@@ -948,6 +991,19 @@ def _materialize_candidate(
                     and len(explicit_cdl_dummies[dum_pool_key]) >= 4
                 ):
                     extra_edge_pairs = len(explicit_cdl_dummies[dum_pool_key]) // 2
+                elif (
+                    fblk.requires_dummies
+                    and not has_explicit_pool
+                    and len(row_chunks) == 1
+                    and is_matched_load_mir_blk
+                    and lod_mode_blk in ("2d_quad", "extended_dummy", "auto")
+                    and uniform_dims
+                    and fblk.sd_sharing
+                    and nf_blk >= 2
+                    and (nf_blk % 2 == 0)
+                ):
+                    u_span_lod = max(nf_blk * (l_blk + sd_w_pre), 0.5)
+                    extra_edge_pairs = max(1, int(math.ceil(max(0.0, lod_sat_um - od_edge_um) / u_span_lod)))
 
                 def _make_dum_spec(side_tag: str, pair_idx: int) -> Optional[Dict[str, Any]]:
                     if has_explicit_pool and explicit_cdl_dummies[dum_pool_key]:
@@ -962,10 +1018,11 @@ def _materialize_candidate(
                             "model": d_cdl.model,
                             "fw": d_cdl.fw_um, "l": d_cdl.l_um, "nf": d_nf,
                         }
-                    if not has_explicit_pool and pair_idx == 0:
+                    if not has_explicit_pool:
                         ref_c = chunk[0] if side_tag == "L" else chunk[-1]
+                        suffix_pi = "" if pair_idx == 0 else f"_{pair_idx}"
                         return {
-                            "name": f"{pb.block_id}_r{r_i}_d{side_tag}",
+                            "name": f"{pb.block_id}_r{r_i}_d{side_tag}{suffix_pi}",
                             "is_dummy": True,
                             "nets": {"S": tie_net, "D": tie_net, "G": tie_net, "B": tie_net},
                             "role": "TRUE_DUMMY",
@@ -1025,6 +1082,7 @@ def _materialize_candidate(
                     and (nf_blk % 2 == 0)
                     and (can_abut_supply or can_abut_diff_cs)
                     and fblk.block_type != "cross_coupled"
+                    and not (lod_mode_blk == "isolated_od" and is_matched_load_mir_blk)
                 )
 
                 if can_abut:
@@ -2376,6 +2434,8 @@ def _materialize_candidate(
                     pattern=fblk.matching_policy,
                     members=mg_members_use,
                     dummies=list(block_dummy_names),
+                    require_lod_symmetry=(lod_mode_blk != "baseline_1d"),
+                    max_lod_stress_delta_pct=(5.0 if lod_mode_blk != "baseline_1d" else None),
                 )
                 if pm_cfg:
                     if pm_cfg.get("max_rms_ratio") is not None:
@@ -5456,8 +5516,15 @@ def synthesize_from_cdl(
     cleanup_routing: Optional[Any] = None,
     avoid_aggressor_overflight: Optional[Any] = None,
     strategy_preset: str = "off",
+    lod_strategy: str = "baseline_1d",
 ) -> SynthesisResult:
     """End-to-end verification-driven analog layout synthesis with closed-loop routing-feedback restructuring."""
+    eff_lod_strategy = str(lod_strategy or "baseline_1d").strip().lower()
+    if eff_lod_strategy not in ("baseline_1d", "2d_quad", "extended_dummy", "isolated_od", "auto"):
+        raise ValueError(
+            f"Unsupported lod_strategy={lod_strategy!r} "
+            "(expected baseline_1d|2d_quad|extended_dummy|isolated_od|auto)"
+        )
     circuit = parse_cdl_subckt(cdl_path, top_cell, x_mos_models=x_mos_models)
     norm_devs, unsupported_errs = normalize_circuit(circuit, pdk)
     topo = analyze_circuit_topology(circuit, intent=intent, plan=plan)
@@ -5525,6 +5592,7 @@ def synthesize_from_cdl(
                     plan=plan,
                     merge_implants=eff_merge_implants,
                     share_diff_common_source=eff_share_diff_source,
+                    lod_strategy=eff_lod_strategy,
                 )
                 if candidate_hooks and cand.name in candidate_hooks:
                     candidate_hooks[cand.name](cell, rspecs)
@@ -5783,6 +5851,7 @@ def synthesize_from_cdl(
     candidates = solve_floorplans(
         topo, pdk, n_sa_iters=n_sa_iters, seed=seed, top_k=3,
         share_diff_common_source=eff_share_diff_source,
+        lod_strategy=eff_lod_strategy,
     )
     cands_to_eval = candidates if evaluate_all_candidates else candidates[:1]
     eval_records = _eval_cand_batch(cands_to_eval)
@@ -5828,6 +5897,7 @@ def synthesize_from_cdl(
                 topo, pdk, n_sa_iters=max(80, n_sa_iters // 2), seed=seed + 17, top_k=2,
                 routing_feedback=fb_payload,
                 share_diff_common_source=eff_share_diff_source,
+                lod_strategy=eff_lod_strategy,
             )
             fb_recs = _eval_cand_batch(fb_cands)
             unique_fb_recs = []

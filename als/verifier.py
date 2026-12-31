@@ -1317,6 +1317,143 @@ def _estimate_net_rc(cell: LayoutCell, pdk: PDKProfile, net_name: str, is_power:
 # Gate 4: 7-Item Physical & Reliability Risk Pre-Screen (BeyondDRC-Inspired)
 # ---------------------------------------------------------------------------
 
+def compute_matching_group_lod_audit(
+    cell: LayoutCell,
+    pdk: PDKProfile,
+    mg: MatchingGroup,
+) -> Dict[str, Any]:
+    """Compute geometric BSIM4 LOD (SA/SB) diffusion-edge stress symmetry for a MOS MatchingGroup.
+
+    Groups all active & dummy MOS instances on the same row and continuous abutted active strip
+    (touching x-boundaries within 0.05 um or sharing `left_abut`/`right_abut`), evaluates every
+    active finger's exact distance (`sa`, `sb`) to the outer diffusion edges clamped at
+    `lod_saturation_um` (default 5.0 um), and compares per-member BSIM4 inverse-distance stress
+    `mean(0.5 * (1/sa + 1/sb))`.
+    """
+    dev_map: Dict[str, DeviceInstance] = {d.name: d for d in cell.devices}
+    mos_kinds = {"nmos", "pmos", "rf_nmos", "rf_pmos", "dnw_nmos", "dummy_nmos", "dummy_pmos"}
+    lod_sat_um = float(pdk.reliability.get("lod_saturation_um", 5.0))
+
+    # Collect active MOS devices by matching-group member
+    member_mos: Dict[str, List[DeviceInstance]] = {}
+    for mname, dnames in mg.members.items():
+        devs = [
+            dev_map[dn] for dn in dnames
+            if dn in dev_map and not dev_map[dn].is_dummy and dev_map[dn].kind in mos_kinds
+        ]
+        if devs:
+            member_mos[mname] = devs
+    if len(member_mos) < 2:
+        return {
+            "applicable": False,
+            "lod_status": "NOT_APPLICABLE",
+            "lod_stress_delta_pct": 0.0,
+            "lod_saturation_um": lod_sat_um,
+            "member_profiles": {},
+        }
+
+    # Build continuous shared-OD strips across ALL MOS devices (active + dummy) of same base flavor & y-row
+    def _base_flavor(k: str) -> str:
+        return "pmos" if "pmos" in k else "nmos"
+
+    all_mos = [d for d in cell.devices if d.kind in mos_kinds]
+    row_buckets: Dict[Tuple[str, int], List[DeviceInstance]] = {}
+    for d in all_mos:
+        rk = (_base_flavor(d.kind), int(round(d.cy * 5.0)))  # 0.2 um y-row tolerance
+        row_buckets.setdefault(rk, []).append(d)
+
+    # Map device name -> continuous OD strip (strip_x0, strip_x1, strip_size)
+    dev_strip: Dict[str, Tuple[float, float, int]] = {}
+    for _rk, rdevs in row_buckets.items():
+        rdevs.sort(key=lambda d: (d.x0, d.x1))
+        cur_strip: List[DeviceInstance] = []
+        for d in rdevs:
+            if not cur_strip:
+                cur_strip = [d]
+                continue
+            prev = cur_strip[-1]
+            # Contiguous shared OD strip iff x-intervals abut/touch within 0.05 um AND same row heights
+            if d.x0 <= prev.x1 + 0.05 and abs(d.y0 - prev.y0) <= 0.25 and abs(d.y1 - prev.y1) <= 0.25:
+                cur_strip.append(d)
+            else:
+                sx0 = min(u.x0 for u in cur_strip)
+                sx1 = max(u.x1 for u in cur_strip)
+                for u in cur_strip:
+                    dev_strip[u.name] = (sx0, sx1, len(cur_strip))
+                cur_strip = [d]
+        if cur_strip:
+            sx0 = min(u.x0 for u in cur_strip)
+            sx1 = max(u.x1 for u in cur_strip)
+            for u in cur_strip:
+                dev_strip[u.name] = (sx0, sx1, len(cur_strip))
+
+    member_profiles: Dict[str, Dict[str, Any]] = {}
+    for mname, devs in member_mos.items():
+        inv_s_vals: List[float] = []
+        sa_all: List[float] = []
+        sb_all: List[float] = []
+        outer_active_units = 0
+        shared_strip_units = 0
+        for d in devs:
+            bf = _base_flavor(d.kind)
+            dspec = pdk.devices.get(bf, {})
+            sd_w = float(dspec.get("sd_width_um", 0.54))
+            od_edge = float(dspec.get("lod_outer_sd_um", 0.48))
+            nf = max(1, int(round(float(d.params.get("nf", 1)))))
+            l_um = max(0.05, float(d.params.get("l_um", 0.5)))
+            pitch = l_um + sd_w
+
+            sx0, sx1, scnt = dev_strip.get(d.name, (d.x0, d.x1, 1))
+            if scnt > 1:
+                shared_strip_units += 1
+            left_dist = max(0.0, d.x0 - sx0)
+            right_dist = max(0.0, sx1 - d.x1)
+            unit_min_s = float("inf")
+            for k in range(nf):
+                sa_k = min(lod_sat_um, left_dist + od_edge + k * pitch)
+                sb_k = min(lod_sat_um, right_dist + od_edge + (nf - 1 - k) * pitch)
+                sa_k = max(sa_k, 0.05)
+                sb_k = max(sb_k, 0.05)
+                sa_all.append(round(sa_k, 4))
+                sb_all.append(round(sb_k, 4))
+                inv_s_vals.append(0.5 * (1.0 / sa_k + 1.0 / sb_k))
+                unit_min_s = min(unit_min_s, sa_k, sb_k)
+            if scnt > 1 and unit_min_s < lod_sat_um - 1e-4:
+                outer_active_units += 1
+
+        mean_inv_s = sum(inv_s_vals) / max(len(inv_s_vals), 1)
+        member_profiles[mname] = {
+            "units": len(devs),
+            "shared_strip_units": shared_strip_units,
+            "unsaturated_edge_units": outer_active_units,
+            "min_sa_um": round(min(sa_all), 4) if sa_all else None,
+            "min_sb_um": round(min(sb_all), 4) if sb_all else None,
+            "mean_inv_s_um_inv": round(mean_inv_s, 6),
+        }
+
+    stresses = [p["mean_inv_s_um_inv"] for p in member_profiles.values()]
+    s_max = max(stresses) if stresses else 0.0
+    s_min = min(stresses) if stresses else 0.0
+    delta_pct = round(100.0 * (s_max - s_min) / max(s_max, 1e-9), 2) if s_max > 1e-9 else 0.0
+    limit_pct = float(mg.max_lod_stress_delta_pct) if mg.max_lod_stress_delta_pct is not None else 5.0
+    if delta_pct <= limit_pct + 1e-6:
+        lod_st = "PASS"
+    elif mg.require_lod_symmetry:
+        lod_st = "FAIL"
+    else:
+        lod_st = "WARNING_UNBALANCED"
+
+    return {
+        "applicable": True,
+        "lod_status": lod_st,
+        "lod_enforced": bool(mg.require_lod_symmetry),
+        "lod_limit_pct": round(limit_pct, 2),
+        "lod_stress_delta_pct": delta_pct,
+        "lod_saturation_um": lod_sat_um,
+        "member_profiles": member_profiles,
+    }
+
+
 def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, float]:
     viols: List[Violation] = []
     subchecks: Dict[str, Dict[str, Any]] = {}
@@ -1628,6 +1765,22 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
             cov_st = "NOT_APPLICABLE" if (min_cnt < 4 or n_rows_mg < 2) else "NOT_CHECKED"
 
         has_pmos_mg = any(d.kind in ("pmos", "rf_pmos") for d in active_devs_mg)
+        lod_info = compute_matching_group_lod_audit(cell, pdk, mg)
+        if lod_info["lod_status"] == "FAIL":
+            match_fail += 1
+            viols.append(
+                Violation(
+                    "gate4_beyond_drc",
+                    "LOD_EDGE_ENVIRONMENT_ASYMMETRY",
+                    "HIGH",
+                    (
+                        f"Matching group '{mg.name}' BSIM4 LOD (SA/SB) stress mismatch="
+                        f"{lod_info['lod_stress_delta_pct']:.2f}% > limit {lod_info['lod_limit_pct']:.2f}% "
+                        f"(outer vs inner shared-OD slots unbalanced; use 2D common-centroid, "
+                        f"extended end dummies >= {lod_info['lod_saturation_um']:.1f}um, or isolated OD)"
+                    ),
+                )
+            )
         matching_group_audits.append(
             {
                 "name": mg.name,
@@ -1647,6 +1800,9 @@ def check_beyond_drc(cell: LayoutCell, pdk: PDKProfile) -> Tuple[GateResult, flo
                 "has_pmos": has_pmos_mg,
                 "wpe_enabled": bool(mg.require_wpe_symmetry),
                 "wpe_status": "PENDING" if mg.require_wpe_symmetry else ("NOT_CHECKED" if has_pmos_mg else "NOT_APPLICABLE"),
+                "lod_status": lod_info["lod_status"],
+                "lod_stress_delta_pct": lod_info["lod_stress_delta_pct"],
+                "lod_audit": lod_info,
             }
         )
         if active_devs_mg:

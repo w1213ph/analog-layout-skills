@@ -239,6 +239,7 @@ def build_shape_curve(
     blk: FunctionalBlock,
     pdk: PDKProfile,
     share_diff_common_source: bool = False,
+    lod_strategy: str = "baseline_1d",
 ) -> List[SoftVariant]:
     """Build the legal discrete Pareto shape curve (with exact pin offsets) for any FunctionalBlock."""
     variants: List[SoftVariant] = []
@@ -295,13 +296,32 @@ def build_shape_curve(
             else 1
         )
         has_odd_mirror_branch = (len(blk.ratios) >= 2 and any((v * scale_r) % 2 == 1 for v in blk.ratios.values()))
+        lod_mode = str(lod_strategy or "baseline_1d").strip().lower()
+        is_matched_load_or_mir = (
+            blk.block_type in ("current_mirror", "active_load", "cascode_stack")
+            and len(blk.ratios) >= 2
+            and blk.matching_policy != "NONE"
+        )
+        pin_nets_blk = blk.unit_params.get("pin_nets") or {}
+        has_single_common_gate = (len(pin_nets_blk.get("G") or []) <= 1)
+        all_equal_branches = (len(set(blk.ratios.values())) == 1) if blk.ratios else False
+        prefer_2d_for_lod = (
+            lod_mode in ("2d_quad", "auto")
+            and pm_cfg is None
+            and is_matched_load_or_mir
+            and all_equal_branches
+            and has_single_common_gate
+            and (not has_odd_mirror_branch)
+            and n_active >= 4
+            and n_active % 2 == 0
+        )
         pm_cols_ovr = 0
         if pm_cfg and int(pm_cfg.get("n_plan_rows") or 0) >= 1:
             cand_rows = [int(pm_cfg["n_plan_rows"])]
             pm_cols_ovr = int(pm_cfg.get("n_plan_cols") or 0)
         elif blk.matching_policy == "2D_COMMON_CENTROID" and n_active >= 4 and n_active % 2 == 0:
             cand_rows = [2]
-        elif is_2d_quad:
+        elif is_2d_quad or prefer_2d_for_lod:
             cand_rows = [2]
         elif blk.block_type == "current_mirror" and len(blk.ratios) >= 2 and not has_odd_mirror_branch and n_active >= 10 and n_active % 2 == 0:
             cand_rows = [2] if n_active > 10 else [1, 2]
@@ -329,6 +349,7 @@ def build_shape_curve(
             and nf >= 2
             and (nf % 2 == 0)
             and blk.block_type != "cross_coupled"
+            and not (lod_mode == "isolated_od" and is_matched_load_or_mir)
         )
         can_partial_diff_share = (
             share_diff_common_source
@@ -342,12 +363,24 @@ def build_shape_curve(
         is_ext_both = (str(dspec_m.get("mos_sd_style", "internal")) == "external_both")
         # Compact horizontal margin (no per-row side vertical tap pillars!)
         side_pad = 0.50 if blk.flavor == "pmos" else 0.30
+        lod_sat_um = float(pdk.reliability.get("lod_saturation_um", 5.0))
+        od_edge_um = float(dspec_m.get("lod_outer_sd_um", 0.48))
+        unit_span_abut = max(nf * (l_um + sd_w), 0.5)
+        req_lod_edge_pairs = max(1, int(math.ceil(max(0.0, lod_sat_um - od_edge_um) / unit_span_abut)))
         extra_dums = 0 if pm_cfg else (2 if (blk.block_type == "current_mirror" and n_active >= 8 and blk.requires_dummies and not (n_active > 10 and n_active % 2 == 0 and not has_odd_mirror_branch)) else 0)
         non_abut_gap = 0.16 if nf == 1 else 0.62
         sti_gap_est = pdk.snap_up(max(pdk.layer_spacing("DIFF") + 0.14, pdk.layer_spacing("M1") + 0.24, 0.44))
         for r in cand_rows:
             cols_act = pm_cols_ovr if (pm_cols_ovr > 0 and r == cand_rows[0]) else int(math.ceil(n_active / r))
-            cols_dum = n_dum_per_row + (extra_dums if r == 1 else 0)
+            use_ext_lod_dum = (
+                can_share_est
+                and blk.requires_dummies
+                and is_matched_load_or_mir
+                and r == 1
+                and lod_mode in ("2d_quad", "extended_dummy", "auto")
+            )
+            row_dum_cnt = (2 * req_lod_edge_pairs) if use_ext_lod_dum else n_dum_per_row
+            cols_dum = row_dum_cnt + (0 if use_ext_lod_dum else (extra_dums if r == 1 else 0))
             cols_tot = cols_act + cols_dum
             row_gap = ((2.70 if can_partial_diff_share else 2.45) if is_ext_both else (2.45 if can_partial_diff_share else 2.30)) if is_2d_quad else (1.50 if r >= 2 else 1.35)
             if can_share_est:
@@ -1709,6 +1742,7 @@ def solve_floorplans(
     routing_feedback: Optional[Dict[str, Any]] = None,
     pre_screen_per_family: int = 10,
     share_diff_common_source: bool = False,
+    lod_strategy: str = "baseline_1d",
 ) -> List[FloorplanCandidate]:
     """Search, Pin-Aware Pre-Route Screen, and Rank Pareto-Diverse 2D Floorplans for ANY Analog Circuit.
 
@@ -1720,7 +1754,9 @@ def solve_floorplans(
     """
     rng = random.Random(seed)
     curves: Dict[str, List[SoftVariant]] = {
-        b.block_id: build_shape_curve(b, pdk, share_diff_common_source=share_diff_common_source)
+        b.block_id: build_shape_curve(
+            b, pdk, share_diff_common_source=share_diff_common_source, lod_strategy=lod_strategy
+        )
         for b in topo.blocks
     }
     non_twin_curves: Dict[str, List[SoftVariant]] = {

@@ -71,6 +71,12 @@ def main() -> int:
         help="Override aggressor cross-layer overflight avoidance routing (CLI > plan > intent > preset)",
     )
     ap.add_argument(
+        "--lod-strategy",
+        choices=("baseline_1d", "2d_quad", "extended_dummy", "isolated_od", "auto"),
+        default="baseline_1d",
+        help="Matched MOS BSIM4 LOD (SA/SB) edge-environment mitigation strategy (default: baseline_1d)",
+    )
+    ap.add_argument(
         "--export-pareto-dir",
         default=None,
         help="Optional directory to export ALL physically distinct Pareto-optimal candidates (IR, GDS, metrics) for real PEX/post-sim selection",
@@ -98,6 +104,7 @@ def main() -> int:
         share_diff_common_source=args.share_diff_common_source,
         cleanup_routing=args.cleanup_routing,
         avoid_aggressor_overflight=args.avoid_aggressor_overflight,
+        lod_strategy=args.lod_strategy,
     )
 
     topo_p = out_dir / f"{args.top}_topology.json"

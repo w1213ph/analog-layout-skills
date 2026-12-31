@@ -287,6 +287,8 @@ class MatchingGroup:
     second_order_reason: str = ""
     plan_matrix_rows: List[str] = field(default_factory=list)
     plan_symbol_map: Dict[str, str] = field(default_factory=dict)
+    require_lod_symmetry: bool = False  # BSIM4 LOD (SA/SB) diffusion edge-environment parity check
+    max_lod_stress_delta_pct: Optional[float] = None  # relative delta on mean(0.5*(1/sa+1/sb)); default 5.0% when enabled
 
 
 @dataclass
