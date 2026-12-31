@@ -154,6 +154,7 @@ class _AnalogRoutingGrid:
         self.overflight_pen: Dict[Tuple[int, int, int], float] = {}
         self.overflight_owners: Dict[Tuple[int, int, int], Set[str]] = defaultdict(set)
         self.repel_map: Dict[str, Set[str]] = defaultdict(set)
+        self.avoid_aggressor_overflight: bool = False
         self.symmetry_axis_x: Optional[float] = None
         self.pin_owner: Dict[Tuple[int, int, int], str] = {}
         self.usage: Dict[Tuple[int, int, int], Set[str]] = defaultdict(set)
@@ -313,7 +314,11 @@ class _AnalogRoutingGrid:
         ov_p = self.overflight_pen.get(vox, 0.0)
         if ov_p > 0.0:
             owners = self.overflight_owners.get(vox)
-            if not (owners and (spec.net in owners or spec.net_class in ("power", "ground"))):
+            # When avoid_aggressor_overflight is active, NEVER exempt an aggressor (e.g. VOUT/CLK) from M4/M5 overflight keepout!
+            exempt = bool(owners and (spec.net in owners or spec.net_class in ("power", "ground")))
+            if self.avoid_aggressor_overflight and li >= 3 and spec.net in self.repel_map:
+                exempt = False
+            if not exempt:
                 base += ov_p
         # Symmetric clock-spine discipline: when a single-ended clock net routes in a symmetric
         # differential cell, keeping its trunk near `symmetry_axis_x` gives equal common-mode P/N
@@ -321,9 +326,16 @@ class _AnalogRoutingGrid:
         if spec.net_class == "clock" and self.symmetry_axis_x is not None and step_dir != "VIA":
             vx, _ = self.to_xy(ix, iy)
             base += 0.50 * abs(vx - self.symmetry_axis_x)
-        # Aggressor-Victim proximity repulsion (strong for same-layer parallel runs, mild for orthogonal cross-layer)
+        # Aggressor-Victim proximity repulsion (including direct cross-layer vertical overlap over Level-1 victim wires!)
         repel_nets = self.repel_map.get(spec.net)
         if repel_nets and step_dir != "VIA":
+            if self.avoid_aggressor_overflight:
+                for dl in (-1, 1):
+                    nli = li + dl
+                    if 0 <= nli < self.n_layers:
+                        v_ov = (ix, iy, nli)
+                        if (self.usage.get(v_ov, set()) & repel_nets) or (self.obstacles.get(v_ov, set()) & repel_nets):
+                            base += 42.0
             for dx in (-2, -1, 0, 1, 2):
                 for dy in (-2, -1, 0, 1, 2):
                     if dx == 0 and dy == 0:
@@ -333,13 +345,19 @@ class _AnalogRoutingGrid:
                     if nb_same and (nb_same & repel_nets):
                         base += 18.0 if dist_inf == 1 else 8.0
                         continue
+                    if self.avoid_aggressor_overflight:
+                        nb_obs_same = self.obstacles.get((ix + dx, iy + dy, li))
+                        if nb_obs_same and (nb_obs_same & repel_nets):
+                            base += 14.0 if dist_inf == 1 else 5.0
+                            continue
                     if dist_inf == 1:
                         for dl in (-1, 1):
                             nli = li + dl
                             if 0 <= nli < self.n_layers:
                                 nb_u = self.usage.get((ix + dx, iy + dy, nli))
-                                if nb_u and (nb_u & repel_nets):
-                                    base += 2.5
+                                nb_o = self.obstacles.get((ix + dx, iy + dy, nli)) if self.avoid_aggressor_overflight else None
+                                if (nb_u and (nb_u & repel_nets)) or (nb_o and (nb_o & repel_nets)):
+                                    base += 5.0 if self.avoid_aggressor_overflight else 2.5
                                     break
         h = self.history.get(vox, 0.0)
         other_users = len(self.usage.get(vox, set()) - {spec.net})
@@ -1164,6 +1182,7 @@ def route_analog_nets(
     allow_m4_fallback: bool = True,
     hierarchy_tier: str = "block",
     aggressor_victim_pairs: Optional[Sequence[Tuple[str, str]]] = None,
+    avoid_aggressor_overflight: bool = False,
 ) -> RoutingReport:
     """Run physics-driven PathFinder negotiated-congestion A* routing on `cell`."""
     bb = cell.bbox()
@@ -1198,6 +1217,7 @@ def route_analog_nets(
             grid.x0 = pdk.snap(symmetry_axis_x - k_left * grid.pitch)
             grid.nx = max(6, int(math.ceil((bb.x1 + grid.pitch - grid.x0) / grid.pitch)) + 1)
     grid.symmetry_axis_x = symmetry_axis_x
+    grid.avoid_aggressor_overflight = bool(avoid_aggressor_overflight)
     grid.mark_cell_obstacles(cell, clearance_um=pdk.snap_up(max(0.84, pdk.layer_spacing("M2") + 0.56)))
     if aggressor_victim_pairs:
         for agg_n, vic_n in aggressor_victim_pairs:

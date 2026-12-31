@@ -2635,56 +2635,129 @@ def _validate_stage_evidence(
             return False, f"PEX/Post-Sim top-level 'corners' claims {sorted(top_corners_set - seen_corners)} unsupported by 'corner_results'"
 
         # Mandatory MC statistical evidence whenever MC is required or claimed (omitting mc_stats CANNOT bypass!)
+        # Collect ALL post-sim defects across MC stats, extracted netlist, and sim logs so multi-fault cases report cleanly!
+        postsim_errs: List[str] = []
         mc_stats = pdata.get("mc_stats", pdata.get("mc_results"))
         mc_required = (min_mc is not None and int(min_mc) > 0) or (declared_mc > 0)
         if mc_required or mc_stats is not None:
-            if not isinstance(mc_stats, dict) or not mc_stats:
-                return False, "PEX/Post-Sim missing or empty 'mc_stats' (requires finite numeric MC statistical details)"
             _SAMPLE_CNT_KEYS = {"samples", "n_samples", "mc_samples", "count"}
-            stat_metric_cnt = 0
-            stats_samples_val: Optional[int] = None
-            for sk, sv in mc_stats.items():
-                if isinstance(sv, bool):
-                    continue
-                if isinstance(sv, (int, float)):
-                    if not math.isfinite(float(sv)):
-                        return False, f"PEX/Post-Sim mc_stats '{sk}' is non-finite ({sv!r})"
-                    if sk in _SAMPLE_CNT_KEYS:
-                        if float(sv) <= 0 or abs(float(sv) - round(float(sv))) > 1e-6:
-                            return False, f"PEX/Post-Sim mc_stats '{sk}'={sv!r} must be a positive integer"
-                        stats_samples_val = int(round(float(sv)))
-                    else:
-                        stat_metric_cnt += 1
-                elif isinstance(sv, dict):
-                    sub_num = 0
-                    for k2, v2 in sv.items():
-                        if isinstance(v2, bool):
-                            continue
-                        if isinstance(v2, (int, float)):
-                            if not math.isfinite(float(v2)):
-                                return False, f"PEX/Post-Sim mc_stats '{sk}.{k2}' is non-finite ({v2!r})"
-                            if k2 in _SAMPLE_CNT_KEYS:
-                                if float(v2) <= 0 or abs(float(v2) - round(float(v2))) > 1e-6:
-                                    return False, f"PEX/Post-Sim mc_stats '{sk}.{k2}'={v2!r} must be a positive integer"
-                                if stats_samples_val is None:
-                                    stats_samples_val = int(round(float(v2)))
+            _MC_STAT_KEYS = {
+                "mean", "avg", "average", "median",
+                "std", "sigma", "stdev", "stddev", "sigma3", "3sigma", "three_sigma",
+                "var", "variance", "rms", "min", "max",
+                "p01", "p05", "p10", "p50", "p90", "p95", "p99",
+                "yield", "yield_pct", "pass_rate", "cpk", "worst", "best",
+            }
+            _MC_NONNEG_KEYS = {
+                "std", "sigma", "stdev", "stddev", "sigma3", "3sigma", "three_sigma",
+                "var", "variance", "rms", "yield", "yield_pct", "pass_rate",
+            }
+            _MC_SPREAD_KEYS = {
+                "std", "sigma", "stdev", "stddev", "sigma3", "3sigma", "three_sigma",
+                "var", "variance", "rms", "min", "max", "yield", "yield_pct", "pass_rate", "cpk",
+            }
+            _MC_META_STR_KEYS = {"unit", "units", "source", "log", "notes", "comment", "status"}
+            if not isinstance(mc_stats, dict) or not mc_stats:
+                postsim_errs.append("PEX/Post-Sim missing or empty 'mc_stats' (requires finite numeric MC statistical details)")
+            else:
+                stat_metric_cnt = 0
+                spread_cnt = 0
+                stats_samples_val: Optional[int] = None
+                mc_local_err = False
+                for sk, sv in mc_stats.items():
+                    sk_low = str(sk).strip().lower()
+                    if isinstance(sv, bool):
+                        postsim_errs.append(f"PEX/Post-Sim mc_stats '{sk}' has boolean value {sv!r}")
+                        mc_local_err = True
+                        continue
+                    if isinstance(sv, str) and sk_low in _MC_META_STR_KEYS:
+                        continue
+                    if isinstance(sv, (int, float)):
+                        fv = float(sv)
+                        if not math.isfinite(fv):
+                            postsim_errs.append(f"PEX/Post-Sim mc_stats '{sk}' is non-finite ({sv!r})")
+                            mc_local_err = True
+                        elif sk_low in _SAMPLE_CNT_KEYS:
+                            if fv <= 0 or abs(fv - round(fv)) > 1e-6:
+                                postsim_errs.append(f"PEX/Post-Sim mc_stats '{sk}'={sv!r} must be a positive integer")
+                                mc_local_err = True
                             else:
-                                sub_num += 1
-                    if sub_num > 0:
-                        stat_metric_cnt += 1
-            if stat_metric_cnt == 0:
-                return False, "PEX/Post-Sim 'mc_stats' contains 0 finite statistical measurements (mean/std/sigma required!)"
-            if stats_samples_val is not None:
-                if min_mc is not None and stats_samples_val < int(min_mc):
-                    return False, f"PEX/Post-Sim mc_stats samples={stats_samples_val} < required {min_mc}"
-                if declared_mc > 0 and stats_samples_val != declared_mc:
-                    return False, f"PEX/Post-Sim mc_stats samples={stats_samples_val} contradicts top-level mc_samples={declared_mc}"
+                                stats_samples_val = int(round(fv))
+                        elif sk_low in _MC_STAT_KEYS:
+                            if sk_low in _MC_NONNEG_KEYS and fv < 0.0:
+                                postsim_errs.append(f"PEX/Post-Sim mc_stats '{sk}'={fv} must be >= 0 (negative dispersion invalid!)")
+                                mc_local_err = True
+                            else:
+                                stat_metric_cnt += 1
+                                if sk_low in _MC_SPREAD_KEYS:
+                                    spread_cnt += 1
+                        else:
+                            postsim_errs.append(
+                                f"PEX/Post-Sim mc_stats key '{sk}' is not a recognized statistical measure "
+                                f"(expected mean/std/sigma/min/max/p99/yield or per-metric dict)"
+                            )
+                            mc_local_err = True
+                    elif isinstance(sv, dict):
+                        if not sv:
+                            postsim_errs.append(f"PEX/Post-Sim mc_stats '{sk}' is empty")
+                            mc_local_err = True
+                            continue
+                        sub_stat_cnt = 0
+                        for k2, v2 in sv.items():
+                            k2_low = str(k2).strip().lower()
+                            if isinstance(v2, bool):
+                                postsim_errs.append(f"PEX/Post-Sim mc_stats '{sk}.{k2}' has boolean value {v2!r}")
+                                mc_local_err = True
+                                continue
+                            if isinstance(v2, str) and k2_low in _MC_META_STR_KEYS:
+                                continue
+                            if isinstance(v2, (int, float)):
+                                fv2 = float(v2)
+                                if not math.isfinite(fv2):
+                                    postsim_errs.append(f"PEX/Post-Sim mc_stats '{sk}.{k2}' is non-finite ({v2!r})")
+                                    mc_local_err = True
+                                elif k2_low in _SAMPLE_CNT_KEYS:
+                                    if fv2 <= 0 or abs(fv2 - round(fv2)) > 1e-6:
+                                        postsim_errs.append(f"PEX/Post-Sim mc_stats '{sk}.{k2}'={v2!r} must be a positive integer")
+                                        mc_local_err = True
+                                    elif stats_samples_val is None:
+                                        stats_samples_val = int(round(fv2))
+                                elif k2_low in _MC_STAT_KEYS:
+                                    if k2_low in _MC_NONNEG_KEYS and fv2 < 0.0:
+                                        postsim_errs.append(f"PEX/Post-Sim mc_stats '{sk}.{k2}'={fv2} must be >= 0 (negative dispersion invalid!)")
+                                        mc_local_err = True
+                                    else:
+                                        sub_stat_cnt += 1
+                                        if k2_low in _MC_SPREAD_KEYS:
+                                            spread_cnt += 1
+                                else:
+                                    postsim_errs.append(
+                                        f"PEX/Post-Sim mc_stats '{sk}.{k2}' is not a recognized statistical measure"
+                                    )
+                                    mc_local_err = True
+                            else:
+                                postsim_errs.append(f"PEX/Post-Sim mc_stats '{sk}.{k2}' has non-numeric value {v2!r}")
+                                mc_local_err = True
+                        if sub_stat_cnt > 0:
+                            stat_metric_cnt += 1
+                    else:
+                        postsim_errs.append(f"PEX/Post-Sim mc_stats '{sk}' has unsupported value {sv!r}")
+                        mc_local_err = True
+                if not mc_local_err and (stat_metric_cnt == 0 or spread_cnt == 0):
+                    postsim_errs.append(
+                        "PEX/Post-Sim 'mc_stats' lacks valid dispersion statistics (requires recognized mean/std/sigma/min/max/yield with std >= 0)"
+                    )
+                if stats_samples_val is not None:
+                    if min_mc is not None and stats_samples_val < int(min_mc):
+                        postsim_errs.append(f"PEX/Post-Sim mc_stats samples={stats_samples_val} < required {min_mc}")
+                    if declared_mc > 0 and stats_samples_val != declared_mc:
+                        postsim_errs.append(f"PEX/Post-Sim mc_stats samples={stats_samples_val} contradicts top-level mc_samples={declared_mc}")
 
         net_sha = pdata.get("extracted_netlist_sha256")
         if not _is_sha256_hex(net_sha):
-            return False, "PEX/Post-Sim missing 64-hex 'extracted_netlist_sha256' binding to actual PEX netlist"
-        if len(set(str(net_sha).lower())) <= 2:
-            return False, f"PEX/Post-Sim 'extracted_netlist_sha256' is a synthetic/placeholder hash ({str(net_sha)[:12]}...)"
+            postsim_errs.append("PEX/Post-Sim missing 64-hex 'extracted_netlist_sha256' binding to actual PEX netlist")
+        elif len(set(str(net_sha).lower())) <= 2:
+            postsim_errs.append(f"PEX/Post-Sim 'extracted_netlist_sha256' is a synthetic/placeholder hash ({str(net_sha)[:12]}...)")
         # MANDATORY traceable on-disk extracted netlist file (omitting path CANNOT bypass verification!)
         net_raw_path = (
             pdata.get("extracted_netlist_path")
@@ -2693,17 +2766,19 @@ def _validate_stage_evidence(
             or rec.get("extracted_netlist_file")
         )
         if not net_raw_path or not str(net_raw_path).strip():
-            return False, "PEX/Post-Sim missing mandatory 'extracted_netlist_path'/'extracted_netlist_file' for traceable on-disk PEX netlist verification"
-        nfp = _resolve_evidence_file({"path": str(net_raw_path), "file": Path(str(net_raw_path)).name}, fp.parent)
-        if nfp is None and base_dir is not None:
-            nfp = _resolve_evidence_file({"path": str(net_raw_path), "file": Path(str(net_raw_path)).name}, base_dir)
-        if nfp is None:
-            return False, f"PEX/Post-Sim extracted netlist file does not exist on disk: {net_raw_path}"
-        if nfp.stat().st_size == 0:
-            return False, f"PEX/Post-Sim extracted netlist file is empty: {net_raw_path}"
-        live_nsha = sha256_file(nfp)
-        if live_nsha != str(net_sha):
-            return False, f"PEX/Post-Sim extracted netlist live SHA-256 ({live_nsha[:12]}) != declared ({str(net_sha)[:12]})"
+            postsim_errs.append("PEX/Post-Sim missing mandatory 'extracted_netlist_path'/'extracted_netlist_file' for traceable on-disk PEX netlist verification")
+        else:
+            nfp = _resolve_evidence_file({"path": str(net_raw_path), "file": Path(str(net_raw_path)).name}, fp.parent)
+            if nfp is None and base_dir is not None:
+                nfp = _resolve_evidence_file({"path": str(net_raw_path), "file": Path(str(net_raw_path)).name}, base_dir)
+            if nfp is None:
+                postsim_errs.append(f"PEX/Post-Sim extracted netlist file does not exist on disk: {net_raw_path}")
+            elif nfp.stat().st_size == 0:
+                postsim_errs.append(f"PEX/Post-Sim extracted netlist file is empty: {net_raw_path}")
+            elif _is_sha256_hex(net_sha):
+                live_nsha = sha256_file(nfp)
+                if live_nsha != str(net_sha):
+                    postsim_errs.append(f"PEX/Post-Sim extracted netlist live SHA-256 ({live_nsha[:12]}) != declared ({str(net_sha)[:12]})")
         # Optional simulation log traceability check when declared
         sim_log_raw = pdata.get("sim_log_path") or pdata.get("sim_log_file") or rec.get("sim_log_path") or rec.get("sim_log_file")
         if sim_log_raw:
@@ -2711,10 +2786,13 @@ def _validate_stage_evidence(
             if lfp is None and base_dir is not None:
                 lfp = _resolve_evidence_file({"path": str(sim_log_raw), "file": Path(str(sim_log_raw)).name}, base_dir)
             if lfp is None:
-                return False, f"PEX/Post-Sim simulation log file does not exist on disk: {sim_log_raw}"
-            log_sha = pdata.get("sim_log_sha256")
-            if log_sha and sha256_file(lfp) != str(log_sha):
-                return False, f"PEX/Post-Sim simulation log SHA-256 mismatch for {sim_log_raw}"
+                postsim_errs.append(f"PEX/Post-Sim simulation log file does not exist on disk: {sim_log_raw}")
+            else:
+                log_sha = pdata.get("sim_log_sha256")
+                if log_sha and sha256_file(lfp) != str(log_sha):
+                    postsim_errs.append(f"PEX/Post-Sim simulation log SHA-256 mismatch for {sim_log_raw}")
+        if postsim_errs:
+            return False, "; ".join(postsim_errs)
         return True, "ok"
     return False, f"Unknown stage '{stage_key}'"
 

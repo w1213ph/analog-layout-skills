@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .ir import BBox, LayoutCell
 from .pdk import PDKProfile
@@ -17,8 +17,8 @@ LAYER_STYLES: Dict[str, Tuple[str, str, float, int]] = {
     "PRB":   ("none",    "#94a3b8", 0.90, 1),
     "DNW":   ("#1e3a8a", "#60a5fa", 0.12, 1),
     "NW":    ("#0e7490", "#22d3ee", 0.16, 2),
-    "NSDM":  ("#166534", "#4ade80", 0.14, 3),
-    "PSDM":  ("#9a3412", "#fb923c", 0.14, 3),
+    "NSDM":  ("#166534", "#4ade80", 0.18, 3),
+    "PSDM":  ("#9a3412", "#fb923c", 0.18, 3),
     "DIFF":  ("#65a30d", "#a3e635", 0.65, 5),
     "TAP":   ("#ca8a04", "#facc15", 0.62, 5),
     "POLY":  ("#dc2626", "#f87171", 0.78, 7),
@@ -32,6 +32,20 @@ LAYER_STYLES: Dict[str, Tuple[str, str, float, int]] = {
     "M5":    ("#eab308", "#fde047", 0.68, 19),
     "M6":    ("#f43f5e", "#fda4af", 0.62, 20),
 }
+
+# 4 Professional Analog Layout Inspection Views:
+#   - full / diagnostic / engineering / clean : complete stack
+#   - front_end : wells, implants (SN/SP), active (DIFF/AA), poly (GT), taps & M1 local straps
+#   - routing   : muted device bodies + crisp M1..M6, MIM, vias & pins (symmetry, congestion, M4 overflight)
+#   - power_iso : DNW, NW, TAP, guard rings, supply rails/trunks & fill keepouts (isolation, latch-up, IR paths)
+INSPECTION_VIEW_MODES = ("full", "front_end", "routing", "power_iso", "diagnostic", "engineering", "clean")
+_FRONT_END_LAYERS = {"PRB", "DNW", "NW", "NSDM", "PSDM", "DIFF", "TAP", "POLY", "RESID", "LI1", "M1"}
+_ROUTING_METAL_LAYERS = {"LI1", "M1", "M2", "M3", "MIM", "M4", "M5", "M6"}
+_ROUTING_CONTEXT_LAYERS = {"PRB", "NW", "DIFF", "POLY"}
+_POWER_ISO_LAYERS = {"PRB", "DNW", "NW", "TAP", "NSDM", "PSDM"}
+_HIGHLIGHT_PALETTE = ("#fde047", "#38bdf8", "#f472b6", "#4ade80", "#fb923c", "#c084fc", "#2dd4bf", "#f87171")
+_FRONT_END_VIAS = {"CO", "LICON", "MCON", "CT"}
+_ROUTING_VIAS = {"V1", "V2", "V3", "V4", "V5", "VIA1", "VIA2", "VIA3", "VIA4", "VIA5", "MCON"}
 
 
 def render_svg(
@@ -110,12 +124,28 @@ def render_layout(
     overlay_diagnostics: bool = True,
     dpi: int = 180,
     view_mode: str = "diagnostic",
+    highlight_nets: Optional[Sequence[str]] = None,
 ) -> Path:
-    """Render high-resolution CAD PNG (view_mode='clean' | 'engineering' | 'diagnostic')."""
-    if view_mode == "clean":
+    """Render high-resolution CAD PNG across 4 professional inspection views + optional critical-net highlighting.
+
+    view_mode:
+      - 'full' / 'diagnostic' : complete layer stack + diagnostic overlays
+      - 'engineering'         : complete stack + labels/pins, no void/violation clutter
+      - 'clean'               : complete stack, pure geometry (zero text overlays)
+      - 'front_end'           : wells, SN/SP implants, AA/DIFF, GT/POLY, TAP & M1 local straps (hides M2-M6/MIM)
+      - 'routing'             : muted device outlines + crisp M1-M6, MIM, vias & pins
+      - 'power_iso'           : DNW, NW, TAP, guard rings, supply rails/trunks & fill keepouts
+    highlight_nets:
+      - optional list of net names to highlight in neon contrast while dimming background geometry
+    """
+    if view_mode in ("clean", "engineering"):
         overlay_diagnostics = False
-    elif view_mode == "engineering":
-        overlay_diagnostics = False
+    elif view_mode in ("front_end", "routing", "power_iso"):
+        overlay_diagnostics = bool(overlay_diagnostics and view_mode != "front_end")
+    hl_list = [str(n).strip() for n in (highlight_nets or []) if str(n).strip()]
+    hl_set: Set[str] = set(hl_list)
+    hl_colors: Dict[str, str] = {n: _HIGHLIGHT_PALETTE[i % len(_HIGHLIGHT_PALETTE)] for i, n in enumerate(hl_list)}
+    power_set: Set[str] = set(cell.power_nets or []) | {p.name for p in cell.pins if p.direction == "power"}
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.suffix.lower() == ".svg":
@@ -140,20 +170,64 @@ def render_layout(
     ax.set_facecolor("#0f172a")
 
     layers_present = set()
+    hl_net_len: Dict[str, float] = {n: 0.0 for n in hl_list}
+    hl_net_lyrs: Dict[str, Set[str]] = {n: set() for n in hl_list}
     sorted_rects = sorted(cell.rects, key=lambda r: LAYER_STYLES.get(r.layer, ("#64748b", "#cbd5e1", 0.5, 10))[3])
     for r in sorted_rects:
+        is_hl = bool(hl_set and r.net in hl_set)
+        # Apply view-mode layer filtering (highlighted nets always stay visible!)
+        alpha_scale = 1.0
+        if not is_hl:
+            if view_mode == "front_end":
+                if r.layer not in _FRONT_END_LAYERS:
+                    continue
+                if r.layer == "M1" and r.role not in ("device", "device_strap", "guard", "guard_pad", "power", "power_pad"):
+                    alpha_scale = 0.45
+            elif view_mode == "routing":
+                if r.layer in _ROUTING_METAL_LAYERS:
+                    alpha_scale = 1.0
+                elif r.layer in _ROUTING_CONTEXT_LAYERS:
+                    alpha_scale = 0.22
+                else:
+                    continue
+            elif view_mode == "power_iso":
+                is_pwr_shape = (
+                    r.layer in _POWER_ISO_LAYERS
+                    or r.role in ("guard", "guard_pad", "well", "power", "power_pad")
+                    or (r.net in power_set)
+                )
+                if is_pwr_shape:
+                    alpha_scale = 1.05
+                elif r.layer in ("DIFF", "POLY", "MIM"):
+                    alpha_scale = 0.22
+                else:
+                    continue
+            if hl_set:
+                alpha_scale *= 0.22
+
         fc, ec, alpha, zo = LAYER_STYLES.get(r.layer, ("#64748b", "#cbd5e1", 0.5, 10))
+        eff_alpha = min(0.95, alpha * alpha_scale)
         layers_present.add(r.layer)
-        ls = "--" if r.layer == "PRB" else "-"
-        lw = 1.4 if r.layer in ("PRB", "MIM", "NW") else 0.7
+        ls = "--" if r.layer in ("PRB", "NSDM", "PSDM") else "-"
+        lw = 1.4 if r.layer in ("PRB", "MIM", "NW", "NSDM", "PSDM") else 0.7
         hatch = "///" if r.layer == "MIM" else None
+        if is_hl:
+            hcol = hl_colors[r.net]
+            fc = hcol
+            ec = "#ffffff"
+            eff_alpha = 0.88 if r.layer in _ROUTING_METAL_LAYERS else 0.55
+            lw = 1.75
+            zo = 35
+            if r.layer in _ROUTING_METAL_LAYERS:
+                hl_net_len[r.net] += max(r.width, r.height)
+                hl_net_lyrs[r.net].add(r.layer)
         patch = Rectangle(
             (r.x0, r.y0),
             r.width,
             r.height,
             facecolor=fc,
             edgecolor=ec,
-            alpha=alpha,
+            alpha=eff_alpha,
             linewidth=lw,
             linestyle=ls,
             hatch=hatch,
@@ -161,12 +235,22 @@ def render_layout(
         )
         ax.add_patch(patch)
 
-    # Render crisp via cuts
+    # Render crisp via cuts (filtered cleanly per inspection view + glowing on highlighted nets!)
     for va in cell.vias:
+        is_hl_v = bool(hl_set and va.net in hl_set)
+        if not is_hl_v:
+            if view_mode == "front_end" and va.via_type not in _FRONT_END_VIAS:
+                continue
+            if view_mode == "power_iso" and not (va.role in ("guard", "guard_pad", "power", "power_pad") or va.net in power_set):
+                continue
         vspec = pdk.via(va.via_type)
         cs, sp = float(vspec["cut_size_um"]), float(vspec["cut_spacing_um"])
         aw = va.cols * cs + max(0, va.cols - 1) * sp
         ah = va.rows * cs + max(0, va.rows - 1) * sp
+        v_fc = hl_colors[va.net] if is_hl_v else "#f8fafc"
+        v_ec = "#0f172a" if not is_hl_v else "#ffffff"
+        v_alpha = 0.96 if is_hl_v else (0.28 if hl_set else 0.92)
+        v_zo = 37 if is_hl_v else 25
         for ir in range(va.rows):
             for ic in range(va.cols):
                 cx0 = va.cx - 0.5 * aw + ic * (cs + sp)
@@ -176,11 +260,11 @@ def render_layout(
                         (cx0, cy0),
                         cs,
                         cs,
-                        facecolor="#f8fafc",
-                        edgecolor="#0f172a",
-                        linewidth=0.35,
-                        alpha=0.92,
-                        zorder=25,
+                        facecolor=v_fc,
+                        edgecolor=v_ec,
+                        linewidth=0.55 if is_hl_v else 0.35,
+                        alpha=v_alpha,
+                        zorder=v_zo,
                     )
                 )
 
@@ -383,7 +467,8 @@ def render_layout(
     ax.grid(True, color="#1e293b", linestyle=":", linewidth=0.6, zorder=0)
 
     # Header title + honest discriminative quality scorecard (explicitly marks unverified Foundry stages!)
-    title_str = f"{cell.name} ({pdk.name}) — {bb.width:.2f} × {bb.height:.2f} µm ({bb.area:.1f} µm²)"
+    view_tag = f" [{view_mode.upper()}" + (f" · HL:{','.join(hl_list[:4])}" if hl_list else "") + "]"
+    title_str = f"{cell.name} ({pdk.name}){view_tag} — {bb.width:.2f} × {bb.height:.2f} µm ({bb.area:.1f} µm²)"
     if report:
         g3m = report.gates["gate3_density"].metrics
         foundry_drc = report.external_signoff.get("Foundry DRC (Magic / Calibre)", "NOT RUN")
@@ -403,12 +488,12 @@ def render_layout(
         title_color = "#4ade80" if report.verification_level != "FAIL" else "#f87171"
         fig.suptitle(full_title, color=title_color, fontsize=title_fs, fontweight="bold", y=0.985)
     else:
-        fig.suptitle(title_str, color="#f8fafc", fontsize=10.5, fontweight="bold", y=0.97)
+        fig.suptitle(title_str, color="#f8fafc", fontsize=10.0, fontweight="bold", y=0.97)
 
-    # Clean side legend using actual PDK layer names (e.g. AA/GT/M1..M6 for smic18mmrf, never leaking SKY130 LI1!)
+    # Clean side legend using actual PDK layer names (e.g. AA/GT/SN/SP/M1..M6 for smic18mmrf, never leaking SKY130 LI1!)
     legend_handles = []
     seen_labels = set()
-    for lyr in ("DNW", "NW", "DIFF", "TAP", "POLY", "RESID", "LI1", "M1", "M2", "M3", "MIM", "M4", "M5", "M6"):
+    for lyr in ("DNW", "NW", "NSDM", "PSDM", "DIFF", "TAP", "POLY", "RESID", "LI1", "M1", "M2", "M3", "MIM", "M4", "M5", "M6"):
         if lyr in layers_present:
             fc, ec, alpha, _ = LAYER_STYLES[lyr]
             vname = str(pdk.layers.get(lyr, {}).get("virtuoso_name", lyr))
@@ -421,6 +506,10 @@ def render_layout(
     legend_handles.append(Patch(facecolor="#f8fafc", edgecolor="#0f172a", label="Via Cuts"))
     if overlay_diagnostics and cell.symmetry_axis_x is not None:
         legend_handles.append(Patch(facecolor="none", edgecolor="#f1f5f9", linestyle="--", label="Symmetry Axis"))
+    for hn in hl_list:
+        ly_str = "/".join(sorted(hl_net_lyrs.get(hn) or []))
+        lbl_h = f"HL {hn} ({hl_net_len[hn]:.1f}µm {ly_str})"
+        legend_handles.append(Patch(facecolor=hl_colors[hn], edgecolor="#ffffff", alpha=0.92, label=lbl_h))
 
     leg = ax.legend(
         handles=legend_handles,
@@ -431,7 +520,7 @@ def render_layout(
         edgecolor="#334155",
         fontsize=8,
         labelcolor="#e2e8f0",
-        title="Layer Stack",
+        title="Layer Stack" if not hl_list else "Stack & Highlights",
         title_fontsize=8.5,
     )
     leg.get_title().set_color("#94a3b8")
@@ -440,3 +529,34 @@ def render_layout(
     fig.savefig(out, dpi=dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
     return out
+
+
+def render_inspection_suite(
+    cell: LayoutCell,
+    pdk: PDKProfile,
+    out_dir: str | Path,
+    report: Optional[SignoffReport] = None,
+    highlight_nets: Optional[Sequence[str]] = None,
+    dpi: int = 160,
+) -> Dict[str, Path]:
+    """Generate the 4 standardized analog layout review views (+ optional critical-net highlight view)."""
+    od = Path(out_dir)
+    od.mkdir(parents=True, exist_ok=True)
+    outputs: Dict[str, Path] = {}
+    specs = [
+        ("full", "01_full.png", True, None),
+        ("front_end", "02_front_end.png", False, None),
+        ("routing", "03_routing.png", True, None),
+        ("power_iso", "04_power_iso.png", True, None),
+    ]
+    for vm, fname, ov, hl in specs:
+        outputs[vm] = render_layout(
+            cell, pdk, od / fname,
+            report=report, overlay_diagnostics=ov, dpi=dpi, view_mode=vm, highlight_nets=hl,
+        )
+    if highlight_nets:
+        outputs["highlight"] = render_layout(
+            cell, pdk, od / "05_highlight_critical.png",
+            report=report, overlay_diagnostics=False, dpi=dpi, view_mode="routing", highlight_nets=highlight_nets,
+        )
+    return outputs

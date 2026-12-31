@@ -106,8 +106,11 @@ def _device_to_pcell_meta(dev: DeviceInstance, pdk: PDKProfile) -> Tuple[str, st
             param_triples.append(_format_pcell_param(cdf_name, val, ptype))
     for extra_k, extra_spec in dspec.get("extra_pcell_params", {}).items():
         val_ex = extra_spec["value"]
-        if extra_k == "connectGates" and str(dev.params.get("gate_side", "")).lower() == "bottom":
-            val_ex = "Bottom"
+        if extra_k == "connectGates":
+            if bool(dev.params.get("double_sided_gate", False)):
+                val_ex = "Both"
+            elif str(dev.params.get("gate_side", "")).lower() == "bottom":
+                val_ex = "Bottom"
         param_triples.append(_format_pcell_param(extra_k, val_ex, extra_spec.get("type", "string")))
 
     plist_expr = f"list({' '.join(param_triples)})" if param_triples else "nil"

@@ -115,7 +115,7 @@ def mos_unit_footprint(
     gate_bar_h = max(0.38, pdk.min_width("POLY") + 0.24)
     total_w = pdk.snap_up(diff_w + 2.0 * imp_enc)
     if str(dspec.get("mos_sd_style", "internal")) == "external_both":
-        total_h = pdk.snap_up(fw_um + 1.46)
+        total_h = pdk.snap_up(fw_um + (2.06 if double_sided_gate else 1.46))
     elif double_sided_gate:
         total_h = pdk.snap_up(fw_um + 2.0 * poly_ext + 2.0 * gate_bar_h + 0.16)
     else:
@@ -173,10 +173,18 @@ def add_mos_unit(
     diff_w = pdk.snap(nf * l_um + (nf + 1) * sd)
     diff_x0 = pdk.snap(x0 + imp_enc)
     diff_x1 = pdk.snap(diff_x0 + diff_w)
-    ext_both = (str(dspec.get("mos_sd_style", "internal")) == "external_both") and (not double_sided_gate)
+    ext_both = (str(dspec.get("mos_sd_style", "internal")) == "external_both")
     bot_gate_bar_y0 = None
     bot_gate_bar_y1 = None
-    if ext_both and gate_side == "top":
+    if ext_both and double_sided_gate:
+        bot_gate_bar_y0 = pdk.snap(y0)
+        bot_gate_bar_y1 = pdk.snap(y0 + 0.42)
+        diff_y0 = pdk.snap(y0 + 1.03)
+        diff_y1 = pdk.snap(diff_y0 + fw_um)
+        gate_bar_y0 = pdk.snap(diff_y1 + 0.61)
+        gate_bar_y1 = pdk.snap(diff_y1 + 1.03)
+        total_y1 = pdk.snap(diff_y1 + 1.03)
+    elif ext_both and gate_side == "top":
         diff_y0 = pdk.snap(y0 + 0.43)
         diff_y1 = pdk.snap(diff_y0 + fw_um)
         gate_bar_y0 = pdk.snap(diff_y1 + 0.61)
@@ -350,7 +358,7 @@ def add_mos_unit(
             cell.add_rect("M1", db.x0, d_bus_y0, db.x1, pdk.snap(diff_y0 + 0.04), net=net_d, role="device")
         cell.add_rect("M1", d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1, net=net_d, role="device")
         # Expose router-safe terminal tap boxes squarely on real PCell M1 pin shapes, well-clear of Gate bar!
-        if gate_side == "top":
+        if gate_side == "top" or double_sided_gate:
             s_term = BBox(s_boxes[0].x0, pdk.snap(diff_y0 + 0.25), s_boxes[0].x1, pdk.snap(min(diff_y0 + 0.85, diff_y1 - 0.25)))
             d_term = BBox(d_boxes[0].x0, pdk.snap(diff_y0 + 0.35), d_boxes[-1].x1, pdk.snap(diff_y1 - 0.35))
         else:
@@ -1868,9 +1876,17 @@ def place_abutted_mos_strip(
 
     # Vertical geometry (matches add_mos_unit exact convention)
     y0 = pdk.snap(y0)
-    ext_both = (str(dspec.get("mos_sd_style", "internal")) == "external_both") and (not double_sided_gate)
+    ext_both = (str(dspec.get("mos_sd_style", "internal")) == "external_both")
     bot_gate_bar_y0 = bot_gate_bar_y1 = None
-    if ext_both and gate_side == "top":
+    if ext_both and double_sided_gate:
+        bot_gate_bar_y0 = pdk.snap(y0)
+        bot_gate_bar_y1 = pdk.snap(y0 + 0.42)
+        diff_y0 = pdk.snap(y0 + 1.03)
+        diff_y1 = pdk.snap(diff_y0 + fw_um)
+        gate_bar_y0 = pdk.snap(diff_y1 + 0.61)
+        gate_bar_y1 = pdk.snap(diff_y1 + 1.03)
+        total_y1 = pdk.snap(diff_y1 + 1.03)
+    elif ext_both and gate_side == "top":
         diff_y0 = pdk.snap(y0 + 0.43)
         diff_y1 = pdk.snap(diff_y0 + fw_um)
         gate_bar_y0 = pdk.snap(diff_y1 + 0.61)
@@ -2073,7 +2089,7 @@ def place_abutted_mos_strip(
             for db in d_boxes:
                 cell.add_rect("M1", db.x0, d_bus_y0, db.x1, pdk.snap(diff_y0 + 0.04), net=net_d, role="device")
             cell.add_rect("M1", d_boxes[0].x0, d_bus_y0, d_boxes[-1].x1, d_bus_y1, net=net_d, role="device")
-            if gate_side == "top":
+            if gate_side == "top" or double_sided_gate:
                 s_term = BBox(s_boxes[0].x0, pdk.snap(diff_y0 + 0.25), s_boxes[0].x1, pdk.snap(min(diff_y0 + 0.85, diff_y1 - 0.25)))
                 d_term = BBox(d_boxes[0].x0, pdk.snap(diff_y0 + 0.35), d_boxes[-1].x1, pdk.snap(diff_y1 - 0.35))
             else:
@@ -2175,4 +2191,178 @@ def place_abutted_mos_strip(
         "shared_contacted_junctions": shared_contacted_count,
         "shared_cascode_junctions": shared_cascode_count,
         "abut_between": abut_between,
+    }
+
+
+def merge_contiguous_implants(
+    cell: LayoutCell,
+    pdk: PDKProfile,
+    max_gap_um: float = 3.80,
+) -> Dict[str, Any]:
+    """Merge fragmented same-type NSDM (SN) / PSDM (SP) implants across compatible MOS arrays.
+
+    Strictly separates SN/SP legality from AA diffusion sharing and N-Well merging:
+      - Only merges MOS devices of identical polarity (nmos->NSDM, pmos->PSDM), bulk net, and model family.
+      - Independently verifies ZERO overlap with opposite-type implants (PSDM vs NSDM), opposite-type
+        active/tap diffusion, resistors (RESID), BJTs, or foreign N-Wells (for NSDM).
+      - Automatically falls back from multi-block -> per-block -> per-row clusters whenever a tap
+        band or opposite-type feature separates blocks.
+      - Emits clean enclosing rectangles with `role="implant_merge"` (emitted in native PCell mode too,
+        unifying individual PCell SN/SP masks into a continuous implant sheet without modifying PCells).
+    """
+    mos_devs = [
+        d for d in cell.devices
+        if d.kind.replace("dummy_", "") in ("nmos", "pmos")
+    ]
+    if not mos_devs:
+        return {"clusters_merged": 0, "devices_covered": 0, "nsdm_merged": 0, "psdm_merged": 0, "rejected_clusters": 0}
+
+    def _dev_imp_box(d: DeviceInstance) -> BBox:
+        base_k = d.kind.replace("dummy_", "")
+        dspec = pdk.devices.get(base_k, {})
+        imp_enc = float(dspec.get("imp_enc_um", 0.18))
+        is_ext = str(dspec.get("mos_sd_style", "internal")) == "external_both"
+        if is_ext:
+            orig = d.params.get("pcell_origin_xy")
+            fw = float(d.params.get("fw_um", max(0.42, (d.y1 - d.y0) - 1.46)))
+            l_u = float(d.params.get("l_um", 0.50))
+            nf_u = max(1, int(round(float(d.params.get("nf", 2)))))
+            sd_w = float(dspec.get("sd_width_um", 0.54))
+            gside = str(d.params.get("gate_side", "top")).lower()
+            dsg = bool(d.params.get("double_sided_gate", False))
+            if isinstance(orig, (list, tuple)) and len(orig) == 2:
+                gx0, dy0 = float(orig[0]), float(orig[1])
+                aa_x0 = gx0 - sd_w
+                aa_x1 = gx0 + (nf_u - 1) * (l_u + sd_w) + l_u + sd_w
+                # Match calibrated SMIC18 PCell SN/SP extents: AA + imp_enc in X, [-0.35..fw+0.975] / [-0.975..fw+0.35] in Y
+                y_lo = dy0 - (0.975 if (gside == "bottom" or dsg) else 0.350)
+                y_hi = dy0 + fw + (0.975 if (gside == "top" or dsg) else 0.350)
+                return BBox(pdk.snap(aa_x0 - imp_enc), pdk.snap(y_lo), pdk.snap(aa_x1 + imp_enc), pdk.snap(y_hi))
+        # Flat/internal style: union of actual DIFF/imp_enc clipped inside device bounds
+        return BBox(pdk.snap(d.x0), pdk.snap(d.y0), pdk.snap(d.x1), pdk.snap(d.y1))
+
+    # Pre-index opposite-polarity obstacles for fast independent SN/SP legality validation
+    opp_imp_rects: Dict[str, List[BBox]] = {
+        "NSDM": [r.bbox for r in cell.rects if r.layer == "PSDM"],
+        "PSDM": [r.bbox for r in cell.rects if r.layer == "NSDM"],
+    }
+    nw_rects = [r.bbox for r in cell.rects if r.layer == "NW"]
+    res_bjt_bbs = [
+        d.bbox for d in cell.devices
+        if d.kind.replace("dummy_", "") in ("resistor", "bjt", "high_r_resistor")
+    ]
+    tap_by_imp: Dict[str, List[BBox]] = {"NSDM": [], "PSDM": []}
+    for r in cell.rects:
+        if r.layer == "TAP":
+            # A TAP rect covered by PSDM is a P-Tap (hostile to NSDM); covered by NSDM is an N-Tap (hostile to PSDM)
+            if any(pb.intersects(r.bbox, tol=0.01) for pb in opp_imp_rects["NSDM"]):
+                tap_by_imp["NSDM"].append(r.bbox)
+            if any(nb.intersects(r.bbox, tol=0.01) for nb in opp_imp_rects["PSDM"]):
+                tap_by_imp["PSDM"].append(r.bbox)
+
+    def _is_legal_merge(imp_lyr: str, cand_bb: BBox, cluster_devs: Sequence[DeviceInstance]) -> bool:
+        # 1. Must NOT overlap any opposite-polarity implant (SN vs SP overlap is illegal!)
+        if any(ob.intersects(cand_bb, tol=0.01) for ob in opp_imp_rects[imp_lyr]):
+            return False
+        # 2. Must maintain >= 0.28um clearance from opposite-polarity active/tap diffusion
+        opp_kind = "pmos" if imp_lyr == "NSDM" else "nmos"
+        for d_o in mos_devs:
+            if d_o.kind.replace("dummy_", "") == opp_kind and d_o.bbox.expand(0.30).intersects(cand_bb):
+                return False
+        if any(tb.expand(0.30).intersects(cand_bb) for tb in tap_by_imp[imp_lyr]):
+            return False
+        # 3. Must NOT touch resistors/BJTs
+        if any(rb.expand(0.35).intersects(cand_bb) for rb in res_bjt_bbs):
+            return False
+        # 4. NSDM must NOT intrude into any N-Well (PMOS well domain!)
+        if imp_lyr == "NSDM" and any(wb.expand(0.20).intersects(cand_bb) for wb in nw_rects):
+            return False
+        # 5. Must NOT enclose MOS devices with a different bulk net
+        blk_bulk = cluster_devs[0].nets.get("B", "")
+        c_names = {d.name for d in cluster_devs}
+        for d_o in mos_devs:
+            if d_o.name not in c_names and d_o.bbox.intersects(cand_bb):
+                if d_o.kind.replace("dummy_", "") != cluster_devs[0].kind.replace("dummy_", "") or d_o.nets.get("B", "") != blk_bulk:
+                    return False
+        return True
+
+    # Group devices by (imp_layer, bulk_net, model_family)
+    by_compat: Dict[Tuple[str, str, str], List[DeviceInstance]] = {}
+    for d in mos_devs:
+        base_k = d.kind.replace("dummy_", "")
+        imp_lyr = "NSDM" if base_k == "nmos" else "PSDM"
+        bulk_n = str(d.nets.get("B", "VSS" if base_k == "nmos" else "VDD"))
+        mod_fam = str(d.params.get("model") or base_k).lower()
+        by_compat.setdefault((imp_lyr, bulk_n, mod_fam), []).append(d)
+
+    merged_count = 0
+    dev_covered = 0
+    nsdm_cnt = 0
+    psdm_cnt = 0
+    rejected = 0
+    emitted_boxes: List[Dict[str, Any]] = []
+
+    def _emit_cluster(imp_lyr: str, bulk_n: str, grp_devs: List[DeviceInstance]) -> bool:
+        nonlocal merged_count, dev_covered, nsdm_cnt, psdm_cnt
+        if len(grp_devs) < 2:
+            return False
+        ibs = [_dev_imp_box(d) for d in grp_devs]
+        mb = BBox(
+            pdk.snap(min(b.x0 for b in ibs)),
+            pdk.snap(min(b.y0 for b in ibs)),
+            pdk.snap(max(b.x1 for b in ibs)),
+            pdk.snap(max(b.y1 for b in ibs)),
+        )
+        if not _is_legal_merge(imp_lyr, mb, grp_devs):
+            return False
+        cell.add_rect(imp_lyr, mb.x0, mb.y0, mb.x1, mb.y1, net=bulk_n, role="implant_merge")
+        merged_count += 1
+        dev_covered += len(grp_devs)
+        if imp_lyr == "NSDM":
+            nsdm_cnt += 1
+        else:
+            psdm_cnt += 1
+        emitted_boxes.append({"layer": imp_lyr, "net": bulk_n, "devices": len(grp_devs), "bbox": mb.to_list()})
+        return True
+
+    for (imp_lyr, bulk_n, _), devs in sorted(by_compat.items()):
+        # First try per-block contiguous clustering (respects functional array boundaries cleanly),
+        # merging ALL rows inside each matched block (e.g. 2x4 DIFF_1 -> 1 solid SN sheet!),
+        # falling back to per-row clusters if an inter-row tap prevents cross-row merging.
+        import re
+        by_blk: Dict[str, List[DeviceInstance]] = {}
+        for d in devs:
+            base_grp = re.sub(r"_r\d+$", "", d.group or d.name)
+            by_blk.setdefault(base_grp, []).append(d)
+        for blk_k, b_devs in sorted(by_blk.items()):
+            if len(b_devs) < 2:
+                continue
+            ibs = [_dev_imp_box(d) for d in b_devs]
+            # Verify vertical/horizontal span gaps are within max_gap_um
+            rows_y: Dict[int, List[DeviceInstance]] = {}
+            for d in b_devs:
+                rows_y.setdefault(int(round(d.cy * 2.0)), []).append(d)
+            row_keys = sorted(rows_y.keys())
+            max_row_gap = 0.0
+            for ra, rb in zip(row_keys, row_keys[1:]):
+                ya1 = max(_dev_imp_box(d).y1 for d in rows_y[ra])
+                yb0 = min(_dev_imp_box(d).y0 for d in rows_y[rb])
+                max_row_gap = max(max_row_gap, yb0 - ya1)
+            if max_row_gap <= max_gap_um and _emit_cluster(imp_lyr, bulk_n, b_devs):
+                continue
+            # Fallback: merge each individual row inside the block
+            any_row_ok = False
+            for rk in row_keys:
+                if _emit_cluster(imp_lyr, bulk_n, rows_y[rk]):
+                    any_row_ok = True
+            if not any_row_ok:
+                rejected += 1
+
+    return {
+        "clusters_merged": merged_count,
+        "devices_covered": dev_covered,
+        "nsdm_merged": nsdm_cnt,
+        "psdm_merged": psdm_cnt,
+        "rejected_clusters": rejected,
+        "merged_boxes": emitted_boxes,
     }

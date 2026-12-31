@@ -66,6 +66,263 @@ def _parse_spice_cap_fF(token: str) -> Decimal:
     return res
 
 
+def _unescape_spectre_token(tok: str) -> str:
+    """Unescape Spectre/Calibre backslash-escaped identifier characters (e.g. `\\%`, `\\@`, `\\/`, `\\<`)."""
+    return re.sub(r"\\(.)", r"\1", tok.strip())
+
+
+def _join_netlist_continuations(text: str) -> str:
+    """Join both Spectre backslash continuations (`\\` + newline) and SPICE `+` continuations."""
+    joined = re.sub(r"\\[ \t]*\r?\n", " ", text)
+    joined = re.sub(r"\r?\n[ \t]*\+", " ", joined)
+    return joined
+
+
+def _split_unescaped_ws(s: str) -> List[str]:
+    """Split on unescaped whitespace while preserving escaped characters inside tokens."""
+    toks: List[str] = []
+    cur: List[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            cur.append(ch)
+            cur.append(s[i + 1])
+            i += 2
+            continue
+        if ch.isspace():
+            if cur:
+                toks.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if cur:
+        toks.append("".join(cur))
+    return toks
+
+
+def _extract_paren_group(s: str) -> Optional[Tuple[str, str, str]]:
+    """Split `prefix ( inner ) suffix` respecting backslash-escaped parentheses."""
+    start = -1
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if s[i] == "(":
+            start = i
+            break
+        i += 1
+    if start < 0:
+        return None
+    end = -1
+    i = start + 1
+    while i < n:
+        if s[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if s[i] == ")":
+            end = i
+            break
+        i += 1
+    if end < 0:
+        return None
+    return s[:start].strip(), s[start + 1 : end].strip(), s[end + 1 :].strip()
+
+
+def parse_calibre_pxi_capacitance(
+    pxi_path: str | Path,
+    pex_path: Optional[str | Path] = None,
+    extra_reference_nets: Sequence[str] = ("0", "gnd", "gnd!"),
+) -> Dict[str, Any]:
+    """Parse a Calibre xRC `.pxi` (and optional `.pex`) file using exact `x_PM_` subcircuit port membership.
+
+    Strict trustworthiness rules (ZERO string-prefix guessing!):
+    - Joins Spectre `\\` and SPICE `+` line continuations and unescapes backslash-escaped identifiers.
+    - Builds `node -> logical_net` strictly from actual `x_PM_*` parasitic interconnect subcircuit port lists
+      (capturing direct device terminal nodes like `N_VINN_XM2_G`, `N_VOUT_XM2_S`, `N_VOUT_XM2@3_S`, etc.).
+    - Shared substrate/reference terminals (appearing in multiple `x_PM_` lists AND declared as a top-level
+      `x_PM_` net or global ground) map cleanly to themselves; any other node appearing in >1 distinct `x_PM_`
+      net raises `ValueError`.
+    - Any capacitor referencing an unmapped node or invalid/negative capacitance raises `ValueError`.
+    """
+    p = Path(pxi_path)
+    raw = p.read_bytes()
+    pxi_sha = _sha256_bytes(raw)
+    text = raw.decode("utf-8-sig", errors="strict")
+    joined = _join_netlist_continuations(text)
+
+    pm_entries: List[Tuple[str, List[str]]] = []
+    pm_nets: Set[str] = set()
+    ref_set: Set[str] = {str(r) for r in extra_reference_nets}
+
+    for raw_line in joined.splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith("//") or s.startswith("*"):
+            continue
+        if not re.match(r"^x_pm_", s, re.IGNORECASE):
+            continue
+        grp = _extract_paren_group(s)
+        if grp is not None:
+            inst_raw, ports_raw, master_raw = grp
+            inst_u = _unescape_spectre_token(inst_raw)
+            master_u = _unescape_spectre_token(master_raw.split()[0]) if master_raw else ""
+            if "%" in inst_u:
+                net_name = inst_u.split("%", 1)[1]
+            elif "%" in master_u:
+                net_name = master_u.split("%", 1)[1]
+            else:
+                raise ValueError(f"{p}: x_PM instance missing '%' logical net delimiter: {s[:120]}")
+            ports = [_unescape_spectre_token(t) for t in _split_unescaped_ws(ports_raw) if t]
+        else:
+            # SPICE-syntax X_PM_... n1 n2 ... PM_cell%net
+            toks = _split_unescaped_ws(s)
+            if len(toks) < 3:
+                raise ValueError(f"{p}: malformed x_PM instance line: {s[:120]}")
+            inst_u = _unescape_spectre_token(toks[0])
+            master_u = _unescape_spectre_token(toks[-1])
+            if "%" in inst_u:
+                net_name = inst_u.split("%", 1)[1]
+            elif "%" in master_u:
+                net_name = master_u.split("%", 1)[1]
+            else:
+                raise ValueError(f"{p}: SPICE x_PM instance missing '%' logical net delimiter: {s[:120]}")
+            ports = [_unescape_spectre_token(t) for t in toks[1:-1]]
+        if not net_name:
+            raise ValueError(f"{p}: empty logical net name in x_PM line: {s[:120]}")
+        pm_entries.append((net_name, ports))
+        pm_nets.add(net_name)
+
+    if not pm_entries:
+        raise ValueError(f"{p}: no x_PM_ parasitic interconnect instances found for node-to-net mapping")
+
+    node_to_nets: Dict[str, Set[str]] = defaultdict(set)
+    for net_name, ports in pm_entries:
+        for nd in ports:
+            node_to_nets[nd].add(net_name)
+
+    node_map: Dict[str, str] = {r: r for r in ref_set}
+    for nd, nset in node_to_nets.items():
+        if len(nset) == 1:
+            node_map[nd] = next(iter(nset))
+        elif nd in pm_nets or nd in ref_set:
+            # Shared substrate/ground reference pin carried into every x_PM_<net> subcircuit
+            node_map[nd] = nd
+        else:
+            raise ValueError(
+                f"{p}: conflicting x_PM_ net membership for node {nd!r}: {sorted(nset)}"
+            )
+    for net_name in pm_nets:
+        node_map.setdefault(net_name, net_name)
+
+    coupling_caps: Dict[Tuple[str, str], Decimal] = {}
+    cap_counts: Dict[Tuple[str, str], int] = defaultdict(int)
+    intra_net_skipped = 0
+    total_cap_elements = 0
+
+    for raw_line in joined.splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith("//") or s.startswith("*"):
+            continue
+        # Spectre capacitor statement: `cc_1 ( nodeA nodeB ) capacitor c=1.23f`
+        if re.search(r"\bcapacitor\b", s):
+            grp = _extract_paren_group(s)
+            if grp is None:
+                raise ValueError(f"{p}: malformed Spectre capacitor statement: {s[:120]}")
+            _, nodes_raw, tail = grp
+            ntoks = [_unescape_spectre_token(t) for t in _split_unescaped_ws(nodes_raw)]
+            if len(ntoks) != 2:
+                raise ValueError(f"{p}: expected 2 nodes in capacitor statement, got {ntoks}: {s[:120]}")
+            mc = re.search(r"\bc\s*=\s*(\S+)", tail, re.IGNORECASE)
+            if not mc:
+                raise ValueError(f"{p}: missing 'c=' capacitance value: {s[:120]}")
+            a_nd, b_nd = ntoks[0], ntoks[1]
+            val = _parse_spice_cap_fF(mc.group(1))
+        elif re.match(r"^c\S*\s+", s, re.IGNORECASE) and not re.match(r"^c\S*\s*\(", s, re.IGNORECASE):
+            # SPICE capacitor statement inside .pxi: `c_1 nodeA nodeB 1.23f`
+            clean = s.split("$")[0].strip()
+            toks = _split_unescaped_ws(clean)
+            if len(toks) < 4:
+                continue
+            a_nd = _unescape_spectre_token(toks[1])
+            b_nd = _unescape_spectre_token(toks[2])
+            val = _parse_spice_cap_fF(toks[3])
+        else:
+            continue
+
+        if a_nd not in node_map:
+            raise ValueError(
+                f"{p}: unmapped capacitor node {a_nd!r} not present in any x_PM_ subcircuit (refusing prefix guessing!)"
+            )
+        if b_nd not in node_map:
+            raise ValueError(
+                f"{p}: unmapped capacitor node {b_nd!r} not present in any x_PM_ subcircuit (refusing prefix guessing!)"
+            )
+        na, nb = node_map[a_nd], node_map[b_nd]
+        total_cap_elements += 1
+        if na == nb:
+            intra_net_skipped += 1
+            continue
+        ek = _canon_edge(na, nb)
+        coupling_caps[ek] = coupling_caps.get(ek, _ZERO) + val
+        cap_counts[ek] += 1
+
+    if not coupling_caps and total_cap_elements == 0:
+        raise ValueError(f"{p}: no capacitor elements found in Calibre .pxi file")
+
+    self_to_sub: Dict[str, Decimal] = {}
+    pex_sha: Optional[str] = None
+    if pex_path is not None:
+        pp = Path(pex_path)
+        praw = pp.read_bytes()
+        pex_sha = _sha256_bytes(praw)
+        pjoined = _join_netlist_continuations(praw.decode("utf-8-sig", errors="strict"))
+        cur_net: Optional[str] = None
+        for raw_line in pjoined.splitlines():
+            s = raw_line.strip()
+            if not s or s.startswith("//") or s.startswith("*"):
+                continue
+            if re.match(r"^(?:\.subckt|subckt)\s+", s, re.IGNORECASE):
+                toks = _split_unescaped_ws(s)
+                if len(toks) >= 2:
+                    sname = _unescape_spectre_token(toks[1])
+                    cur_net = sname.split("%", 1)[1] if "%" in sname else None
+            elif re.match(r"^(?:\.ends|ends)\b", s, re.IGNORECASE):
+                cur_net = None
+            elif cur_net is not None:
+                if re.search(r"\bcapacitor\b", s):
+                    mc = re.search(r"\bc\s*=\s*(\S+)", s, re.IGNORECASE)
+                    if mc:
+                        self_to_sub[cur_net] = self_to_sub.get(cur_net, _ZERO) + _parse_spice_cap_fF(mc.group(1))
+                elif re.match(r"^c\S*\s+", s, re.IGNORECASE) and not re.match(r"^c\S*\s*\(", s, re.IGNORECASE):
+                    toks = _split_unescaped_ws(s.split("$")[0].strip())
+                    if len(toks) >= 4:
+                        self_to_sub[cur_net] = self_to_sub.get(cur_net, _ZERO) + _parse_spice_cap_fF(toks[3])
+
+    net_coupling_sum: Dict[str, Decimal] = defaultdict(lambda: _ZERO)
+    for (na, nb), v in coupling_caps.items():
+        net_coupling_sum[na] += v
+        net_coupling_sum[nb] += v
+    all_nets = sorted(pm_nets | set(net_coupling_sum.keys()) | set(self_to_sub.keys()))
+    total_net_c = {n: self_to_sub.get(n, _ZERO) + net_coupling_sum.get(n, _ZERO) for n in all_nets}
+
+    return {
+        "pxi_sha256": pxi_sha,
+        "pex_sha256": pex_sha,
+        "nets": all_nets,
+        "node_count": len(node_map),
+        "total_cap_elements": total_cap_elements,
+        "intra_net_skipped": intra_net_skipped,
+        "coupling_caps_fF": coupling_caps,
+        "coupling_counts": dict(cap_counts),
+        "self_to_sub_fF": self_to_sub,
+        "total_net_c_fF": total_net_c,
+    }
+
+
 def load_cap_matrix(
     path: str | Path,
     top_subckt: Optional[str] = None,
@@ -114,6 +371,10 @@ def load_cap_matrix(
             if ek in caps:
                 raise ValueError(f"{p}:{idx}: duplicate edge {ek}")
             caps[ek] = val
+    elif re.search(r"(?im)^\s*x_pm_", text):
+        # Calibre xRC `.pxi` parasitic interconnect file: map every internal/terminal node via exact `x_PM_` ports!
+        parsed = parse_calibre_pxi_capacitance(p)
+        caps = dict(parsed["coupling_caps_fF"])
     else:
         # SPICE / Calibre xRC capacitor list with strict .SUBCKT scope & hierarchy guard
         joined = re.sub(r"\r?\n\s*\+", " ", text)

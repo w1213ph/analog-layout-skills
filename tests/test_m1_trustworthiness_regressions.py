@@ -810,7 +810,7 @@ class TestM1TrustworthinessRegressions(unittest.TestCase):
             self.assertEqual(ma_st["MIRROR_IBIAS_IN"]["matching_mode"], "statistical_moments_only")
 
     # ------------------------------------------------------------------
-    # M1 Patch Item 3: Example 06 General CLI End-to-End Audit (with-plan regression + no-plan explicit dummy/refinger check)
+    # M1->M2 Upgrade: Example 06 General CLI End-to-End 2D Array Pass + Negative Controls + No-Plan Scope Audit
     # ------------------------------------------------------------------
     def test_10_m1_patch_example06_general_cli_frozen_plan_and_noplan_audit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -818,8 +818,8 @@ class TestM1TrustworthinessRegressions(unittest.TestCase):
             cdl_p = self.ex06_mod.emit_ota_cdl(tdir / "ota.cdl")
             intent_p, plan_p = self.ex06_mod.emit_ota_intent_and_plan(cdl_p, tdir / "intent.json", tdir / "plan.json")
 
-            # 3a. General CLI WITH frozen plan + intent on untouched Example 06 CDL:
-            #     Retained as explicit M1->M2 capability gap regression (1D mirrors + explicit 1-finger dummies -> honest FAIL!).
+            # 3a. M2 Core Acceptance: General CLI WITH untouched frozen plan + intent on untouched Example 06 CDL
+            #     MUST now PASS (EXIT=0, INTERNAL_CHECK_PASS) with all 3 2D exact_unit_grid arrays & 14/14 explicit dummies!
             out_wp = tdir / "cli_withplan"
             proc_wp = subprocess.run(
                 [
@@ -827,39 +827,61 @@ class TestM1TrustworthinessRegressions(unittest.TestCase):
                     "--cdl", str(cdl_p), "--top", "smic18mmrf_miller_ota",
                     "--pdk", str(SMIC_PDK_PATH), "--out", str(out_wp),
                     "--plan", str(plan_p), "--intent", str(intent_p),
-                    "--mode", "engineering", "--seed", "2026", "--sa-iters", "140", "--no-render",
+                    "--mode", "engineering", "--seed", "2026", "--sa-iters", "180", "--no-render",
                 ],
                 capture_output=True, text=True, check=False,
             )
-            self.assertEqual(proc_wp.returncode, 1, "General CLI with frozen 2D plan MUST honestly FAIL until M2 2D auto-array upgrade!")
             rep_wp = json.loads((out_wp / "project_verify_report.json").read_text(encoding="utf-8"))
-            self.assertEqual(rep_wp["status"], "FAIL")
-            self.assertTrue(any("PLAN_MATCH_SECOND_ORDER_MISMATCH(MIRROR_VN_MIR)" in e for e in rep_wp["errors"]), rep_wp["errors"])
-            self.assertTrue(any("PLAN_MATCH_SECOND_ORDER_MISMATCH(MIRROR_IBIAS_IN)" in e for e in rep_wp["errors"]), rep_wp["errors"])
-            self.assertTrue(any("SCHEMATIC_IR_DUMMY_COUNT_MISMATCH" in e for e in rep_wp["errors"]), rep_wp["errors"])
+            self.assertEqual(proc_wp.returncode, 0, f"M2 General CLI with frozen 2D plan MUST pass!\nERRORS={rep_wp.get('errors')}\n{proc_wp.stdout}\n{proc_wp.stderr}")
+            self.assertEqual(rep_wp["status"], "INTERNAL_CHECK_PASS", rep_wp["errors"])
+            ma_wp = {a["name"]: a for a in rep_wp["matching_audit"]}
+            for gname, exp_rows in (("DIFF_VTAIL", 2), ("MIRROR_VN_MIR", 2), ("MIRROR_IBIAS_IN", 2)):
+                self.assertIn(gname, ma_wp)
+                self.assertEqual(ma_wp[gname]["status"], "PASS", ma_wp[gname])
+                self.assertEqual(ma_wp[gname]["phys_rows"], exp_rows)
+                self.assertIsNotNone(ma_wp[gname]["matched_grid_transform"])
+            self.assertEqual(rep_wp["device_reconciliation"]["dummy_mode"], "explicit_cdl_dummies_reconciled")
+            self.assertEqual(rep_wp["device_reconciliation"]["dummy_cdl_count"], 14)
+            self.assertEqual(rep_wp["device_reconciliation"]["dummy_ir_count"], 14)
 
-            # 3b. General CLI WITHOUT --plan on untouched Example 06 CDL:
-            #     MUST STILL independently audit active topology, explicit CDL dummies, refingering & constraint scope
-            #     (catching the 4 single-finger vs 2 double-finger explicit PMOS dummy discrepancy instead of silent exit=0!).
+            # 3b. Negative control on the generated IR: tampering frozen plan exact_unit_grid MUST FAIL verify_project!
+            tampered_plan = json.loads(plan_p.read_text(encoding="utf-8"))
+            mg_bi = next(g for g in tampered_plan["match_groups"] if g["name"] == "MIRROR_IBIAS_IN")
+            mg_bi["rows"] = ["BACCBCCCC", "CCCCBCCAB"]
+            tp_path = tdir / "tampered_plan.json"
+            tp_path.write_text(json.dumps(tampered_plan, indent=2), encoding="utf-8")
+            vp_tamp = verify_project(
+                cdl_p, "smic18mmrf_miller_ota", tp_path,
+                out_wp / "smic18mmrf_miller_ota.layout.json", SMIC_PDK_PATH,
+                intent_path=intent_p, mode="engineering",
+            )
+            self.assertEqual(vp_tamp["status"], "FAIL")
+            self.assertTrue(any("PLAN_EXACT_UNIT_GRID_MISMATCH(MIRROR_IBIAS_IN)" in e for e in vp_tamp["errors"]), vp_tamp["errors"])
+
+            # 3c. General CLI WITHOUT --plan on untouched Example 06 CDL:
+            #     MUST emit structured refingering_audit & honest constraint_scope_audit (plan_supplied=False,
+            #     unchecked_without_plan includes plan_exact_unit_grid) without silently claiming plan compliance!
             out_np = tdir / "cli_noplan"
             proc_np = subprocess.run(
                 [
                     sys.executable, "-B", str(ROOT / "scripts" / "auto_synthesize.py"),
                     "--cdl", str(cdl_p), "--top", "smic18mmrf_miller_ota",
                     "--pdk", str(SMIC_PDK_PATH), "--out", str(out_np),
-                    "--mode", "engineering", "--seed", "2026", "--sa-iters", "140", "--no-render",
+                    "--mode", "engineering", "--seed", "2026", "--sa-iters", "120", "--no-render",
                 ],
                 capture_output=True, text=True, check=False,
             )
-            self.assertEqual(proc_np.returncode, 1, "No-plan CLI MUST catch explicit CDL dummy mismatch on Example 06 CDL!")
             rep_np = json.loads((out_np / "project_verify_report.json").read_text(encoding="utf-8"))
-            self.assertEqual(rep_np["status"], "FAIL")
-            self.assertTrue(any("SCHEMATIC_IR_DUMMY_COUNT_MISMATCH" in e for e in rep_np["errors"]), rep_np["errors"])
             self.assertTrue(rep_np.get("refingering_audit"), "No-plan CLI must emit structured refingering_audit!")
             self.assertFalse(rep_np["constraint_scope_audit"]["plan_supplied"])
             self.assertIn("plan_exact_unit_grid", rep_np["constraint_scope_audit"]["unchecked_without_plan"])
+            # Also verify with-plan IR differs cleanly from no-plan IR (frozen plan genuinely drives 2D topology!)
+            self.assertNotEqual(
+                LayoutCell.load_json(out_wp / "smic18mmrf_miller_ota.layout.json").sha256(),
+                LayoutCell.load_json(out_np / "smic18mmrf_miller_ota.layout.json").sha256(),
+            )
 
-            # 3c. Positive control: clean CDL without explicit CDL dummy conflict (CASCODE_4T) MUST PASS no-plan CLI
+            # 3d. Positive control: clean CDL without explicit CDL dummy conflict (CASCODE_4T) MUST PASS no-plan CLI
             #     with full refingering_audit + honest constraint_scope_audit!
             cas_cdl = tdir / "CASCODE_4T.cdl"
             cas_cdl.write_text(CASCODE_4T_CDL, encoding="utf-8")

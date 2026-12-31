@@ -10,6 +10,81 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass
+class ConstraintTierRecord:
+    """Structured L0-L3 constraint classification separating source, applicability, and severity.
+
+    Tiers:
+      - L0_HARD          : Foundry DRC, LVS, ports/devices/dummies, voltage domain, EM/IR, frozen user plan/intent
+      - L1_PERFORMANCE   : Circuit-specific parasitic budgets, differential matching, noise/isolation
+      - L2_SOFT_TRADEOFF : Tunable layout tradeoffs (2D vs 1D without frozen plan, S/D sharing, AR, SN/SP merge, void)
+      - L3_HEURISTIC     : Candidate-generation hints (never auto-promoted into immutable hard locks)
+    Sources:
+      - pdk_rule | electrical_equivalence | user_frozen_spec | user_intent | circuit_analysis | design_strategy | agent_heuristic
+    """
+
+    name: str
+    tier: str
+    source: str
+    applicability: str = "APPLICABLE"  # APPLICABLE | NOT_APPLICABLE | CONDITIONAL
+    severity: str = "REQUIRED"         # HARD | REQUIRED | SOFT | ADVISORY
+    detail: str = ""
+
+
+def compute_layout_geometry_fingerprint(cell: "LayoutCell") -> str:
+    """Compute a canonical SHA-256 physical geometry fingerprint independent of candidate/cell name."""
+    devs = sorted(
+        (
+            d.kind,
+            d.member,
+            bool(d.is_dummy),
+            d.orientation,
+            round(d.x0, 3),
+            round(d.y0, 3),
+            round(d.x1, 3),
+            round(d.y1, 3),
+            tuple(sorted((k, str(v)) for k, v in d.nets.items())),
+        )
+        for d in cell.devices
+    )
+    rects = sorted(
+        (
+            r.layer,
+            r.net,
+            round(r.x0, 3),
+            round(r.y0, 3),
+            round(r.x1, 3),
+            round(r.y1, 3),
+        )
+        for r in cell.rects
+    )
+    vias = sorted(
+        (
+            v.via_type,
+            v.net,
+            int(v.rows),
+            int(v.cols),
+            round(v.cx, 3),
+            round(v.cy, 3),
+        )
+        for v in cell.vias
+    )
+    pins = sorted(
+        (
+            p.name,
+            p.layer,
+            p.direction,
+            round(p.x0, 3),
+            round(p.y0, 3),
+            round(p.x1, 3),
+            round(p.y1, 3),
+        )
+        for p in cell.pins
+    )
+    payload = json.dumps({"d": devs, "r": rects, "v": vias, "p": pins}, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+@dataclass
 class BBox:
     x0: float
     y0: float

@@ -297,6 +297,7 @@ def _wl_structural_signatures(
 def analyze_circuit_topology(
     circuit: ParsedCircuit,
     intent: Optional[Dict[str, Any]] = None,
+    plan: Optional[Dict[str, Any]] = None,
 ) -> TopologyAnalysis:
     """Analyze ANY flattened SPICE/CDL circuit and synthesize complete layout constraints."""
     power_nets, ground_nets = _infer_power_ground_nets(circuit)
@@ -314,6 +315,54 @@ def analyze_circuit_topology(
             dummy_devs.append(d)
         else:
             active_devs.append(d)
+
+    # Parse frozen plan.json match_groups into a general data-driven lookup (ZERO circuit-name hardcoding!)
+    plan_mgs: List[Dict[str, Any]] = []
+    plan_slots_by_inst: Dict[str, int] = {}
+    if isinstance(plan, dict):
+        for mg_p in plan.get("match_groups", []) or []:
+            if not isinstance(mg_p, dict) or not mg_p.get("name"):
+                continue
+            smap = {str(k): str(v) for k, v in (mg_p.get("symbol_map") or {}).items()}
+            members_p = [str(m) for m in (mg_p.get("members") or list(smap.values()))]
+            raw_rows = [str(r) for r in (mg_p.get("rows") or []) if str(r).strip()]
+            clean_rows = [
+                "".join(ch for ch in r if (not smap or ch in smap))
+                for r in raw_rows
+            ]
+            clean_rows = [r for r in clean_rows if r]
+            slots_map: Dict[str, int] = {}
+            if clean_rows and smap:
+                for sym, inst_n in smap.items():
+                    cnt = sum(r.count(sym) for r in clean_rows)
+                    if cnt > 0:
+                        slots_map[inst_n] = cnt
+                        plan_slots_by_inst[inst_n] = cnt
+            plan_mgs.append({
+                "name": str(mg_p["name"]),
+                "members": members_p,
+                "symbol_map": smap,
+                "rows": clean_rows,
+                "exact_unit_grid": bool(mg_p.get("exact_unit_grid", False)),
+                "max_rms_ratio": float(mg_p["max_rms_ratio"]) if mg_p.get("max_rms_ratio") is not None else None,
+                "max_cov_xy_delta_um2": float(mg_p["max_cov_xy_delta_um2"]) if mg_p.get("max_cov_xy_delta_um2") is not None else None,
+                "max_centroid_err_um": (
+                    float(mg_p["max_centroid_um"]) if mg_p.get("max_centroid_um") is not None
+                    else (float(mg_p["max_centroid_err_um"]) if mg_p.get("max_centroid_err_um") is not None else None)
+                ),
+                "require_same_orientation": bool(mg_p.get("require_same_orientation", True)),
+                "slots_by_inst": slots_map,
+            })
+
+    # Detect explicit single-finger MOS dummy pools in CDL so we never fold active nf=1 units into nf=2
+    # when the source CDL already declares explicit nf=1 edge dummies for that (flavor, L) pool!
+    explicit_nf1_dummy_pools: Set[Tuple[str, float]] = set()
+    for dd in dummy_devs:
+        flv_d = flavors[dd.inst_path]
+        if flv_d in ("nmos", "pmos"):
+            _, l_d, nf_d, m_d, _ = _mos_dims(dd)
+            if nf_d == 1 and m_d == 1:
+                explicit_nf1_dummy_pools.add((flv_d, round(l_d, 3)))
 
     dev_map: Dict[str, FlattenedDevice] = {d.inst_path: d for d in active_devs}
     mos_devs = [d for d in active_devs if flavors[d.inst_path] in ("nmos", "pmos")]
@@ -369,14 +418,41 @@ def analyze_circuit_topology(
         insts: List[str]
 
     logical_mos: List[_LogicalMos] = []
+    plan_inst_quant: Dict[str, Tuple[float, int, int]] = {}  # inst -> (unit_fw, unit_nf, phys_slots)
     for idx, (key, grp) in enumerate(sorted(sig_groups.items(), key=lambda kv: sorted(x.inst_path for x in kv[1])[0])):
         flv, mdl, dn, gn, sn, bn, l_um = key
         dims = [_mos_dims(x) for x in grp]
         tot_w = round(sum(x[4] for x in dims), 4)
-        # Count physical units: fold even single-finger multiplicity (nf==1, m=2k) into k double-finger units (nf=2)
-        # preserving exact W_eff while enabling clean S/D abutment & matching symmetry (synchronized with auto_synthesizer.py)!
-        phys_u = sum((x[3] // 2) if (x[2] == 1 and x[3] >= 2 and x[3] % 2 == 0) else x[3] for x in dims)
-        eff_nf = 2 if (dims[0][2] == 1 and dims[0][3] >= 2 and dims[0][3] % 2 == 0) else dims[0][2]
+        # Derive exact physical unit quantization:
+        #   1. Plan-declared slot matrix (slot_w = W_eff / plan_slots -> exact nf & fw preserving W_eff!)
+        #   2. Explicit nf=1 CDL dummy pool (keep nf=1 so explicit nf=1 CDL dummies reconcile 1:1!)
+        #   3. Default: fold even single-finger multiplicity (nf==1, m=2k) into k double-finger units (nf=2)
+        phys_u = 0
+        eff_nf = dims[0][2]
+        eff_fw = dims[0][0]
+        keep_nf1_pool = (flv, round(l_um, 3)) in explicit_nf1_dummy_pools
+        for dev_x, (fw_x, l_x, nf_x, m_x, weff_x) in zip(grp, dims):
+            p_slots = plan_slots_by_inst.get(dev_x.inst_path, 0)
+            if p_slots > 0 and weff_x > 0:
+                slot_w = weff_x / float(p_slots)
+                if abs(slot_w - fw_x) <= 1e-3:
+                    u_nf, u_fw = 1, fw_x
+                elif fw_x > 0 and abs((slot_w / fw_x) - round(slot_w / fw_x)) <= 1e-3 and int(round(slot_w / fw_x)) >= 1:
+                    u_nf, u_fw = int(round(slot_w / fw_x)), fw_x
+                else:
+                    u_nf, u_fw = max(1, nf_x), round(slot_w / max(1, nf_x), 4)
+                plan_inst_quant[dev_x.inst_path] = (round(u_fw, 4), u_nf, p_slots)
+                phys_u += p_slots
+                eff_nf = u_nf
+                eff_fw = round(u_fw, 4)
+            elif nf_x == 1 and m_x >= 2 and m_x % 2 == 0 and not keep_nf1_pool:
+                phys_u += m_x // 2
+                eff_nf = 2
+                eff_fw = fw_x
+            else:
+                phys_u += m_x
+                eff_nf = nf_x
+                eff_fw = fw_x
         logical_mos.append(
             _LogicalMos(
                 lid=f"LMOS_{idx}",
@@ -387,7 +463,7 @@ def analyze_circuit_topology(
                 s_net=sn,
                 b_net=bn,
                 l_um=l_um,
-                unit_fw_um=dims[0][0],
+                unit_fw_um=eff_fw,
                 unit_nf=eff_nf,
                 phys_units=phys_u,
                 total_w_eff=tot_w,
@@ -649,6 +725,10 @@ def analyze_circuit_topology(
                 "physical_unit_count": sum(m.phys_units for m in members),
                 "total_w_um": round(sum(m.total_w_eff for m in members), 4),
             }
+            tot_phys_cm = sum(m.phys_units for m in members)
+            has_odd_cm = any(m.phys_units % 2 == 1 for m in members)
+            if flv == "pmos" and not has_odd_cm and tot_phys_cm > 10 and len(set(m.phys_units for m in members)) > 1:
+                unit_params_cm["needs_dedicated_wpe_nwell"] = True
             blocks.append(
                 FunctionalBlock(
                     block_id=_next_id("CMIR"),
@@ -768,6 +848,114 @@ def analyze_circuit_topology(
                     nets=sorted({bot.s_net, bot.g_net, mid_net, top.g_net, top.d_net}),
                 )
             )
+
+    # ------------------------------------------------------------------
+    # 5.5 Plan-Declared Matched MOS Groups (Zero Circuit Hardcoding!)
+    #     Ensures any plan.json match_group of MOS devices stays united in ONE
+    #     FunctionalBlock and carries exact 2D matrix, unit quantization, and
+    #     moment/WPE metadata into Engine 4 & Auto-Synthesizer!
+    # ------------------------------------------------------------------
+    lmos_by_inst: Dict[str, _LogicalMos] = {inst_n: m for m in logical_mos for inst_n in m.insts}
+    for pmg in plan_mgs:
+        pm_mems = [m for m in pmg["members"] if m in lmos_by_inst]
+        if len(pm_mems) < 2:
+            continue
+        pm_lmos = list({lmos_by_inst[m].lid: lmos_by_inst[m] for m in pm_mems}.values())
+        if len({(m.flavor, round(m.l_um, 2)) for m in pm_lmos}) != 1:
+            continue
+        pm_set = set(pm_mems)
+        hit_blks = [b for b in blocks if pm_set & set(b.devices)]
+        target_blk: Optional[FunctionalBlock] = None
+        if len(hit_blks) == 1 and pm_set.issubset(set(hit_blks[0].devices)):
+            target_blk = hit_blks[0]
+        elif len(hit_blks) == 1:
+            # Absorb any remaining unclaimed plan members into the existing matched block
+            target_blk = hit_blks[0]
+            for lm in pm_lmos:
+                if lm.lid not in claimed_lids:
+                    claimed_lids.add(lm.lid)
+                    for inst_n in lm.insts:
+                        if inst_n not in target_blk.devices:
+                            target_blk.devices.append(inst_n)
+                    for n_k in (lm.d_net, lm.g_net, lm.s_net):
+                        if n_k and n_k not in target_blk.nets:
+                            target_blk.nets.append(n_k)
+            target_blk.nets = sorted(set(target_blk.nets))
+        elif len(hit_blks) == 0:
+            # Plan explicitly pairs unclaimed MOS devices into one matched array!
+            for lm in pm_lmos:
+                claimed_lids.add(lm.lid)
+            flv_p = pm_lmos[0].flavor
+            tie_p = primary_vdd if flv_p == "pmos" else primary_vss
+            drives_out_p = any(m.d_net in port_set and m.d_net not in supply_set and m.d_net != m.g_net for m in pm_lmos)
+            target_blk = FunctionalBlock(
+                block_id=_next_id("PMAT"),
+                block_type="current_mirror",
+                flavor=flv_p,
+                devices=[inst for m in pm_lmos for inst in m.insts],
+                ratios={f"M{i}": m.phys_units for i, m in enumerate(pm_lmos)},
+                unit_params={
+                    "fw_um": pm_lmos[0].unit_fw_um,
+                    "l_um": pm_lmos[0].l_um,
+                    "nf": pm_lmos[0].unit_nf,
+                    "physical_unit_count": sum(m.phys_units for m in pm_lmos),
+                    "total_w_um": round(sum(m.total_w_eff for m in pm_lmos), 4),
+                },
+                matching_policy="2D_COMMON_CENTROID" if len(pmg["rows"]) >= 2 else "INTERDIGITATED_ABUTTED",
+                sd_sharing=(pm_lmos[0].unit_nf >= 2 and pm_lmos[0].unit_nf % 2 == 0),
+                requires_dummies=True,
+                dummy_tie_net=tie_p,
+                symmetry_self=True,
+                well_domain="NW_AVDD" if flv_p == "pmos" else "PSUB",
+                stage_index=0 if not drives_out_p else 3,
+                nets=sorted({n for m in pm_lmos for n in (m.d_net, m.g_net, m.s_net)}),
+                high_swing_output=drives_out_p,
+            )
+            blocks.append(target_blk)
+
+        if target_blk is not None:
+            p_rows = pmg["rows"]
+            n_pr = len(p_rows)
+            n_pc = max((len(r) for r in p_rows), default=0)
+            slot_fw_by_inst: Dict[str, float] = {}
+            slot_nf_by_inst: Dict[str, int] = {}
+            slot_cnt_by_inst: Dict[str, int] = {}
+            for m_inst in pm_mems:
+                if m_inst in plan_inst_quant:
+                    ufw, unf, ucnt = plan_inst_quant[m_inst]
+                    slot_fw_by_inst[m_inst] = ufw
+                    slot_nf_by_inst[m_inst] = unf
+                    slot_cnt_by_inst[m_inst] = ucnt
+            tot_phys_pm = sum(slot_cnt_by_inst.values()) if slot_cnt_by_inst else sum(m.phys_units for m in pm_lmos)
+            target_blk.unit_params["physical_unit_count"] = tot_phys_pm
+            if slot_nf_by_inst:
+                target_blk.unit_params["nf"] = next(iter(slot_nf_by_inst.values()))
+            if slot_fw_by_inst:
+                target_blk.unit_params["fw_um"] = next(iter(slot_fw_by_inst.values()))
+            target_blk.ratios = {m_inst: slot_cnt_by_inst.get(m_inst, lmos_by_inst[m_inst].phys_units) for m_inst in pm_mems}
+            target_blk.unit_params["plan_match"] = {
+                "name": pmg["name"],
+                "members": list(pm_mems),
+                "rows": list(p_rows),
+                "symbol_map": dict(pmg["symbol_map"]),
+                "exact_unit_grid": bool(pmg["exact_unit_grid"]),
+                "n_plan_rows": n_pr,
+                "n_plan_cols": n_pc,
+                "max_rms_ratio": pmg["max_rms_ratio"],
+                "max_cov_xy_delta_um2": pmg["max_cov_xy_delta_um2"],
+                "max_centroid_err_um": pmg["max_centroid_err_um"],
+                "require_same_orientation": pmg["require_same_orientation"],
+                "slot_fw_by_inst": slot_fw_by_inst,
+                "slot_nf_by_inst": slot_nf_by_inst,
+                "slot_count_by_inst": slot_cnt_by_inst,
+            }
+            if n_pr >= 2 or (pmg["max_rms_ratio"] is not None and pmg["max_rms_ratio"] <= 1.50 and tot_phys_pm >= 4):
+                target_blk.matching_policy = "2D_COMMON_CENTROID"
+            # Physics WPE flag: a multi-ratio (unequal member count) 2D PMOS matched array needs its own
+            # vertically symmetric N-Well (d_y0, d_y1 <= d_x_edge) so outer vs center columns experience 0 WPE skew!
+            cnt_vals = list(target_blk.ratios.values())
+            if target_blk.flavor == "pmos" and (n_pr >= 2 or target_blk.matching_policy == "2D_COMMON_CENTROID") and len(set(cnt_vals)) > 1:
+                target_blk.unit_params["needs_dedicated_wpe_nwell"] = True
 
     # ------------------------------------------------------------------
     # 6. Remaining Active MOS -> Gain Stage (output/power) vs. Auxiliary/Startup

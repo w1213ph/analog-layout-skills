@@ -79,7 +79,11 @@
       "extra_pcell_params": {
         "connectGates": { "type": "string", "value": "Top" },
         "connectSD": { "type": "string", "value": "Both" }
-      }
+      },
+      "double_sided_gate_supported": true,
+      "double_sided_gate_extra_h_um": 0.555,
+      "double_sided_gate_bottom_term": "G_gcb_1",
+      "double_sided_gate_note": "Calibrated on n18_ckt (connectGates='Both' accepted natively via dbCreateParamInstByMasterName): -50.0% gate access R, +45.6% C_G, +0.555um height; enable selectively for wide-finger RF/low-noise devices rather than globally."
     },
     "pmos": {
       "virtuoso_lib": "smic18mmrf",
@@ -106,7 +110,11 @@
       "extra_pcell_params": {
         "connectGates": { "type": "string", "value": "Top" },
         "connectSD": { "type": "string", "value": "Both" }
-      }
+      },
+      "double_sided_gate_supported": true,
+      "double_sided_gate_extra_h_um": 0.555,
+      "double_sided_gate_bottom_term": "G_gcb_1",
+      "double_sided_gate_note": "Calibrated on p18_ckt (connectGates='Both'): -50.0% gate access R, +45.6% C_G, +0.555um height; NW unchanged; enable selectively for wide-finger RF/low-noise devices."
     },
     "dnw_nmos": {
       "virtuoso_lib": "smic18mmrf",

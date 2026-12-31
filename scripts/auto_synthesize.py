@@ -48,6 +48,7 @@ def main() -> int:
     pdk = load_pdk(args.pdk)
     branch_cur = json.loads(Path(args.branch_currents).read_text(encoding="utf-8")) if args.branch_currents else None
     intent_obj = json.loads(Path(args.intent).read_text(encoding="utf-8-sig")) if args.intent else None
+    plan_obj = json.loads(Path(args.plan).read_text(encoding="utf-8-sig")) if args.plan else None
 
     res = synthesize_from_cdl(
         args.cdl, args.top, pdk,
@@ -56,6 +57,7 @@ def main() -> int:
         branch_currents_mA=branch_cur,
         current_source=args.current_source,
         intent=intent_obj,
+        plan=plan_obj,
     )
 
     topo_p = out_dir / f"{args.top}_topology.json"

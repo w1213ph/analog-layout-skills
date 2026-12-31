@@ -70,6 +70,7 @@ class PlacedBlock:
     wing_side: str = "center"  # center | left | right | top | bottom
     nets: List[str] = field(default_factory=list)
     devices: List[str] = field(default_factory=list)
+    needs_dedicated_nw: bool = False
 
     @property
     def bbox(self) -> BBox:
@@ -231,7 +232,11 @@ def _build_variant_pin_offsets(
     return dict(offs)
 
 
-def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant]:
+def build_shape_curve(
+    blk: FunctionalBlock,
+    pdk: PDKProfile,
+    share_diff_common_source: bool = False,
+) -> List[SoftVariant]:
     """Build the legal discrete Pareto shape curve (with exact pin offsets) for any FunctionalBlock."""
     variants: List[SoftVariant] = []
     seen_wh: Set[Tuple[int, int, bool]] = set()
@@ -271,17 +276,31 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
         n_dum_per_row = 2 if blk.requires_dummies else 0
 
         # Exact row-count contract matching auto_synthesizer.py so materialized MOS rows NEVER overflow their bbox!
+        pm_cfg = blk.unit_params.get("plan_match") if isinstance(blk.unit_params.get("plan_match"), dict) else None
         is_2d_quad = (
             blk.block_type in ("diff_pair", "cascode_stack")
             and blk.matching_policy == "2D_COMMON_CENTROID"
             and n_active >= 4
             and n_active % 2 == 0
         )
-        has_odd_mirror_branch = (len(blk.ratios) >= 2 and any(v % 2 == 1 for v in blk.ratios.values()))
-        if is_2d_quad:
+        scale_r = (
+            max(1, n_active // max(1, sum(blk.ratios.values())))
+            if (blk.ratios and sum(blk.ratios.values()) > 0 and n_active % sum(blk.ratios.values()) == 0)
+            else 1
+        )
+        has_odd_mirror_branch = (len(blk.ratios) >= 2 and any((v * scale_r) % 2 == 1 for v in blk.ratios.values()))
+        pm_cols_ovr = 0
+        if pm_cfg and int(pm_cfg.get("n_plan_rows") or 0) >= 1:
+            cand_rows = [int(pm_cfg["n_plan_rows"])]
+            pm_cols_ovr = int(pm_cfg.get("n_plan_cols") or 0)
+        elif blk.matching_policy == "2D_COMMON_CENTROID" and n_active >= 4 and n_active % 2 == 0:
+            cand_rows = [2]
+        elif is_2d_quad:
             cand_rows = [2]
         elif blk.block_type in ("current_mirror", "active_load", "cascode_stack", "switch_bank", "cross_coupled") and len(blk.ratios) >= 2 and (has_odd_mirror_branch or n_active <= 10):
-            cand_rows = [1] if (has_odd_mirror_branch or blk.block_type in ("cross_coupled", "switch_bank", "cascode_stack")) else ([1, 2] if n_active % 2 == 0 and n_active >= 4 else [1])
+            cand_rows = [1]
+        elif blk.block_type == "current_mirror" and len(blk.ratios) >= 2 and not has_odd_mirror_branch and n_active > 10 and n_active % 2 == 0:
+            cand_rows = [2]
         else:
             cand_rows = [1]
             if n_active >= 4 and n_active % 2 == 0:
@@ -305,21 +324,38 @@ def build_shape_curve(blk: FunctionalBlock, pdk: PDKProfile) -> List[SoftVariant
             and (nf % 2 == 0)
             and blk.block_type != "cross_coupled"
         )
+        can_partial_diff_share = (
+            share_diff_common_source
+            and (not can_share_est)
+            and blk.block_type == "diff_pair"
+            and blk.sd_sharing
+            and abut_pitch_ok
+            and nf >= 2
+            and (nf % 2 == 0)
+        )
         is_ext_both = (str(dspec_m.get("mos_sd_style", "internal")) == "external_both")
-        row_gap = (2.45 if is_ext_both else 2.30) if is_2d_quad else 1.35
         # Compact horizontal margin (no per-row side vertical tap pillars!)
         side_pad = 0.50 if blk.flavor == "pmos" else 0.30
-        extra_dums = 2 if (blk.block_type == "current_mirror" and n_active >= 8 and blk.requires_dummies) else 0
+        extra_dums = 0 if pm_cfg else (2 if (blk.block_type == "current_mirror" and n_active >= 8 and blk.requires_dummies and not (n_active > 10 and n_active % 2 == 0 and not has_odd_mirror_branch)) else 0)
+        non_abut_gap = 0.16 if nf == 1 else 0.62
+        sti_gap_est = pdk.snap_up(max(pdk.layer_spacing("DIFF") + 0.14, pdk.layer_spacing("M1") + 0.24, 0.44))
         for r in cand_rows:
-            cols_act = int(math.ceil(n_active / r))
-            cols_tot = cols_act + n_dum_per_row + (extra_dums if r == 1 else 0)
+            cols_act = pm_cols_ovr if (pm_cols_ovr > 0 and r == cand_rows[0]) else int(math.ceil(n_active / r))
+            cols_dum = n_dum_per_row + (extra_dums if r == 1 else 0)
+            cols_tot = cols_act + cols_dum
+            row_gap = ((2.70 if can_partial_diff_share else 2.45) if is_ext_both else (2.45 if can_partial_diff_share else 2.30)) if is_2d_quad else (1.50 if r >= 2 else 1.35)
             if can_share_est:
                 w_core = sd_w + cols_tot * nf * (l_um + sd_w) + 2.0 * imp_e
+            elif can_partial_diff_share:
+                # Active units share common-source diffusion (`cols_act` abutted); flanking supply dummies STI-isolated!
+                w_act_island = sd_w + cols_act * nf * (l_um + sd_w)
+                w_dum_island = sd_w + nf * (l_um + sd_w)
+                w_core = w_act_island + cols_dum * (w_dum_island + sti_gap_est) + 2.0 * imp_e
             else:
-                w_core = cols_tot * uw + max(0, cols_tot - 1) * 0.62
+                w_core = cols_tot * uw + max(0, cols_tot - 1) * non_abut_gap
             w = pdk.snap_up(w_core + side_pad)
             h = pdk.snap_up(r * uh + (r - 1) * row_gap + (0.90 if is_2d_quad else 0.45))
-            _add(f"mos_r{r}c{cols_tot}_nf{nf}", w, h, r, cols_tot, "R0", uw, uh, can_share_est, False)
+            _add(f"mos_r{r}c{cols_tot}_nf{nf}", w, h, r, cols_tot, "R0", uw, uh, can_share_est or can_partial_diff_share, False)
 
     elif blk.flavor == "resistor":
         r_pdk = pdk.devices.get("resistor", {})
@@ -973,13 +1009,22 @@ def _pack_spine_and_wings(
     placed: List[PlacedBlock] = []
     cur_y = 0.0
     prev_well = None
+    prev_ded_nw = False
     is_int_mos_s = (str(pdk.devices.get("pmos", {}).get("mos_sd_style", "internal")) != "external_both")
     well_seam_s = 2.50 if is_int_mos_s else 2.15
+    nw_sep_s = pdk.snap_up(max(3.50, pdk.layer_spacing("NW") + 2.10))
     for idx, blk in enumerate(core_blks):
         v = variant_choices[blk.block_id]
+        cur_ded_nw = bool(blk.unit_params.get("needs_dedicated_wpe_nwell", False))
         if idx > 0:
-            # Compact silicon inter-row spacing (1.30um same-well, 2.15-2.50um across PSUB/NW well-isolation seam!)
-            gap = well_seam_s if blk.well_domain != prev_well else 1.30
+            # Compact silicon inter-row spacing (1.30um same-well, 2.15-2.50um across PSUB/NW well-isolation seam,
+            # or nw_sep_s when a multi-ratio 2D PMOS block requires its own WPE-symmetric N-Well!)
+            if blk.well_domain != prev_well:
+                gap = well_seam_s
+            elif blk.well_domain in ("NW_AVDD", "NW_ISOLATED") and (cur_ded_nw or prev_ded_nw):
+                gap = nw_sep_s
+            else:
+                gap = 1.30
             cur_y = pdk.snap(cur_y + gap)
         x0 = pdk.snap(-0.5 * v.width_um)
         x1 = pdk.snap(0.5 * v.width_um)
@@ -990,10 +1035,12 @@ def _pack_spine_and_wings(
                 blk.block_id, blk.block_type, blk.flavor, blk.well_domain,
                 x0, y0, x1, y1, v, symmetry_axis_x=0.0, wing_side="center",
                 nets=list(blk.nets), devices=list(blk.devices),
+                needs_dedicated_nw=cur_ded_nw,
             )
         )
         cur_y = y1
         prev_well = blk.well_domain
+        prev_ded_nw = cur_ded_nw
 
     core_x0 = min(p.x0 for p in placed)
     core_x1 = max(p.x1 for p in placed)
@@ -1021,7 +1068,7 @@ def _pack_spine_and_wings(
             return sum(y * w for y, w in ws) / max(sum(w for _, w in ws), 1e-6)
         return core_cy
 
-    iso_gap = 1.65 if mode == "twin_wing" else 1.75
+    iso_gap = 1.45 if mode == "twin_wing" else 1.75
     right_y = core_y0
     left_y = core_y0
     ordered_side_blks = sorted(
@@ -1217,11 +1264,11 @@ def _pack_spine_and_wings(
             below_min_x0 = min(p.x0 for p in below_c)
             if (
                 top_c.well_domain in ("NW_AVDD", "NW_ISOLATED")
-                and top_c.width >= 1.35 * (below_max_x1 - below_min_x0)
+                and top_c.width >= 1.22 * (below_max_x1 - below_min_x0)
                 and all(p.x0 >= top_c.x1 + iso_gap - 0.5 for p in right_list)
             ):
                 shift_x = pdk.snap(min(p.x0 for p in right_list) - (below_max_x1 + iso_gap))
-                if shift_x >= 3.5:
+                if shift_x >= 2.0:
                     # Tuck right passive wing inward flush against the inner active spine, and lift the wide top NW row cleanly above BOTH!
                     for rp in right_list:
                         rp.x0 = pdk.snap(rp.x0 - shift_x)
@@ -1254,12 +1301,13 @@ def _compact_placed_2d(
     g_same = pdk.snap_up(max(1.30, pdk.layer_spacing("M1") * 5.2)) if min_gap is None else min_gap
     is_int_mos = (str(pdk.devices.get("pmos", {}).get("mos_sd_style", "internal")) != "external_both")
     g_diff = pdk.snap_up(max(2.50 if is_int_mos else 2.05, g_same + 0.75))
+    g_nw_sep = pdk.snap_up(max(3.50, pdk.layer_spacing("NW") + 2.10))
 
     out = [
         PlacedBlock(
             pb.block_id, pb.block_type, pb.flavor, pb.well_domain,
             pb.x0, pb.y0, pb.x1, pb.y1, pb.variant, pb.symmetry_axis_x, pb.wing_side,
-            list(pb.nets), list(pb.devices),
+            list(pb.nets), list(pb.devices), needs_dedicated_nw=pb.needs_dedicated_nw,
         )
         for pb in placed
     ]
@@ -1292,7 +1340,12 @@ def _compact_placed_2d(
                 o = out[other_i]
                 if o.y0 >= b.y0 + 0.05:
                     continue
-                req_g = g_diff if (b.well_domain != o.well_domain) else g_same
+                if b.well_domain != o.well_domain:
+                    req_g = g_diff
+                elif b.well_domain in ("NW_AVDD", "NW_ISOLATED") and (b.needs_dedicated_nw or o.needs_dedicated_nw):
+                    req_g = g_nw_sep
+                else:
+                    req_g = g_same
                 if b.x0 < o.x1 + g_same and o.x0 < b.x1 + g_same:
                     floor_y = max(floor_y, o.y1 + req_g)
             # Never pull an NW block below any PSUB MOS block!
@@ -1412,13 +1465,21 @@ def _pack_slicing_2d_bands(
     cur_y = 0.0
     col_gap = 1.65
     prev_zone = None
+    prev_band_ded_nw = False
+    is_int_mos_b = (str(pdk.devices.get("pmos", {}).get("mos_sd_style", "internal")) != "external_both")
 
     for b_idx, row_blks in enumerate(norm_bands):
         if not row_blks:
             continue
         cur_zone = _band_zone_rank(row_blks)
+        cur_band_ded_nw = any(bool(b.unit_params.get("needs_dedicated_wpe_nwell", False)) for b in row_blks)
         if b_idx > 0:
-            band_gap = 2.15 if cur_zone != prev_zone else 1.45
+            if cur_zone != prev_zone:
+                band_gap = 2.50 if is_int_mos_b else 2.15
+            elif cur_zone == 2 and (cur_band_ded_nw or prev_band_ded_nw):
+                band_gap = pdk.snap_up(max(3.50, pdk.layer_spacing("NW") + 2.10))
+            else:
+                band_gap = 1.45
             cur_y = pdk.snap(cur_y + band_gap)
         tot_w = sum(variant_choices[b.block_id].width_um for b in row_blks) + col_gap * max(0, len(row_blks) - 1)
         band_h = max(variant_choices[b.block_id].height_um for b in row_blks)
@@ -1438,11 +1499,13 @@ def _pack_slicing_2d_bands(
                     symmetry_axis_x=0.0 if is_sym_center else None,
                     wing_side=side,
                     nets=list(blk.nets), devices=list(blk.devices),
+                    needs_dedicated_nw=bool(blk.unit_params.get("needs_dedicated_wpe_nwell", False)),
                 )
             )
             cur_x = pdk.snap(x1 + col_gap)
         cur_y = pdk.snap(cur_y + band_h)
         prev_zone = cur_zone
+        prev_band_ded_nw = cur_band_ded_nw
     return _compact_placed_2d(placed, pdk)
 
 
@@ -1468,6 +1531,7 @@ def solve_floorplans(
     top_k: int = 3,
     routing_feedback: Optional[Dict[str, Any]] = None,
     pre_screen_per_family: int = 10,
+    share_diff_common_source: bool = False,
 ) -> List[FloorplanCandidate]:
     """Search, Pin-Aware Pre-Route Screen, and Rank Pareto-Diverse 2D Floorplans for ANY Analog Circuit.
 
@@ -1478,7 +1542,10 @@ def solve_floorplans(
       4. Promotes the true pre-route-verified best candidate per family (and top runners-up if top_k > 3)
     """
     rng = random.Random(seed)
-    curves: Dict[str, List[SoftVariant]] = {b.block_id: build_shape_curve(b, pdk) for b in topo.blocks}
+    curves: Dict[str, List[SoftVariant]] = {
+        b.block_id: build_shape_curve(b, pdk, share_diff_common_source=share_diff_common_source)
+        for b in topo.blocks
+    }
     non_twin_curves: Dict[str, List[SoftVariant]] = {
         bid: ([v for v in vl if not v.split_twin_wings] or vl) for bid, vl in curves.items()
     }
