@@ -973,19 +973,26 @@ def audit_resistive_networks(
                     )
                 )
 
-    # 7. Differential Pair True Equivalent Resistance Matching (MNA Thevenin R_eq!)
+    # 7. Differential Pair True Equivalent Resistance Matching (Independent MNA Thevenin R_eq!)
     for dp in cell.diff_pairs:
         rp = net_results.get(dp.net_p)
         rn = net_results.get(dp.net_n)
         if rp and rn and (rp.r_eq_worst_ohm > 0.5 or rn.r_eq_worst_ohm > 0.5):
             r_max = max(rp.r_eq_worst_ohm, rn.r_eq_worst_ohm, 1e-6)
             dr_pct = 100.0 * abs(rp.r_eq_worst_ohm - rn.r_eq_worst_ohm) / r_max
+            # Strictly independent MNA resistance mismatch limit (NEVER widened by dp.max_length_mismatch_pct!)
+            dp_mna_lim = getattr(dp, "max_mna_res_mismatch_pct", None)
+            lim = (
+                min(float(max_diff_r_mismatch_pct), float(dp_mna_lim))
+                if dp_mna_lim is not None
+                else float(max_diff_r_mismatch_pct)
+            )
             diff_r_map[dp.name] = {
                 "r_p_ohm": rp.r_eq_worst_ohm,
                 "r_n_ohm": rn.r_eq_worst_ohm,
                 "mismatch_pct": round(dr_pct, 2),
+                "limit_pct": round(lim, 2),
             }
-            lim = max(max_diff_r_mismatch_pct, dp.max_length_mismatch_pct * 2.0)
             if dr_pct > lim + 1e-6 and abs(rp.r_eq_worst_ohm - rn.r_eq_worst_ohm) > 1.0:
                 diff_r_errs += 1
                 viols.append(
@@ -993,7 +1000,7 @@ def audit_resistive_networks(
                         "gate4_beyond_drc",
                         "DIFF_RESISTANCE_MISMATCH",
                         "HIGH",
-                        f"Diff pair '{dp.name}' true MNA equivalent resistance R_P={rp.r_eq_worst_ohm:.2f} Ohm vs R_N={rn.r_eq_worst_ohm:.2f} Ohm (mismatch={dr_pct:.1f}% > {lim:.1f}%)",
+                        f"Diff pair '{dp.name}' true MNA equivalent resistance R_P={rp.r_eq_worst_ohm:.2f} Ohm vs R_N={rn.r_eq_worst_ohm:.2f} Ohm (mismatch={dr_pct:.1f}% > independent MNA limit {lim:.1f}%)",
                         net=dp.net_p,
                     )
                 )

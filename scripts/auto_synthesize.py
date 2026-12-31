@@ -70,6 +70,11 @@ def main() -> int:
         default=None,
         help="Override aggressor cross-layer overflight avoidance routing (CLI > plan > intent > preset)",
     )
+    ap.add_argument(
+        "--export-pareto-dir",
+        default=None,
+        help="Optional directory to export ALL physically distinct Pareto-optimal candidates (IR, GDS, metrics) for real PEX/post-sim selection",
+    )
     ap.add_argument("--no-render", action="store_true", help="Skip PNG preview rendering")
     args = ap.parse_args()
 
@@ -113,6 +118,38 @@ def main() -> int:
 
     if not args.no_render:
         render_layout(res.cell, pdk, prev_p, report=res.strict_report, view_mode="diagnostic")
+
+    if args.export_pareto_dir and res.pareto_candidate_cells:
+        pdir = Path(args.export_pareto_dir)
+        pdir.mkdir(parents=True, exist_ok=True)
+        p_manifest = []
+        ev_by_name = {e.name: e for e in res.candidate_evaluations}
+        for cname, c_cell in res.pareto_candidate_cells.items():
+            safe_c = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in cname)
+            cdir = pdir / safe_c
+            cdir.mkdir(parents=True, exist_ok=True)
+            c_ir = cdir / f"{args.top}.layout.json"
+            c_gds = cdir / f"{args.top}.gds"
+            c_cell.save_json(c_ir)
+            write_gds(c_cell, pdk, c_gds)
+            ev_c = ev_by_name.get(cname)
+            c_meta = ev_c.to_dict() if ev_c else {"name": cname}
+            c_meta["layout_json"] = str(c_ir.resolve())
+            c_meta["gds"] = str(c_gds.resolve())
+            (cdir / "candidate_metrics.json").write_text(json.dumps(c_meta, indent=2) + "\n", encoding="utf-8")
+            p_manifest.append(c_meta)
+        (pdir / "pareto_frontier_manifest.json").write_text(
+            json.dumps(
+                {
+                    "top_cell": args.top,
+                    "selected_default_winner": res.selected_candidate,
+                    "pareto_frontier": res.summary.get("pareto_frontier", {}),
+                    "exported_candidates": p_manifest,
+                },
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
 
     # Run independent strict 6-gate verification on emitted files WITH the exact same branch_currents & current_source!
     srep = verify_layout(

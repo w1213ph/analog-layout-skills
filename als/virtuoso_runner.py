@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .ir import LayoutCell
 from .verifier import sha256_file
-from .virtuoso_emitter import check_skill_paren_balance
+from .virtuoso_emitter import check_skill_paren_balance, compute_skill_bundle_hashes
 
 
 _CHIP_BORDER_RULES = {"BD_1", "BD_2a", "BD_2b", "BD_3", "SEAL_1"}
@@ -535,6 +535,9 @@ def build_external_signoff_ledger(
     cdl_path: Optional[str | Path] = None,
     lvs_cdl_path: Optional[str | Path] = None,
     run_manifest_path: Optional[str | Path] = None,
+    pcell_skill_path: Optional[str | Path] = None,
+    executed_skill_path: Optional[str | Path] = None,
+    helper_skill_paths: Optional[Sequence[str | Path]] = None,
     allow_module_drc_ignoring_chip_border: bool = True,
     out_path: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
@@ -661,6 +664,12 @@ def build_external_signoff_ledger(
         ledger["bound_cdl_sha256"] = sha256_file(cp)
         ledger["source_cdl_traceability"] = verify_source_cdl_traceability(
             cp, lvs_cdl_path, source_top_cell=src_cell, lvs_top_cell=src_cell
+        )
+    if pcell_skill_path:
+        ledger["skill_provenance"] = compute_skill_bundle_hashes(
+            pcell_skill_path,
+            executed_skill_path=executed_skill_path,
+            helper_skill_paths=list(helper_skill_paths) if helper_skill_paths else None,
         )
     if out_path is not None:
         op = Path(out_path)

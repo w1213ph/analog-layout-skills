@@ -298,6 +298,7 @@ class DifferentialPairSpec:
     max_length_mismatch_pct: float = 5.0
     max_cap_mismatch_pct: float = 6.0
     max_res_mismatch_pct: float = 6.0
+    max_mna_res_mismatch_pct: float = 10.0
     require_equal_vias: bool = True
     require_mirror_symmetry: bool = True
     symmetry_axis_x: Optional[float] = None

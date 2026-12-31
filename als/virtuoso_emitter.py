@@ -325,6 +325,21 @@ def normalize_skill_effective_instructions(code: str) -> str:
     return "\n".join(eff_lines) + "\n"
 
 
+def extract_loaded_helper_paths(code: str) -> List[str]:
+    """Return every helper SKILL path referenced via `load("...")` in order of appearance."""
+    import re
+    refs: List[str] = []
+    for raw in code.replace("\r\n", "\n").splitlines():
+        s = raw.strip()
+        if not s or s.startswith(";;"):
+            continue
+        for m in re.finditer(r'\bload\(\s*"([^"]+)"\s*\)', s):
+            ref = m.group(1).strip()
+            if ref and ref not in refs:
+                refs.append(ref)
+    return refs
+
+
 def compute_skill_hashes(code: str) -> dict[str, str]:
     """Return both raw LF-normalized SHA-256 and comment/load-path-normalized effective-instruction SHA-256."""
     import hashlib
@@ -333,4 +348,86 @@ def compute_skill_hashes(code: str) -> dict[str, str]:
     return {
         "raw_lf_sha256": hashlib.sha256(raw_lf).hexdigest(),
         "effective_instructions_sha256": hashlib.sha256(eff_lf).hexdigest(),
+    }
+
+
+def compute_skill_bundle_hashes(
+    skill_path: str | Path,
+    *,
+    executed_skill_path: Optional[str | Path] = None,
+    helper_skill_paths: Optional[List[str | Path]] = None,
+) -> Dict[str, Any]:
+    """Cryptographically bind a Virtuoso SKILL script together with EVERY loaded helper SKILL file.
+
+    Prevents blind reliance on load-stripped effective-instruction hashes by explicitly hashing
+    the actual file contents of every helper SKILL file (e.g., `analog_lay_lib.il`) alongside the
+    uploaded script, executed script, and normalized executable instructions.
+    """
+    import hashlib
+
+    sp = Path(skill_path)
+    raw_code = sp.read_text(encoding="utf-8")
+    up_h = compute_skill_hashes(raw_code)
+    loaded_refs = extract_loaded_helper_paths(raw_code)
+
+    exec_p = Path(executed_skill_path) if executed_skill_path else sp
+    exec_code = exec_p.read_text(encoding="utf-8")
+    ex_h = compute_skill_hashes(exec_code)
+    for r in extract_loaded_helper_paths(exec_code):
+        if r not in loaded_refs:
+            loaded_refs.append(r)
+
+    resolved_helpers: List[Dict[str, Any]] = []
+    seen_hp: set[str] = set()
+    cand_helper_paths: List[Path] = []
+    if helper_skill_paths:
+        cand_helper_paths.extend(Path(hp) for hp in helper_skill_paths)
+    else:
+        for ref in loaded_refs:
+            rp = Path(ref)
+            if rp.is_file():
+                cand_helper_paths.append(rp)
+            elif (sp.parent / ref).is_file():
+                cand_helper_paths.append(sp.parent / ref)
+            elif (sp.parent / Path(ref).name).is_file():
+                cand_helper_paths.append(sp.parent / Path(ref).name)
+
+    for hp in cand_helper_paths:
+        if not hp.is_file():
+            raise FileNotFoundError(f"MISSING_HELPER_SKILL_FILE: '{hp}' referenced for signoff bundle hash")
+        rkey = str(hp.resolve())
+        if rkey in seen_hp:
+            continue
+        seen_hp.add(rkey)
+        h_text = hp.read_text(encoding="utf-8")
+        h_raw_lf = h_text.replace("\r\n", "\n").encode("utf-8")
+        h_exact = hp.read_bytes()
+        resolved_helpers.append({
+            "file": hp.name,
+            "path": rkey,
+            "sha256": hashlib.sha256(h_exact).hexdigest(),
+            "raw_lf_sha256": hashlib.sha256(h_raw_lf).hexdigest(),
+            "bytes": len(h_exact),
+        })
+
+    resolved_helpers.sort(key=lambda item: (item["file"], item["sha256"]))
+    bundle_payload = (
+        f"eff={ex_h['effective_instructions_sha256']}|"
+        + "|".join(f"{h['file']}={h['raw_lf_sha256']}" for h in resolved_helpers)
+    )
+    combined_sha = hashlib.sha256(bundle_payload.encode("utf-8")).hexdigest()
+
+    return {
+        "uploaded_skill_file": sp.name,
+        "uploaded_skill_path": str(sp.resolve()),
+        "uploaded_skill_sha256": up_h["raw_lf_sha256"],
+        "executed_skill_file": exec_p.name,
+        "executed_skill_path": str(exec_p.resolve()),
+        "executed_skill_sha256": ex_h["raw_lf_sha256"],
+        "effective_instructions_sha256": ex_h["effective_instructions_sha256"],
+        "effective_instructions_match": (up_h["effective_instructions_sha256"] == ex_h["effective_instructions_sha256"]),
+        "loaded_helper_refs": loaded_refs,
+        "helper_skills": resolved_helpers,
+        "all_loaded_helpers_hashed": (len(resolved_helpers) >= len(loaded_refs)) if loaded_refs else True,
+        "combined_bundle_sha256": combined_sha,
     }

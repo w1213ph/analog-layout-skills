@@ -165,7 +165,10 @@ def _build_variant_pin_offsets(
         g_nets = list(pin_nets.get("G", []))
         d_nets = list(pin_nets.get("D", []))
         s_nets = list(pin_nets.get("S", []))
-        is_quad = (blk.block_type == "diff_pair" and rows >= 2)
+        is_quad = (
+            (blk.block_type == "diff_pair" or bool(blk.unit_params.get("is_diff_gain_pair", False)))
+            and rows >= 2
+        )
         if is_quad and len(g_nets) == 2:
             # 2D quad gates meet in the horizontal central channel and exit left/right symmetrically!
             offs[g_nets[0]].append((round(0.12 * w, 3), round(0.5 * h, 3), "L"))
@@ -278,7 +281,10 @@ def build_shape_curve(
         # Exact row-count contract matching auto_synthesizer.py so materialized MOS rows NEVER overflow their bbox!
         pm_cfg = blk.unit_params.get("plan_match") if isinstance(blk.unit_params.get("plan_match"), dict) else None
         is_2d_quad = (
-            blk.block_type in ("diff_pair", "cascode_stack")
+            (
+                blk.block_type in ("diff_pair", "cascode_stack")
+                or bool(blk.unit_params.get("is_diff_gain_pair", False))
+            )
             and blk.matching_policy == "2D_COMMON_CENTROID"
             and n_active >= 4
             and n_active % 2 == 0
@@ -297,10 +303,10 @@ def build_shape_curve(
             cand_rows = [2]
         elif is_2d_quad:
             cand_rows = [2]
+        elif blk.block_type == "current_mirror" and len(blk.ratios) >= 2 and not has_odd_mirror_branch and n_active >= 10 and n_active % 2 == 0:
+            cand_rows = [2] if n_active > 10 else [1, 2]
         elif blk.block_type in ("current_mirror", "active_load", "cascode_stack", "switch_bank", "cross_coupled") and len(blk.ratios) >= 2 and (has_odd_mirror_branch or n_active <= 10):
             cand_rows = [1]
-        elif blk.block_type == "current_mirror" and len(blk.ratios) >= 2 and not has_odd_mirror_branch and n_active > 10 and n_active % 2 == 0:
-            cand_rows = [2]
         else:
             cand_rows = [1]
             if n_active >= 4 and n_active % 2 == 0:
@@ -655,6 +661,7 @@ def _evaluate_candidate(
     fb = routing_feedback or {}
     net_wt_mult: Dict[str, float] = fb.get("net_weight_multipliers", {})
     pair_boost: Dict[Tuple[str, str], float] = fb.get("block_pair_boost", {})
+    compact_boost: bool = bool(fb.get("compactness_boost", False))
     blk_meta = {b.block_id: b for b in topo.blocks}
 
     cx0 = min(pb.x0 for pb in placed)
@@ -678,10 +685,11 @@ def _evaluate_candidate(
     dev_fp_ratio = min(1.0, block_area_sum / max(core_bb.area, 1e-6))
     void_frac, quad_spread = _compute_device_only_void_and_quads(placed, core_bb)
     ar = outer_bb.width / max(outer_bb.height, 1e-6)
-    if ar < 0.72:
-        ar_penalty = (math.log(ar / 0.72)) ** 2
-    elif ar > 1.42:
-        ar_penalty = (math.log(ar / 1.42)) ** 2
+    ar_lo_comf = 0.42 if compact_boost else 0.58
+    if ar < ar_lo_comf:
+        ar_penalty = (math.log(ar / ar_lo_comf)) ** 2
+    elif ar > 1.55:
+        ar_penalty = (math.log(ar / 1.55)) ** 2
     else:
         ar_penalty = 0.08 * (math.log(ar)) ** 2
 
@@ -847,21 +855,25 @@ def _evaluate_candidate(
     norm_area = core_bb.area / ideal_area
     norm_hpwl = weighted_hpwl / max(math.sqrt(ideal_area) * max(len(net_pts), 1), 1.0)
 
+    area_wt = 18.0 if compact_boost else 2.15
+    void_lin_wt = 24.0 if compact_boost else 8.0
+    aff_wt = 0.15 if compact_boost else 1.45
     total_cost = (
-        2.15 * norm_area
+        area_wt * norm_area
         - 1.15 * dev_fp_ratio
-        + 9.00 * (void_frac ** 2)
+        + 45.0 * (void_frac ** 2)
+        + void_lin_wt * void_frac
         + 2.40 * (quad_spread ** 2)
         + 0.65 * row_cv
         + 2.90 * ar_penalty
         + 2.30 * norm_hpwl
-        + 1.45 * affinity_pen
+        + aff_wt * affinity_pen
         + single_cap_split_pen
         + well_inv_pen
         + pwr_under_pas_pen
         + 0.55 * sym_drift
         + 1.25 * out_in_pen
-        + 2.05 * h_mis
+        + 0.65 * h_mis
         + 120.0 * (overlap_area / max(ideal_area, 1.0))
     )
 
@@ -935,14 +947,19 @@ def _affinity_ordered_core(core_blks: List[FunctionalBlock], topo: TopologyAnaly
     nw = [b for b in core_blks if b.well_domain in ("NW_AVDD", "NW_ISOLATED")]
     others = [b for b in core_blks if b not in psub and b not in passive and b not in nw]
 
+    all_diff_nets = {n for pair in topo.diff_net_pairs for n in pair}
     best_pair: Optional[Tuple[FunctionalBlock, FunctionalBlock]] = None
     best_score = -1.0
     for pb in psub:
+        pb_nets = set(pb.nets)
         for nb in nw:
             w = aff_w.get((pb.block_id, nb.block_id), 0.0)
             if w <= 0.0:
                 continue
-            sc = w - (4.0 if pb.block_type == "bjt_array" else 0.0)
+            shared_diff = len(pb_nets & set(nb.nets) & all_diff_nets)
+            sc = w - (4.0 if pb.block_type == "bjt_array" else 0.0) + (0.60 if shared_diff >= 2 else 0.0)
+            if nb.unit_params.get("needs_dedicated_wpe_nwell", False):
+                sc += 0.25
             if sc > best_score:
                 best_score = sc
                 best_pair = (pb, nb)
@@ -1074,12 +1091,14 @@ def _pack_spine_and_wings(
     ordered_side_blks = sorted(
         side_blks,
         key=lambda b: (
-            2 if b.is_auxiliary else (0 if (mode == "twin_wing" and variant_choices[b.block_id].split_twin_wings and _side_target_y(b) <= core_cy) else 1),
+            2 if b.is_auxiliary else (0 if (mode == "twin_wing" and (variant_choices[b.block_id].split_twin_wings or b.symmetric_partner_block) and _side_target_y(b) <= core_cy) else 1),
             _side_target_y(b),
             -(variant_choices[b.block_id].width_um * variant_choices[b.block_id].height_um),
         ),
     )
-    has_other_side = any(not (mode == "twin_wing" and variant_choices[b.block_id].split_twin_wings) for b in ordered_side_blks)
+    has_other_side = any(not (mode == "twin_wing" and (variant_choices[b.block_id].split_twin_wings or b.symmetric_partner_block)) for b in ordered_side_blks)
+    side_blk_map = {b.block_id: b for b in side_blks}
+    placed_partner_ids: Set[str] = set()
 
     def _pocket_clear(px0: float, py0: float, px1: float, py1: float, pad: float = 1.55) -> bool:
         return not any(
@@ -1183,9 +1202,80 @@ def _pack_spine_and_wings(
             left_y = max(left_y, pdk.snap(y1 + 1.80))
 
     for blk in ordered_side_blks:
+        if blk.block_id in placed_partner_ids:
+            continue
         v = variant_choices[blk.block_id]
         if blk.is_auxiliary:
             _place_aux_clean(blk, v)
+        elif (
+            mode == "twin_wing"
+            and blk.symmetric_partner_block
+            and blk.symmetric_partner_block in side_blk_map
+            and blk.symmetric_partner_block not in placed_partner_ids
+        ):
+            # True mirrored twin partner blocks (e.g. differential Miller cap banks XC_M1 & XC_M2!):
+            # Place canonical-left differential partner on LEFT wing and right partner on RIGHT wing at IDENTICAL Y across X=0!
+            pblk = side_blk_map[blk.symmetric_partner_block]
+            vp = variant_choices[pblk.block_id]
+            use_v = v if (v.width_um * v.height_um <= vp.width_um * vp.height_um) else vp
+            m6_cap_gap = pdk.snap_up(max(iso_gap, (pdk.layer_spacing("M6") + 0.65) if (blk.flavor == "capacitor" and "M6" in pdk.layers) else iso_gap))
+            tgt_y_pair = 0.5 * (_side_target_y(blk) + _side_target_y(pblk))
+            if has_other_side:
+                base_y = max(left_y, right_y)
+            elif tgt_y_pair <= core_cy + 0.15 * max(core_y1 - core_y0, 1.0):
+                base_y = core_y0
+            else:
+                base_y = max(core_y0, tgt_y_pair - 0.5 * use_v.height_um)
+            wy0 = pdk.snap(base_y)
+            wy1 = pdk.snap(wy0 + use_v.height_um)
+            # Tuck twin wings horizontally inward against ONLY the core blocks that actually overlap [wy0, wy1] in Y!
+            # Only require M6 spacing against another capacitor block; MOS/RES core blocks need only standard iso_gap!
+            ov_core = [p for p in placed if p.wing_side == "center" and p.y0 < wy1 + iso_gap and wy0 < p.y1 + iso_gap]
+            ov_has_cap = any(p.flavor == "capacitor" for p in ov_core)
+            wing_gap_cap = m6_cap_gap if ov_has_cap else iso_gap
+            local_x0 = min((p.x0 for p in ov_core), default=core_x0)
+            local_x1 = max((p.x1 for p in ov_core), default=core_x1)
+            local_hw = max(abs(local_x0), abs(local_x1))
+            lx1 = pdk.snap(-local_hw - wing_gap_cap)
+            lx0 = pdk.snap(lx1 - use_v.width_um)
+            rx0 = pdk.snap(local_hw + wing_gap_cap)
+            rx1 = pdk.snap(rx0 + use_v.width_um)
+            # Canonical differential left/right polarity alignment (prevents cross-chip VOUTP/VOUTN & N_M1/N_M2 crossovers!)
+            def _diff_left_votes(b_chk: FunctionalBlock) -> int:
+                sc_v = 0
+                b_ns = set(b_chk.nets)
+                for dna, dnb in topo.diff_net_pairs:
+                    ln_c, rn_c = (dna, dnb) if dna <= dnb else (dnb, dna)
+                    if ln_c in b_ns and rn_c not in b_ns:
+                        sc_v += 1
+                    elif rn_c in b_ns and ln_c not in b_ns:
+                        sc_v -= 1
+                return sc_v
+            lv_a, lv_b = _diff_left_votes(blk), _diff_left_votes(pblk)
+            if lv_a > lv_b:
+                left_b, right_b = blk, pblk
+            elif lv_b > lv_a:
+                left_b, right_b = pblk, blk
+            else:
+                left_b, right_b = (blk, pblk) if blk.block_id <= pblk.block_id else (pblk, blk)
+            placed.append(
+                PlacedBlock(
+                    left_b.block_id, left_b.block_type, left_b.flavor, left_b.well_domain,
+                    lx0, wy0, lx1, wy1, use_v, symmetry_axis_x=0.0, wing_side="left",
+                    nets=list(left_b.nets), devices=list(left_b.devices),
+                )
+            )
+            placed.append(
+                PlacedBlock(
+                    right_b.block_id, right_b.block_type, right_b.flavor, right_b.well_domain,
+                    rx0, wy0, rx1, wy1, use_v, symmetry_axis_x=0.0, wing_side="right",
+                    nets=list(right_b.nets), devices=list(right_b.devices),
+                )
+            )
+            placed_partner_ids.update([left_b.block_id, right_b.block_id])
+            v_step = pdk.snap_up(max(1.65, (pdk.layer_spacing("M6") + 0.65) if (blk.flavor == "capacitor" and "M6" in pdk.layers) else 1.65))
+            left_y = pdk.snap(wy1 + v_step)
+            right_y = pdk.snap(wy1 + v_step)
         elif mode == "twin_wing" and v.split_twin_wings:
             wy0 = pdk.snap(max(left_y, right_y) if has_other_side else (core_cy - 0.5 * v.height_um))
             wy1 = pdk.snap(wy0 + v.height_um)
@@ -1223,8 +1313,9 @@ def _pack_spine_and_wings(
                     nets=list(blk.nets), devices=list(blk.devices),
                 )
             )
-            right_y = pdk.snap(y1 + 1.95)
+            right_y = pdk.snap(y1 + (pdk.snap_up(max(1.95, pdk.layer_spacing("M6") + 0.65)) if (blk.flavor == "capacitor" and "M6" in pdk.layers) else 1.95))
         else:
+            cap_v_sp = pdk.snap_up(max(1.90, pdk.layer_spacing("M6") + 0.65)) if (blk.flavor == "capacitor" and "M6" in pdk.layers) else 1.90
             if right_y <= left_y:
                 rx0 = pdk.snap(core_x1 + iso_gap)
                 rx1 = pdk.snap(rx0 + v.width_um)
@@ -1237,7 +1328,7 @@ def _pack_spine_and_wings(
                         nets=list(blk.nets), devices=list(blk.devices),
                     )
                 )
-                right_y = pdk.snap(y1 + 1.90)
+                right_y = pdk.snap(y1 + cap_v_sp)
             else:
                 lx1 = pdk.snap(core_x0 - iso_gap)
                 lx0 = pdk.snap(lx1 - v.width_um)
@@ -1250,7 +1341,7 @@ def _pack_spine_and_wings(
                         nets=list(blk.nets), devices=list(blk.devices),
                     )
                 )
-                left_y = pdk.snap(y1 + 1.90)
+                left_y = pdk.snap(y1 + cap_v_sp)
 
     # Real-IP Top Full-Width Cap-Band Interlock (e.g. wide PMOS mirror spanning across both active spine & side passive wing,
     # eliminating the empty vertical chasm beside narrower active rows when one top row is >1.35x wider than the spine below!):
@@ -1294,6 +1385,7 @@ def _compact_placed_2d(
     placed: List[PlacedBlock],
     pdk: PDKProfile,
     min_gap: Optional[float] = None,
+    partner_pairs: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> List[PlacedBlock]:
     """Constraint-preserving 2D gravity + joint symmetric inward compaction (PDK-calibrated gaps!)."""
     if len(placed) <= 1:
@@ -1302,6 +1394,7 @@ def _compact_placed_2d(
     is_int_mos = (str(pdk.devices.get("pmos", {}).get("mos_sd_style", "internal")) != "external_both")
     g_diff = pdk.snap_up(max(2.50 if is_int_mos else 2.05, g_same + 0.75))
     g_nw_sep = pdk.snap_up(max(3.50, pdk.layer_spacing("NW") + 2.10))
+    g_cap_sep = pdk.snap_up(max(g_same, (pdk.layer_spacing("M6") + 0.75) if "M6" in pdk.layers else g_same))
 
     out = [
         PlacedBlock(
@@ -1312,7 +1405,7 @@ def _compact_placed_2d(
         for pb in placed
     ]
 
-    # Detect explicit paired twin wings (_L / _R) so they ALWAYS move jointly with identical (dx, dy)!
+    # Detect explicit paired twin wings (_L / _R) AND symmetric_partner_block pairs so they ALWAYS move jointly!
     pair_of: Dict[int, int] = {}
     id_to_idx = {b.block_id: i for i, b in enumerate(out)}
     for i, b in enumerate(out):
@@ -1322,6 +1415,11 @@ def _compact_placed_2d(
                 j = id_to_idx[partner_id]
                 pair_of[i] = j
                 pair_of[j] = i
+    for pa_id, pb_id in (partner_pairs or ()):
+        if pa_id in id_to_idx and pb_id in id_to_idx:
+            ia, ib = id_to_idx[pa_id], id_to_idx[pb_id]
+            pair_of[ia] = ib
+            pair_of[ib] = ia
 
     # 1. Gravity pass downward keeping strict well-seam separation & joint twin movement
     order_y = sorted(range(len(out)), key=lambda i: out[i].y0)
@@ -1340,7 +1438,9 @@ def _compact_placed_2d(
                 o = out[other_i]
                 if o.y0 >= b.y0 + 0.05:
                     continue
-                if b.well_domain != o.well_domain:
+                if b.flavor == "capacitor" and o.flavor == "capacitor":
+                    req_g = g_cap_sep
+                elif b.well_domain != o.well_domain:
                     req_g = g_diff
                 elif b.well_domain in ("NW_AVDD", "NW_ISOLATED") and (b.needs_dedicated_nw or o.needs_dedicated_nw):
                     req_g = g_nw_sep
@@ -1382,7 +1482,7 @@ def _compact_placed_2d(
                     if oi in (idx, j):
                         continue
                     if side_b.y0 < o.y1 + g_same and o.y0 < side_b.y1 + g_same:
-                        req_g = g_diff if (side_b.well_domain != o.well_domain) else g_same
+                        req_g = g_cap_sep if (side_b.flavor == "capacitor" and o.flavor == "capacitor") else (g_diff if (side_b.well_domain != o.well_domain) else g_same)
                         if d_sgn > 0 and o.x0 >= side_b.x1 - 0.05:
                             max_in = min(max_in, max(0.0, o.x0 - req_g - side_b.x1))
                         elif d_sgn < 0 and o.x1 <= side_b.x0 + 0.05:
@@ -1402,7 +1502,7 @@ def _compact_placed_2d(
             if other_i == idx:
                 continue
             if b.y0 < o.y1 + g_same and o.y0 < b.y1 + g_same:
-                req_g = g_diff if (b.well_domain != o.well_domain) else g_same
+                req_g = g_cap_sep if (b.flavor == "capacitor" and o.flavor == "capacitor") else (g_diff if (b.well_domain != o.well_domain) else g_same)
                 if target_dir < 0 and o.x1 <= b.x0 + 0.05:
                     cand_lim = o.x1 + req_g
                     limit_x = cand_lim if limit_x is None else max(limit_x, cand_lim)
@@ -1429,13 +1529,63 @@ def _pack_slicing_2d_bands(
     variant_choices: Dict[str, SoftVariant],
 ) -> List[PlacedBlock]:
     """Well-coherent 2D Horizontal-Band Slicing Interlock + Joint Compaction (zero well interleaving!)."""
-    # Keep differential & cross-coupled pairs centered on X=0 AND strictly enforce well-band ordering:
+    # Keep differential, cross-coupled, and self-symmetric blocks (when circuit has diff pairs) centered on X=0,
+    # keep mirrored twin partner pairs (e.g. differential Miller cap banks) paired in ONE symmetric horizontal band,
+    # and strictly enforce well-band ordering:
     #   PSUB bands (bottom) -> PASSIVE seam bands (middle) -> NW_AVDD bands (top)
-    # Large single-ended passives placed side-by-side with active bands or tucked cleanly, NEVER blocking AVSS/AVDD!
+    has_diff_circuit = bool(topo.diff_net_pairs)
+    all_blk_map = {b.block_id: b for row in band_groups for b in row}
+    # Normalize variant_choices for symmetric_partner_block pairs so twin caps ALWAYS share identical footprint!
+    eff_variants = dict(variant_choices)
+    partner_seen: Set[str] = set()
+    partner_band_inserted: Set[str] = set()
+    for b_id, b_obj in all_blk_map.items():
+        if b_id in partner_seen or not b_obj.symmetric_partner_block or b_obj.symmetric_partner_block not in all_blk_map:
+            continue
+        pb_obj = all_blk_map[b_obj.symmetric_partner_block]
+        va, vb = eff_variants[b_id], eff_variants[pb_obj.block_id]
+        shared_v = va if (va.width_um * va.height_um <= vb.width_um * vb.height_um) else vb
+        eff_variants[b_id] = shared_v
+        eff_variants[pb_obj.block_id] = shared_v
+        partner_seen.update([b_id, pb_obj.block_id])
+
+    def _diff_left_votes_band(b_chk: FunctionalBlock) -> int:
+        sc_v = 0
+        b_ns = set(b_chk.nets)
+        for dna, dnb in topo.diff_net_pairs:
+            ln_c, rn_c = (dna, dnb) if dna <= dnb else (dnb, dna)
+            if ln_c in b_ns and rn_c not in b_ns:
+                sc_v += 1
+            elif rn_c in b_ns and ln_c not in b_ns:
+                sc_v -= 1
+        return sc_v
+
     norm_bands: List[List[FunctionalBlock]] = []
     for row_blks in band_groups:
-        sym_core = [b for b in row_blks if b.block_type in ("diff_pair", "cross_coupled")]
-        others = [b for b in row_blks if b.block_type not in ("diff_pair", "cross_coupled")]
+        # First peel out any symmetric_partner_block twins into ONE mirrored [left_b, right_b] band!
+        rem_blks: List[FunctionalBlock] = []
+        for b in row_blks:
+            if b.symmetric_partner_block and b.symmetric_partner_block in all_blk_map:
+                if b.block_id not in partner_band_inserted:
+                    pb_obj = all_blk_map[b.symmetric_partner_block]
+                    lva, lvb = _diff_left_votes_band(b), _diff_left_votes_band(pb_obj)
+                    if lva > lvb:
+                        lb, rb = b, pb_obj
+                    elif lvb > lva:
+                        lb, rb = pb_obj, b
+                    else:
+                        lb, rb = (b, pb_obj) if b.block_id <= pb_obj.block_id else (pb_obj, b)
+                    norm_bands.append([lb, rb])
+                    partner_band_inserted.update([lb.block_id, rb.block_id])
+            else:
+                rem_blks.append(b)
+        sym_core = [
+            b for b in rem_blks
+            if b.block_type in ("diff_pair", "cross_coupled")
+            or bool(b.unit_params.get("is_diff_gain_pair", False))
+            or (has_diff_circuit and b.symmetry_self)
+        ]
+        others = [b for b in rem_blks if b not in sym_core]
         for scb in sym_core:
             norm_bands.append([scb])
         if others:
@@ -1481,36 +1631,47 @@ def _pack_slicing_2d_bands(
             else:
                 band_gap = 1.45
             cur_y = pdk.snap(cur_y + band_gap)
-        tot_w = sum(variant_choices[b.block_id].width_um for b in row_blks) + col_gap * max(0, len(row_blks) - 1)
-        band_h = max(variant_choices[b.block_id].height_um for b in row_blks)
+        band_has_multi_cap = sum(1 for b in row_blks if b.flavor == "capacitor") >= 2
+        row_col_gap = pdk.snap_up(max(col_gap, (pdk.layer_spacing("M6") + 0.75) if "M6" in pdk.layers else col_gap)) if band_has_multi_cap else col_gap
+        tot_w = sum(eff_variants[b.block_id].width_um for b in row_blks) + row_col_gap * max(0, len(row_blks) - 1)
+        band_h = max(eff_variants[b.block_id].height_um for b in row_blks)
         cur_x = pdk.snap(-0.5 * tot_w)
         for blk in row_blks:
-            v = variant_choices[blk.block_id]
+            v = eff_variants[blk.block_id]
             x0 = pdk.snap(cur_x)
             x1 = pdk.snap(cur_x + v.width_um)
             y0 = pdk.snap(cur_y)
             y1 = pdk.snap(y0 + v.height_um)
-            is_sym_center = (len(row_blks) == 1) or (blk.block_type in ("diff_pair", "cross_coupled"))
+            is_sym_center = (
+                (len(row_blks) == 1)
+                or (blk.block_type in ("diff_pair", "cross_coupled"))
+                or bool(blk.unit_params.get("is_diff_gain_pair", False))
+            )
             side = "center" if is_sym_center else ("left" if x1 <= 0.5 else ("right" if x0 >= -0.5 else "center"))
             placed.append(
                 PlacedBlock(
                     blk.block_id, blk.block_type, blk.flavor, blk.well_domain,
                     x0, y0, x1, y1, v,
-                    symmetry_axis_x=0.0 if is_sym_center else None,
+                    symmetry_axis_x=0.0 if (is_sym_center or blk.symmetric_partner_block) else None,
                     wing_side=side,
                     nets=list(blk.nets), devices=list(blk.devices),
                     needs_dedicated_nw=bool(blk.unit_params.get("needs_dedicated_wpe_nwell", False)),
                 )
             )
-            cur_x = pdk.snap(x1 + col_gap)
+            cur_x = pdk.snap(x1 + row_col_gap)
         cur_y = pdk.snap(cur_y + band_h)
         prev_zone = cur_zone
         prev_band_ded_nw = cur_band_ded_nw
-    return _compact_placed_2d(placed, pdk)
+    sym_partner_pairs = [
+        tuple(sorted([b.block_id, b.symmetric_partner_block]))
+        for b in topo.blocks
+        if b.symmetric_partner_block
+    ]
+    return _compact_placed_2d(placed, pdk, partner_pairs=sym_partner_pairs)
 
 
 def _cand_signature(cand: FloorplanCandidate) -> Tuple[Any, ...]:
-    """Structural fingerprint for deduplicating diverse archive candidates."""
+    """Coarse structural fingerprint for deduplicating SA archive states inside one family."""
     return tuple(
         (
             pb.block_id,
@@ -1518,6 +1679,22 @@ def _cand_signature(cand: FloorplanCandidate) -> Tuple[Any, ...]:
             pb.variant.variant_id,
             int(round(pb.x0 / 2.0)),
             int(round(pb.y0 / 2.0)),
+        )
+        for pb in sorted(cand.placed_blocks, key=lambda b: b.block_id)
+    )
+
+
+def _exact_cand_signature(cand: FloorplanCandidate) -> Tuple[Any, ...]:
+    """Exact snapped floorplan fingerprint for cross-family deduplication (never drops distinct family winners!)."""
+    return tuple(
+        (
+            pb.block_id,
+            pb.wing_side,
+            pb.variant.variant_id,
+            round(pb.x0, 2),
+            round(pb.y0, 2),
+            round(pb.x1, 2),
+            round(pb.y1, 2),
         )
         for pb in sorted(cand.placed_blocks, key=lambda b: b.block_id)
     )
@@ -1549,8 +1726,10 @@ def solve_floorplans(
     non_twin_curves: Dict[str, List[SoftVariant]] = {
         bid: ([v for v in vl if not v.split_twin_wings] or vl) for bid, vl in curves.items()
     }
+    twin_partner_ids = {b.block_id for b in topo.blocks if b.symmetric_partner_block}
     twin_pref_curves: Dict[str, List[SoftVariant]] = {
-        bid: ([v for v in vl if v.split_twin_wings] or vl) for bid, vl in curves.items()
+        bid: (non_twin_curves[bid] if bid in twin_partner_ids else ([v for v in vl if v.split_twin_wings] or vl))
+        for bid, vl in curves.items()
     }
 
     family_archives: Dict[str, Dict[Tuple[Any, ...], FloorplanCandidate]] = {
@@ -1740,28 +1919,90 @@ def solve_floorplans(
         if not improved:
             break
 
-    # Pin-Aware Fast Pre-Routing Screen across ALL top archived candidates in every family!
+    # Pin-Aware Fast Pre-Routing Screen across ALL top archived candidates in every family,
+    # deduplicating structural signatures across families so top_k delivers genuinely distinct floorplans!
     best_by_family: Dict[str, FloorplanCandidate] = {}
     extra_runners: List[FloorplanCandidate] = []
+    seen_promoted_sigs: Set[Tuple[Any, ...]] = set()
     total_prescreened = 0
+    pr_wt = 0.15 if (routing_feedback and routing_feedback.get("compactness_boost")) else 0.45
     for fam, arc in family_archives.items():
         pool = sorted(arc.values(), key=lambda c: c.total_cost)[:pre_screen_per_family]
         for c in pool:
             pr = _fast_preroute_screen(c, topo, pdk)
             c.metrics.update(pr)
-            c.total_cost = round(c.total_cost + 0.45 * pr["preroute_pen"], 4)
+            c.total_cost = round(c.total_cost + pr_wt * pr["preroute_pen"], 4)
             total_prescreened += 1
         pool.sort(key=lambda c: c.total_cost)
         if pool:
-            best_by_family[fam] = pool[0]
-            for idx_r, runner in enumerate(pool[1:3], start=2):
-                runner.name = f"{runner.name}_ALT{idx_r}"
-                extra_runners.append(runner)
+            chosen_f = None
+            for idx_p, cand_p in enumerate(pool):
+                sig_p = _exact_cand_signature(cand_p)
+                if sig_p not in seen_promoted_sigs:
+                    chosen_f = cand_p
+                    seen_promoted_sigs.add(sig_p)
+                    if idx_p > 0:
+                        chosen_f.name = f"{chosen_f.name}_DIVERSE{idx_p + 1}"
+                    break
+            if chosen_f is None:
+                chosen_f = pool[0]
+            # Final 1-opt polish on the promoted pre-routed winner (guarantees the promoted candidate is a true
+            # local optimum of `base_cost + 0.45 * preroute_pen`, not an unpolished intermediate SA snapshot!).
+            if fam in ("SYMMETRIC_SPINE_WING", "SINGLE_SIDE_PASSIVE_FLOW"):
+                pack_mode_p = "twin_wing" if fam == "SYMMETRIC_SPINE_WING" else "single_side_right"
+                pool_curves_p = twin_pref_curves if fam == "SYMMETRIC_SPINE_WING" else non_twin_curves
+                cur_v_p = {
+                    (pb.block_id[:-2] if pb.block_id.endswith(("_L", "_R")) else pb.block_id): pb.variant
+                    for pb in chosen_f.placed_blocks
+                }
+                if all(b.block_id in cur_v_p for b in topo.blocks):
+                    for blk_p in topo.blocks:
+                        opts_p = pool_curves_p.get(blk_p.block_id, [])
+                        if len(opts_p) <= 1:
+                            continue
+                        for opt_p in opts_p:
+                            if opt_p.variant_id == cur_v_p[blk_p.block_id].variant_id:
+                                continue
+                            nv_p = dict(cur_v_p)
+                            nv_p[blk_p.block_id] = opt_p
+                            cand_opt = _evaluate_candidate(
+                                chosen_f.name, fam,
+                                _pack_spine_and_wings(topo, curves, pdk, pack_mode_p, nv_p), topo, pdk,
+                                routing_feedback=routing_feedback,
+                            )
+                            pr_opt = _fast_preroute_screen(cand_opt, topo, pdk)
+                            cand_opt.metrics.update(pr_opt)
+                            cand_opt.total_cost = round(cand_opt.total_cost + pr_wt * pr_opt["preroute_pen"], 4)
+                            if cand_opt.total_cost < chosen_f.total_cost - 1e-6:
+                                sig_opt = _exact_cand_signature(cand_opt)
+                                if sig_opt not in seen_promoted_sigs:
+                                    seen_promoted_sigs.add(sig_opt)
+                                    chosen_f = cand_opt
+                                    cur_v_p = nv_p
+            best_by_family[fam] = chosen_f
+            for idx_r, runner in enumerate(pool[1:4], start=2):
+                sig_r = _exact_cand_signature(runner)
+                if sig_r not in seen_promoted_sigs:
+                    seen_promoted_sigs.add(sig_r)
+                    runner.name = f"{runner.name}_ALT{idx_r}"
+                    extra_runners.append(runner)
 
     ranked = sorted(best_by_family.values(), key=lambda c: c.total_cost)
     if top_k > len(ranked):
         extra_runners.sort(key=lambda c: c.total_cost)
         ranked.extend(extra_runners[: (top_k - len(ranked))])
+    # Also ensure if two family winners collapsed to identical snapped coordinates, swap in a structurally distinct runner!
+    dedup_ranked: List[FloorplanCandidate] = []
+    seen_out_sigs: Set[Tuple[Any, ...]] = set()
+    for c in ranked + sorted(extra_runners, key=lambda x: x.total_cost):
+        sig_c = _exact_cand_signature(c)
+        if sig_c not in seen_out_sigs:
+            seen_out_sigs.add(sig_c)
+            dedup_ranked.append(c)
+        if len(dedup_ranked) >= top_k:
+            break
+    if dedup_ranked:
+        ranked = dedup_ranked
     for c in ranked:
         c.metrics["prescreened_candidates_total"] = float(total_prescreened)
     if ranked:

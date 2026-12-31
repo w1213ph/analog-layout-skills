@@ -958,6 +958,205 @@ def analyze_circuit_topology(
                 target_blk.unit_params["needs_dedicated_wpe_nwell"] = True
 
     # ------------------------------------------------------------------
+    # 5.6 Pure-Graph Differential Signal Propagation (BEFORE Step 6/7!)
+    #     Promotes topologically isomorphic differential-pair drain pairs and
+    #     propagates them through matched gate-driven / cascode stages so BOTH
+    #     2nd-stage differential gain pairs and twin Miller caps are paired!
+    # ------------------------------------------------------------------
+    def _net_topo_sig(n_chk: str) -> Tuple[Tuple[str, str, int], ...]:
+        cnt_t: Dict[Tuple[str, str], int] = defaultdict(int)
+        for d_c in active_devs:
+            dk_c = f"{flavors.get(d_c.inst_path, '')}:{d_c.model.lower()}"
+            for tk_c, tn_c in d_c.terminals.items():
+                if tn_c == n_chk:
+                    cnt_t[(dk_c, tk_c)] += 1
+        return tuple(sorted((k[0], k[1], v) for k, v in cnt_t.items()))
+
+    existing_diff_flat = {n for pair in diff_net_pairs for n in pair}
+    for da_n, db_n, _ in diff_drain_pairs:
+        if (
+            da_n and db_n and da_n != db_n
+            and da_n not in supply_set and db_n not in supply_set
+            and da_n not in existing_diff_flat and db_n not in existing_diff_flat
+            and _net_topo_sig(da_n) == _net_topo_sig(db_n)
+            and (da_n in port_set) == (db_n in port_set)
+        ):
+            dpair = tuple(sorted([da_n, db_n]))
+            if dpair not in diff_net_pairs:
+                diff_net_pairs.append(dpair)
+                existing_diff_flat.update(dpair)
+
+    propagated = True
+    while propagated:
+        propagated = False
+        for na, nb in list(diff_net_pairs):
+            ga_devs = [m_l for m_l in logical_mos if m_l.g_net == na]
+            gb_devs = [m_l for m_l in logical_mos if m_l.g_net == nb]
+            for da_m in ga_devs:
+                da_d = da_m.d_net
+                if not da_d or da_d in supply_set or da_d in existing_diff_flat:
+                    continue
+                cands_b = [
+                    db_m for db_m in gb_devs
+                    if db_m.flavor == da_m.flavor
+                    and db_m.model == da_m.model
+                    and abs(db_m.total_w_eff - da_m.total_w_eff) <= 1e-2
+                    and abs(db_m.l_um - da_m.l_um) <= 1e-3
+                    and db_m.s_net == da_m.s_net
+                    and db_m.b_net == da_m.b_net
+                    and db_m.d_net not in ("", da_d)
+                    and db_m.d_net not in supply_set
+                    and db_m.d_net not in existing_diff_flat
+                ]
+                if len(cands_b) == 1:
+                    db_d = cands_b[0].d_net
+                    if _net_topo_sig(da_d) == _net_topo_sig(db_d) and (da_d in port_set) == (db_d in port_set):
+                        dpair = tuple(sorted([da_d, db_d]))
+                        if dpair not in diff_net_pairs:
+                            diff_net_pairs.append(dpair)
+                            existing_diff_flat.update(dpair)
+                            propagated = True
+            sa_devs = [m_l for m_l in logical_mos if m_l.s_net == na]
+            sb_devs = [m_l for m_l in logical_mos if m_l.s_net == nb]
+            for da_m in sa_devs:
+                da_d = da_m.d_net
+                if not da_d or da_d in supply_set or da_d in existing_diff_flat:
+                    continue
+                cands_b = [
+                    db_m for db_m in sb_devs
+                    if db_m.flavor == da_m.flavor
+                    and db_m.model == da_m.model
+                    and abs(db_m.total_w_eff - da_m.total_w_eff) <= 1e-2
+                    and abs(db_m.l_um - da_m.l_um) <= 1e-3
+                    and db_m.g_net == da_m.g_net
+                    and db_m.b_net == da_m.b_net
+                    and db_m.d_net not in ("", da_d)
+                    and db_m.d_net not in supply_set
+                    and db_m.d_net not in existing_diff_flat
+                ]
+                if len(cands_b) == 1:
+                    db_d = cands_b[0].d_net
+                    if _net_topo_sig(da_d) == _net_topo_sig(db_d) and (da_d in port_set) == (db_d in port_set):
+                        dpair = tuple(sorted([da_d, db_d]))
+                        if dpair not in diff_net_pairs:
+                            diff_net_pairs.append(dpair)
+                            existing_diff_flat.update(dpair)
+                            propagated = True
+
+    diff_partner_pre: Dict[str, str] = {}
+    for na, nb in diff_net_pairs:
+        diff_partner_pre[na] = nb
+        diff_partner_pre[nb] = na
+
+    # ------------------------------------------------------------------
+    # 5.7 Pure-Graph Paired Differential Gain Stages & Diff-Pair Diode Loads
+    #     Prevents 2nd-stage differential CS amplifiers (e.g. XM_G1/XM_G2) from
+    #     splitting into asymmetric solo blocks and keeps secondary diff-pair diode
+    #     loads (e.g. CMFB XM_CML1/XM_CML2) paired as matched active loads!
+    # ------------------------------------------------------------------
+    for i in range(len(logical_mos)):
+        a = logical_mos[i]
+        if a.lid in claimed_lids or a.s_net not in supply_set or a.g_net == a.d_net:
+            continue
+        partner_g = diff_partner_pre.get(a.g_net)
+        partner_d = diff_partner_pre.get(a.d_net)
+        if not partner_g and not partner_d:
+            continue
+        for j in range(i + 1, len(logical_mos)):
+            b = logical_mos[j]
+            if b.lid in claimed_lids or b.g_net == b.d_net:
+                continue
+            if (
+                a.flavor == b.flavor
+                and a.model == b.model
+                and abs(a.l_um - b.l_um) <= 0.02
+                and a.s_net == b.s_net
+                and a.b_net == b.b_net
+                and 0.85 <= (a.total_w_eff / max(b.total_w_eff, 1e-6)) <= 1.18
+                and (
+                    (partner_g and b.g_net == partner_g and a.d_net != b.d_net)
+                    or (partner_d and b.d_net == partner_d and a.g_net != b.g_net)
+                )
+            ):
+                claimed_lids.update([a.lid, b.lid])
+                tie = primary_vdd if a.flavor == "pmos" else primary_vss
+                drives_out = (a.d_net in port_set and a.d_net not in supply_set) or (b.d_net in port_set and b.d_net not in supply_set)
+                tot_u = a.phys_units + b.phys_units
+                pol_dg = "2D_COMMON_CENTROID" if (a.phys_units == b.phys_units and tot_u >= 4 and tot_u % 2 == 0) else "PAIRED_ZERO_LOD_ABBA"
+                blocks.append(
+                    FunctionalBlock(
+                        block_id=_next_id("DGAIN"),
+                        block_type="gain_stage",
+                        flavor=a.flavor,
+                        devices=a.insts + b.insts,
+                        ratios={"P": a.phys_units, "N": b.phys_units},
+                        unit_params={
+                            "fw_um": a.unit_fw_um,
+                            "l_um": a.l_um,
+                            "nf": a.unit_nf,
+                            "physical_unit_count": tot_u,
+                            "total_w_um": round(a.total_w_eff + b.total_w_eff, 4),
+                            "is_diff_gain_pair": True,
+                        },
+                        matching_policy=pol_dg,
+                        sd_sharing=True,
+                        requires_dummies=True,
+                        dummy_tie_net=tie,
+                        symmetry_self=True,
+                        well_domain="NW_AVDD" if a.flavor == "pmos" else "PSUB",
+                        stage_index=3 if drives_out else 2,
+                        nets=sorted({a.d_net, a.g_net, a.s_net, b.d_net, b.g_net, b.s_net}),
+                        high_swing_output=drives_out,
+                    )
+                )
+                break
+
+    for da_net, db_net, dp_bid in diff_drain_pairs:
+        cands_a = [m for m in logical_mos if m.lid not in claimed_lids and m.d_net == da_net and m.g_net == da_net and m.s_net in supply_set]
+        cands_b = [m for m in logical_mos if m.lid not in claimed_lids and m.d_net == db_net and m.g_net == db_net and m.s_net in supply_set]
+        matched_dl = False
+        for a in cands_a:
+            for b in cands_b:
+                if (
+                    a.lid != b.lid
+                    and a.flavor == b.flavor
+                    and a.model == b.model
+                    and abs(a.l_um - b.l_um) <= 0.02
+                    and a.s_net == b.s_net
+                    and 0.85 <= (a.total_w_eff / max(b.total_w_eff, 1e-6)) <= 1.18
+                ):
+                    claimed_lids.update([a.lid, b.lid])
+                    tie = primary_vdd if a.flavor == "pmos" else primary_vss
+                    blocks.append(
+                        FunctionalBlock(
+                            block_id=_next_id("LOAD"),
+                            block_type="active_load",
+                            flavor=a.flavor,
+                            devices=a.insts + b.insts,
+                            ratios={"L": a.phys_units, "R": b.phys_units},
+                            unit_params={
+                                "fw_um": a.unit_fw_um,
+                                "l_um": a.l_um,
+                                "nf": a.unit_nf,
+                                "physical_unit_count": a.phys_units + b.phys_units,
+                                "total_w_um": round(a.total_w_eff + b.total_w_eff, 4),
+                            },
+                            matching_policy="PAIRED_ZERO_LOD_ABBA",
+                            sd_sharing=True,
+                            requires_dummies=True,
+                            dummy_tie_net=tie,
+                            symmetry_self=True,
+                            well_domain="NW_AVDD" if a.flavor == "pmos" else "PSUB",
+                            stage_index=2,
+                            nets=sorted({a.d_net, a.g_net, a.s_net, b.d_net, b.g_net, b.s_net}),
+                        )
+                    )
+                    matched_dl = True
+                    break
+            if matched_dl:
+                break
+
+    # ------------------------------------------------------------------
     # 6. Remaining Active MOS -> Gain Stage (output/power) vs. Auxiliary/Startup
     # ------------------------------------------------------------------
     # Identify core nets already touched by matched blocks (and diff-pair tail nets!)
@@ -1159,6 +1358,31 @@ def analyze_circuit_topology(
                     nets=sorted({na, nb}),
                 )
             )
+        # Explicitly link twin differential capacitor banks (whose terminals are differential partner nets!)
+        # into symmetric mirror partner pairs so Engine 4 places them at identical Y across X=0!
+        cap_blks_created = [b for b in blocks if b.block_type == "cap_bank"]
+        for ci in range(len(cap_blks_created)):
+            ca = cap_blks_created[ci]
+            if ca.symmetric_partner_block:
+                continue
+            for cj in range(ci + 1, len(cap_blks_created)):
+                cb = cap_blks_created[cj]
+                if cb.symmetric_partner_block:
+                    continue
+                if ca.unit_params.get("total_units") != cb.unit_params.get("total_units"):
+                    continue
+                if (
+                    abs(float(ca.unit_params.get("unit_w_um", 0.0)) - float(cb.unit_params.get("unit_w_um", 0.0))) <= 0.05
+                    and abs(float(ca.unit_params.get("unit_l_um", 0.0)) - float(cb.unit_params.get("unit_l_um", 0.0))) <= 0.05
+                    and any(diff_partner_pre.get(na_k) in cb.nets for na_k in ca.nets)
+                ):
+                    ca.symmetric_partner_block = cb.block_id
+                    cb.symmetric_partner_block = ca.block_id
+                    ca.matching_policy = "MIRRORED_TWIN_WINGS"
+                    cb.matching_policy = "MIRRORED_TWIN_WINGS"
+                    ca.symmetry_self = False
+                    cb.symmetry_self = False
+                    break
 
     bjt_devs = [d for d in active_devs if flavors[d.inst_path] == "bjt"]
     if bjt_devs:
@@ -1240,102 +1464,15 @@ def analyze_circuit_topology(
     for grp in isomorphic_tile_groups:
         if len(grp) == 2:
             bmap = {b.block_id: b for b in blocks}
-            bmap[grp[0]].symmetric_partner_block = grp[1]
-            bmap[grp[1]].symmetric_partner_block = grp[0]
+            b0, b1 = bmap[grp[0]], bmap[grp[1]]
+            if (not b0.symmetry_self) and (not b1.symmetry_self) and (not b0.symmetric_partner_block) and (not b1.symmetric_partner_block):
+                b0.symmetric_partner_block = grp[1]
+                b1.symmetric_partner_block = grp[0]
 
     # ------------------------------------------------------------------
     # 9. Net Classification, High-Z Detection, Shielding & M1-M3 Layer Policy
+    #    (Differential signal propagation already ran in Step 5.6!)
     # ------------------------------------------------------------------
-    # Promote topologically isomorphic differential-pair drain pairs (e.g., StrongARM N_DN/N_DP,
-    # Double-Tail N_FN/N_FP, fully-differential / cascode internal drain pairs) into diff_net_pairs
-    # so Engine 5 applies exact mirror co-routing (eliminating dynamic Vos from xRC imbalance!).
-    # Single-ended diode-mirror drains (e.g. OTA ND vs VOUT) naturally differ in signature and are NOT promoted.
-    def _net_topo_sig(n_chk: str) -> Tuple[Tuple[str, str, int], ...]:
-        cnt_t: Dict[Tuple[str, str], int] = defaultdict(int)
-        for d_c in active_devs:
-            dk_c = f"{flavors.get(d_c.inst_path, '')}:{d_c.model.lower()}"
-            for tk_c, tn_c in d_c.terminals.items():
-                if tn_c == n_chk:
-                    cnt_t[(dk_c, tk_c)] += 1
-        return tuple(sorted((k[0], k[1], v) for k, v in cnt_t.items()))
-
-    existing_diff_flat = {n for pair in diff_net_pairs for n in pair}
-    for da_n, db_n, _ in diff_drain_pairs:
-        if (
-            da_n and db_n and da_n != db_n
-            and da_n not in supply_set and db_n not in supply_set
-            and da_n not in existing_diff_flat and db_n not in existing_diff_flat
-            and _net_topo_sig(da_n) == _net_topo_sig(db_n)
-            and (da_n in port_set) == (db_n in port_set)
-        ):
-            dpair = tuple(sorted([da_n, db_n]))
-            if dpair not in diff_net_pairs:
-                diff_net_pairs.append(dpair)
-                existing_diff_flat.update(dpair)
-
-    # Pure-graph multi-stage differential signal propagation (ZERO net-name hardcoding!):
-    # Propagate established differential pairs through identical matched logical MOS stages (e.g. 2nd-stage
-    # common-source gain pairs XM_G1/XM_G2 driven by N_M1/N_M2 -> VOUTN/VOUTP, or cascode stages)
-    # whenever both drains are distinct non-supply topologically isomorphic nodes.
-    propagated = True
-    while propagated:
-        propagated = False
-        for na, nb in list(diff_net_pairs):
-            # Case A: Gate-driven differential stage (G_a=na, G_b=nb, identical model/size/S/B -> distinct isomorphic drains)
-            ga_devs = [m_l for m_l in logical_mos if m_l.g_net == na]
-            gb_devs = [m_l for m_l in logical_mos if m_l.g_net == nb]
-            for da_m in ga_devs:
-                da_d = da_m.d_net
-                if not da_d or da_d in supply_set or da_d in existing_diff_flat:
-                    continue
-                cands_b = [
-                    db_m for db_m in gb_devs
-                    if db_m.flavor == da_m.flavor
-                    and db_m.model == da_m.model
-                    and abs(db_m.total_w_eff - da_m.total_w_eff) <= 1e-2
-                    and abs(db_m.l_um - da_m.l_um) <= 1e-3
-                    and db_m.s_net == da_m.s_net
-                    and db_m.b_net == da_m.b_net
-                    and db_m.d_net not in ("", da_d)
-                    and db_m.d_net not in supply_set
-                    and db_m.d_net not in existing_diff_flat
-                ]
-                if len(cands_b) == 1:
-                    db_d = cands_b[0].d_net
-                    if _net_topo_sig(da_d) == _net_topo_sig(db_d) and (da_d in port_set) == (db_d in port_set):
-                        dpair = tuple(sorted([da_d, db_d]))
-                        if dpair not in diff_net_pairs:
-                            diff_net_pairs.append(dpair)
-                            existing_diff_flat.update(dpair)
-                            propagated = True
-            # Case B: Source-driven differential cascode stage (S_a=na, S_b=nb, identical model/size/G/B -> distinct isomorphic drains)
-            sa_devs = [m_l for m_l in logical_mos if m_l.s_net == na]
-            sb_devs = [m_l for m_l in logical_mos if m_l.s_net == nb]
-            for da_m in sa_devs:
-                da_d = da_m.d_net
-                if not da_d or da_d in supply_set or da_d in existing_diff_flat:
-                    continue
-                cands_b = [
-                    db_m for db_m in sb_devs
-                    if db_m.flavor == da_m.flavor
-                    and db_m.model == da_m.model
-                    and abs(db_m.total_w_eff - da_m.total_w_eff) <= 1e-2
-                    and abs(db_m.l_um - da_m.l_um) <= 1e-3
-                    and db_m.g_net == da_m.g_net
-                    and db_m.b_net == da_m.b_net
-                    and db_m.d_net not in ("", da_d)
-                    and db_m.d_net not in supply_set
-                    and db_m.d_net not in existing_diff_flat
-                ]
-                if len(cands_b) == 1:
-                    db_d = cands_b[0].d_net
-                    if _net_topo_sig(da_d) == _net_topo_sig(db_d) and (da_d in port_set) == (db_d in port_set):
-                        dpair = tuple(sorted([da_d, db_d]))
-                        if dpair not in diff_net_pairs:
-                            diff_net_pairs.append(dpair)
-                            existing_diff_flat.update(dpair)
-                            propagated = True
-
     diff_partner_map: Dict[str, str] = {}
     for na, nb in diff_net_pairs:
         diff_partner_map[na] = nb
@@ -1576,10 +1713,15 @@ def analyze_circuit_topology(
             elif "bjt_array" in types and (types & {"resistor_bank", "diff_pair"}):
                 block_affinities.append(BlockAffinity(ba.block_id, bb.block_id, "PRECISION_SENSE_LOOP", 11.0, 5.0, shared))
             elif "cap_bank" in types and (types & {"resistor_bank", "gain_stage", "active_load", "diff_pair"}) and (
-                (ba.block_type == "cap_bank" and ba.matching_policy == "CONCENTRATED_SINGLE_SIDE")
-                or (bb.block_type == "cap_bank" and bb.matching_policy == "CONCENTRATED_SINGLE_SIDE")
+                (ba.block_type == "cap_bank" and ba.matching_policy in ("CONCENTRATED_SINGLE_SIDE", "MIRRORED_TWIN_WINGS"))
+                or (bb.block_type == "cap_bank" and bb.matching_policy in ("CONCENTRATED_SINGLE_SIDE", "MIRRORED_TWIN_WINGS"))
             ):
                 block_affinities.append(BlockAffinity(ba.block_id, bb.block_id, "COMPENSATION_LOOP", 11.0, 5.5, shared))
+            elif types == {"diff_pair", "active_load"} and any(
+                m.g_net == m.d_net for m in logical_mos
+                if m.insts and (m.insts[0] in ba.devices or m.insts[0] in bb.devices)
+            ):
+                block_affinities.append(BlockAffinity(ba.block_id, bb.block_id, "HIGH_Z_CASCADE", 13.0, 4.5, shared))
             elif shared_roles & {"high_z", "cascode_internal"}:
                 block_affinities.append(BlockAffinity(ba.block_id, bb.block_id, "HIGH_Z_CASCADE", 8.5, 5.0, shared))
 
@@ -1618,6 +1760,21 @@ def analyze_circuit_topology(
         if agg_n and v_n and agg_n != v_n and (agg_n, v_n) not in seen_av:
             seen_av.add((agg_n, v_n))
             aggressor_victim_pairs.append(AggressorVictimPair(agg_n, v_n, "INTENT_AGGRESSOR_VICTIM", min_sep_um=4.2))
+
+    # Physics WPE isolation for precision 2x4+ PMOS diff-pair quads inside multi-block PMOS stacks:
+    # When >= 3 PMOS blocks coexist, merging all PMOS into one tall N-Well puts large d_top_y above the
+    # 2x4 quad (causing outer vs inner X-edge WPE skew > 0.25um); giving the quad its own vertically
+    # symmetric N-Well ensures d_y0 == d_y1 <= d_x_edge -> 0.000 um WPE delta!
+    pmos_blk_count = sum(1 for b in blocks if b.flavor == "pmos")
+    if pmos_blk_count >= 3:
+        for blk in blocks:
+            if (
+                blk.flavor == "pmos"
+                and blk.block_type == "diff_pair"
+                and blk.matching_policy == "2D_COMMON_CENTROID"
+                and int(blk.unit_params.get("physical_unit_count") or 0) >= 8
+            ):
+                blk.unit_params["needs_dedicated_wpe_nwell"] = True
 
     # Populate exact terminal-role net maps (`pin_nets`) and `common_supply_source` on every FunctionalBlock
     # so Engine 4 Pin-Aware Placement uses real G/D/S/PLUS/MINUS/E/B/C edge locations instead of block centers!

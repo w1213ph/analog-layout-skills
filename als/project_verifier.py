@@ -191,7 +191,7 @@ def verify_schematic_ir_equivalence(
     strict_cap_pol = bool(intent_d.get("strict_cap_polarity", False))
 
     cdl_groups: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
-        lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "squares": 0.0, "models": set(), "insts": [], "mos_specs": []}
+        lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "res_cond_inv_sq": 0.0, "models": set(), "insts": [], "mos_specs": []}
     )
     cdl_dummies: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
         lambda: {"count": 0, "weff_um": 0.0, "models": set(), "insts": [], "mos_specs": []}
@@ -243,13 +243,14 @@ def verify_schematic_ir_equivalence(
         elif k == "mim_cap":
             g["area_um2"] += w_um * l_um * m_val
         elif k == "resistor" and w_um > 0 and l_um > 0:
-            s_val = float(d.params.get("s", d.params.get("segments", 1.0)))
-            g["squares"] += (l_um / w_um) * (s_val / max(m_val, 1e-6))
+            s_val = max(float(d.params.get("s", d.params.get("segments", 1.0))), 1e-6)
+            # All instances in the same terminal-pair bucket share (PLUS, MINUS) in parallel -> conductances add!
+            g["res_cond_inv_sq"] += (max(m_val, 1e-6) * w_um) / (l_um * s_val)
         elif k == "bjt":
             g["area_um2"] += float(d.params.get("area", 1.0)) * m_val
 
     ir_groups: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
-        lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "squares": 0.0, "models": set(), "insts": [], "mos_specs": []}
+        lambda: {"count": 0, "weff_um": 0.0, "area_um2": 0.0, "res_cond_inv_sq": 0.0, "models": set(), "insts": [], "mos_specs": []}
     )
     ir_dummies: Dict[Tuple[Any, ...], Dict[str, Any]] = defaultdict(
         lambda: {"count": 0, "weff_um": 0.0, "models": set(), "insts": [], "mos_specs": []}
@@ -300,9 +301,9 @@ def verify_schematic_ir_equivalence(
         elif k == "resistor":
             wu = float(dev.params.get("w_um", 0.0))
             lu = float(dev.params.get("seg_l_um", dev.params.get("l_um", 0.0)))
-            segs = float(dev.params.get("segments", 1.0))
+            segs = max(float(dev.params.get("segments", 1.0)), 1e-6)
             if wu > 0 and lu > 0:
-                g["squares"] += (lu * segs / wu) * m_val
+                g["res_cond_inv_sq"] += (max(m_val, 1e-6) * wu) / (lu * segs)
         elif k == "bjt":
             g["area_um2"] += float(dev.params.get("area", 1.0)) * m_val
 
@@ -379,9 +380,11 @@ def verify_schematic_ir_equivalence(
                     f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR MIM area={ig['area_um2']:.3f}um2 != CDL area={cg['area_um2']:.3f}um2"
                 )
         elif kind == "resistor":
-            if cg["squares"] > 0 and abs(ig["squares"] - cg["squares"]) / cg["squares"] > 0.02:
+            cdl_sq = (1.0 / cg["res_cond_inv_sq"]) if cg["res_cond_inv_sq"] > 0 else 0.0
+            ir_sq = (1.0 / ig["res_cond_inv_sq"]) if ig["res_cond_inv_sq"] > 0 else 0.0
+            if cdl_sq > 0 and abs(ir_sq - cdl_sq) / cdl_sq > 0.02:
                 errors.append(
-                    f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR resistor squares={ig['squares']:.3f} != CDL squares={cg['squares']:.3f}"
+                    f"SCHEMATIC_IR_DIM_MISMATCH({tkey}): IR resistor squares={ir_sq:.3f} != CDL squares={cdl_sq:.3f}"
                 )
         elif kind == "bjt":
             if cg["area_um2"] > 0 and abs(ig["area_um2"] - cg["area_um2"]) / cg["area_um2"] > 0.01:

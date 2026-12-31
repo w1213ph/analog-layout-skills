@@ -157,6 +157,7 @@ class _AnalogRoutingGrid:
         self.avoid_aggressor_overflight: bool = False
         self.symmetry_axis_x: Optional[float] = None
         self.pin_owner: Dict[Tuple[int, int, int], str] = {}
+        self.existing_vias: Dict[Tuple[int, int, int], Set[str]] = defaultdict(set)
         self.usage: Dict[Tuple[int, int, int], Set[str]] = defaultdict(set)
         self.history: Dict[Tuple[int, int, int], float] = defaultdict(float)
 
@@ -190,6 +191,22 @@ class _AnalogRoutingGrid:
             for ix in range(i0, i1 + 1):
                 for iy in range(j0, j1 + 1):
                     self.obstacles[(ix, iy, li)].add(net_tag)
+
+        # Record pre-existing inter-metal vias (V1..V5) within cut-spacing radius (1.05um) so A* never drops a new
+        # grid via on top of an existing same-net Level-1 via (eliminates asymmetric via-reuse & cut-spacing DRC!).
+        _via_lo_map = {"V1": 0, "V2": 1, "V3": 2, "V4": 3, "V5": 4, "V6": 5}
+        for ev in cell.vias:
+            li_lo = _via_lo_map.get(ev.via_type)
+            if li_lo is None or li_lo >= self.n_layers - 1 or not ev.net:
+                continue
+            rad_v = 1.05
+            i0 = max(0, int(math.ceil((ev.cx - rad_v - self.x0) / self.pitch)))
+            i1 = min(self.nx - 1, int(math.floor((ev.cx + rad_v - self.x0) / self.pitch)))
+            j0 = max(0, int(math.ceil((ev.cy - rad_v - self.y0) / self.pitch)))
+            j1 = min(self.ny - 1, int(math.floor((ev.cy + rad_v - self.y0) / self.pitch)))
+            for ix in range(i0, i1 + 1):
+                for iy in range(j0, j1 + 1):
+                    self.existing_vias[(ix, iy, li_lo)].add(ev.net)
 
         # Net-aware overflight keepout:
         #   - Matched passive/BJT arrays: strong keepout across M2..M5 for non-owned nets
@@ -449,6 +466,10 @@ def _astar_to_targets(
             if nb not in targets and grid.is_blocked(nb, spec.net, allowed_lyrs):
                 continue
             step_c = grid.voxel_cost(nb, spec, sdir, p_fac)
+            if sdir == "VIA":
+                via_lo = min(li, nb[2])
+                if spec.net in grid.existing_vias.get((ix, iy, via_lo), ()):
+                    step_c += 250.0
 
             if mirror_ix2 is not None and mirror_spec is not None:
                 mx = mirror_ix2 - nb[0]
@@ -458,6 +479,13 @@ def _astar_to_targets(
                 if grid.is_blocked(mv, mirror_spec.net, allowed_lyrs):
                     continue
                 step_c = 0.5 * (step_c + grid.voxel_cost(mv, mirror_spec, sdir, p_fac))
+                if sdir == "VIA":
+                    via_lo = min(li, nb[2])
+                    if (
+                        spec.net in grid.existing_vias.get((ix, iy, via_lo), ())
+                        or mirror_spec.net in grid.existing_vias.get((mx, iy, via_lo), ())
+                    ):
+                        step_c += 250.0
                 # Prevent one-sided asymmetric shortcut merge into pre-existing non-mirrored metal
                 # (e.g. ABBA latch top M3 strap vs bottom M3 strap -> keeps true MNA R_P == R_N!)
                 if nb not in targets:
@@ -538,6 +566,8 @@ def _emit_voxels_to_cell(
     pin_voxel_map: Optional[Sequence[Tuple[TerminalPin, Tuple[int, int, int]]]] = None,
     emit_mode: str = "all",
     all_terminals: Optional[Sequence[Tuple[str, float, float, int]]] = None,
+    forced_pin_plans: Optional[Sequence[Optional[Tuple[Any, ...]]]] = None,
+    out_pin_plans: Optional[List[Optional[Tuple[Any, ...]]]] = None,
 ) -> Tuple[Dict[str, float], int]:
     vox_set = set(voxels)
     seg_len_by_lyr: Dict[str, float] = defaultdict(float)
@@ -764,8 +794,10 @@ def _emit_voxels_to_cell(
                 best_li = min(reach_lyrs, key=lambda l: abs(l - max(tgt_li, 1)))
                 pairs.append((tp, (ix, iy, best_li)))
 
-    for tp, (ix, iy, best_li) in pairs:
+    for tp_idx, (tp, (ix, iy, best_li)) in enumerate(pairs):
         if (ix, iy, best_li) not in vox_set:
+            if out_pin_plans is not None:
+                out_pin_plans.append(None)
             continue
         tgt_li = _LAYER_IDX.get(tp.layer, 0)
         cuts_use = tp.min_cuts if tp.min_cuts is not None else min_cuts
@@ -800,7 +832,33 @@ def _emit_voxels_to_cell(
         jog_lyr = _LAYER_ORDER[jog_li]
         use_hv = True
         found_clean_jog = False
+        # Mirror-co-routed follower tries the exact mirrored jog plan of its leader FIRST (0 segment/via mismatch)!
+        forced_wh: Optional[float] = None
+        forced_wv: Optional[float] = None
+        forced_lcuts: Optional[int] = None
+        if forced_pin_plans is not None and tp_idx < len(forced_pin_plans) and forced_pin_plans[tp_idx] is not None:
+            fp_item = forced_pin_plans[tp_idx]
+            f_ix, f_iy, f_li, f_jli, f_hv = fp_item[0], fp_item[1], fp_item[2], fp_item[3], fp_item[4]
+            if len(fp_item) >= 8:
+                forced_wh, forced_wv, forced_lcuts = fp_item[5], fp_item[6], fp_item[7]
+            if (f_ix, f_iy, f_li) in vox_set and 0 <= f_jli < grid.n_layers:
+                f_gx, f_gy = grid.to_xy(f_ix, f_iy)
+                f_lyr = _LAYER_ORDER[f_jli]
+                if (
+                    not _via_stack_conflicts(tgt_li, f_jli, tp.cx, tp.cy, cuts_use, tp_pref_h, clamp_v1=True)
+                    and not _via_stack_conflicts(f_jli, f_li, f_gx, f_gy, cuts_use, False, clamp_v1=False)
+                    and not _l_conflicts(f_lyr, f_hv, f_gx, f_gy)
+                ):
+                    chosen_v = (f_ix, f_iy, f_li)
+                    gx, gy = f_gx, f_gy
+                    best_li = f_li
+                    jog_li = f_jli
+                    jog_lyr = f_lyr
+                    use_hv = f_hv
+                    found_clean_jog = True
         for c_ix, c_iy, c_li in cand_vox_list:
+            if found_clean_jog:
+                break
             c_gx, c_gy = grid.to_xy(c_ix, c_iy)
             # Prefer LOWER safe jog layer (e.g. M2 when tgt=M1 and voxel=M3) so we NEVER punch an M3 pad through another net's M3 trunk!
             j_order: List[int] = []
@@ -906,6 +964,10 @@ def _emit_voxels_to_cell(
                 for r in cell.rects
             ):
                 w_jog_v = max(w_jog, 0.90)
+        if forced_wh is not None:
+            w_jog_h = min(w_jog_h, forced_wh)
+        if forced_wv is not None:
+            w_jog_v = min(w_jog_v, forced_wv)
         if use_hv:
             if abs(tp.cx - gx) > 0.01:
                 add_wire_h(cell, pdk, jog_lyr, min(tp.cx, gx) - pad_j, max(tp.cx, gx) + pad_j, tp.cy, w_jog_h, net=net, role=role)
@@ -920,13 +982,18 @@ def _emit_voxels_to_cell(
             if abs(tp.cx - gx) > 0.01:
                 add_wire_h(cell, pdk, jog_lyr, min(tp.cx, gx) - pad_j, max(tp.cx, gx) + pad_j, gy, w_jog_h, net=net, role=role)
                 seg_len_by_lyr[jog_lyr] += abs(tp.cx - gx)
+        landing_cuts_rec = cuts_use
         if best_li != jog_li:
             lo_i, hi_i = min(best_li, jog_li), max(best_li, jog_li)
+            req_lcuts = min(cuts_use, forced_lcuts) if forced_lcuts is not None else cuts_use
             for li_s in range(lo_i, hi_i):
                 b_l, t_l = _LAYER_ORDER[li_s], _LAYER_ORDER[li_s + 1]
-                c_ok, ph = _pick_via_orient(b_l, t_l, gx, gy, cuts_use, False)
+                c_ok, ph = _pick_via_orient(b_l, t_l, gx, gy, req_lcuts, False)
+                landing_cuts_rec = min(landing_cuts_rec, c_ok)
                 if _emit_via_or_reuse_same_net(b_l, t_l, gx, gy, c_ok, ph, v_role):
                     via_count += 1
+        if out_pin_plans is not None:
+            out_pin_plans.append((chosen_v[0], chosen_v[1], chosen_v[2], jog_li, use_hv, w_jog_h, w_jog_v, landing_cuts_rec))
 
     return dict(seg_len_by_lyr), via_count
 
@@ -934,9 +1001,10 @@ def _emit_voxels_to_cell(
 def _fill_same_net_metal_notches(cell: LayoutCell, pdk: PDKProfile) -> int:
     """Deterministic post-route cleanup: heal sub-min-spacing same-net metal slits/step-notches on M2..M6.
 
-    Only fills gaps strictly in `(0, min_spacing)` between same-net routing/via-pad rectangles whose
-    orthogonal overlap is `>= min_width`, and ONLY when the fill patch clears every OTHER net on that
-    layer by `>= min_spacing + 0.02 um` (mathematically impossible to create an inter-net short!).
+    Skips gaps already covered by an existing same-net shape (preventing O(N^2) cascade), snaps patch
+    edges cleanly across adjacent `< min_spacing` same-net edges, guarantees full `min_width x min_width`
+    overlap on narrow-overlap/corner bridges (preventing `Mn_1` width pinches), and runs up to 2 passes.
+    Only fills when clear of every OTHER net by `>= min_spacing + 0.02 um`.
     """
     added = 0
     for lyr in ("M2", "M3", "M4", "M5", "M6"):
@@ -945,96 +1013,139 @@ def _fill_same_net_metal_notches(cell: LayoutCell, pdk: PDKProfile) -> int:
         sp = float(pdk.layer_spacing(lyr))
         min_w = float(pdk.min_width(lyr))
         clr = sp + 0.02
-        lyr_rects = [r for r in cell.rects if r.layer == lyr]
-        if len(lyr_rects) < 2:
-            continue
-        by_net: Dict[str, List[Any]] = defaultdict(list)
-        for r in lyr_rects:
-            if r.net and r.role not in ("device", "device_pad", "device_strap", "mim"):
-                by_net[r.net].append(r)
+        for _pass in range(2):
+            lyr_rects = [r for r in cell.rects if r.layer == lyr]
+            if len(lyr_rects) < 2:
+                break
+            by_net: Dict[str, List[Any]] = defaultdict(list)
+            for r in lyr_rects:
+                if r.net and r.role not in ("device", "device_pad", "device_strap", "mim"):
+                    by_net[r.net].append(r)
 
-        patches: List[Tuple[str, float, float, float, float]] = []
-        for net_k, nrects in by_net.items():
-            other_rects = [r for r in lyr_rects if r.net != net_k]
-            n = len(nrects)
-            for i in range(n):
-                a = nrects[i]
-                for j in range(i + 1, n):
-                    b = nrects[j]
-                    # 1. Vertical slit (0 < gap_y < sp) with horizontal overlap >= 0.02um (pad narrow corner slits to min_w)
-                    ox0 = max(a.x0, b.x0)
-                    ox1 = min(a.x1, b.x1)
-                    if ox1 - ox0 >= 0.02:
-                        lo_r, hi_r = (a, b) if a.y1 <= b.y0 else (b, a)
-                        gap_y = hi_r.y0 - lo_r.y1
-                        if 1e-4 < gap_y < sp - 1e-4:
-                            mid_y = 0.5 * (lo_r.y1 + hi_r.y0)
-                            half_y = max(0.5 * gap_y + 0.02, 0.5 * min_w + 0.01)
-                            py0 = pdk.snap(max(lo_r.y0, mid_y - half_y))
-                            py1 = pdk.snap(min(hi_r.y1, mid_y + half_y))
-                            if py1 - py0 < min_w:
-                                py1 = pdk.snap(min(hi_r.y1, py0 + min_w))
-                                py0 = pdk.snap(max(lo_r.y0, py1 - min_w))
-                            px0, px1 = pdk.snap(ox0), pdk.snap(ox1)
-                            if px1 - px0 < min_w:
-                                u_x0, u_x1 = min(a.x0, b.x0), max(a.x1, b.x1)
-                                mid_x_o = 0.5 * (px0 + px1)
-                                px0 = pdk.snap(max(u_x0, mid_x_o - 0.5 * min_w))
-                                px1 = pdk.snap(min(u_x1, px0 + min_w))
-                                px0 = pdk.snap(max(u_x0, px1 - min_w))
-                            if (px1 - px0) >= min_w - 1e-4 and (py1 - py0) >= min_w - 1e-4 and not any(
-                                o.x0 < px1 + clr and px0 < o.x1 + clr and o.y0 < py1 + clr and py0 < o.y1 + clr
-                                for o in other_rects
-                            ):
-                                patches.append((net_k, px0, py0, px1, py1))
-                    # 2. Horizontal slit (0 < gap_x < sp) with vertical overlap >= 0.02um (pad narrow corner slits to min_w)
-                    oy0 = max(a.y0, b.y0)
-                    oy1 = min(a.y1, b.y1)
-                    if oy1 - oy0 >= 0.02:
-                        lt_r, rt_r = (a, b) if a.x1 <= b.x0 else (b, a)
-                        gap_x = rt_r.x0 - lt_r.x1
-                        if 1e-4 < gap_x < sp - 1e-4:
-                            mid_x = 0.5 * (lt_r.x1 + rt_r.x0)
-                            half_x = max(0.5 * gap_x + 0.02, 0.5 * min_w + 0.01)
-                            px0 = pdk.snap(max(lt_r.x0, mid_x - half_x))
-                            px1 = pdk.snap(min(rt_r.x1, mid_x + half_x))
-                            if px1 - px0 < min_w:
-                                px1 = pdk.snap(min(rt_r.x1, px0 + min_w))
-                                px0 = pdk.snap(max(lt_r.x0, px1 - min_w))
-                            py0, py1 = pdk.snap(oy0), pdk.snap(oy1)
-                            if py1 - py0 < min_w:
-                                u_y0, u_y1 = min(a.y0, b.y0), max(a.y1, b.y1)
-                                mid_y_o = 0.5 * (py0 + py1)
-                                py0 = pdk.snap(max(u_y0, mid_y_o - 0.5 * min_w))
-                                py1 = pdk.snap(min(u_y1, py0 + min_w))
-                                py0 = pdk.snap(max(u_y0, py1 - min_w))
-                            if (px1 - px0) >= min_w - 1e-4 and (py1 - py0) >= min_w - 1e-4 and not any(
-                                o.x0 < px1 + clr and px0 < o.x1 + clr and o.y0 < py1 + clr and py0 < o.y1 + clr
-                                for o in other_rects
-                            ):
-                                patches.append((net_k, px0, py0, px1, py1))
-                    # 3. Diagonal corner-to-corner slit (0 < gap_x < sp AND 0 < gap_y < sp, hypot < sp)
-                    else:
-                        dx_c = max(0.0, max(a.x0 - b.x1, b.x0 - a.x1))
-                        dy_c = max(0.0, max(a.y0 - b.y1, b.y0 - a.y1))
-                        if 1e-4 < dx_c < sp and 1e-4 < dy_c < sp and math.hypot(dx_c, dy_c) < sp - 1e-4:
-                            cx_m = 0.5 * (max(a.x0, b.x0) + min(a.x1, b.x1))
-                            cy_m = 0.5 * (max(a.y0, b.y0) + min(a.y1, b.y1))
-                            hw_c = max(0.5 * dx_c + 0.06, 0.5 * min_w + 0.02)
-                            hh_c = max(0.5 * dy_c + 0.06, 0.5 * min_w + 0.02)
-                            px0, px1 = pdk.snap(cx_m - hw_c), pdk.snap(cx_m + hw_c)
-                            py0, py1 = pdk.snap(cy_m - hh_c), pdk.snap(cy_m + hh_c)
-                            if (px1 - px0) >= min_w - 1e-4 and (py1 - py0) >= min_w - 1e-4 and not any(
-                                o.x0 < px1 + clr and px0 < o.x1 + clr and o.y0 < py1 + clr and py0 < o.y1 + clr
-                                for o in other_rects
-                            ):
-                                patches.append((net_k, px0, py0, px1, py1))
-        seen_p: Set[Tuple[str, float, float, float, float]] = set()
-        for pk in patches:
-            if pk not in seen_p:
-                seen_p.add(pk)
-                cell.add_rect(lyr, pk[1], pk[2], pk[3], pk[4], net=pk[0], role="notch_fill")
-                added += 1
+            patches: List[Tuple[str, float, float, float, float]] = []
+            for net_k, nrects in by_net.items():
+                other_rects = [r for r in lyr_rects if r.net != net_k]
+                n = len(nrects)
+
+                def _gap_covered(gx0: float, gy0: float, gx1: float, gy1: float) -> bool:
+                    for c in nrects:
+                        if c.x0 <= gx0 + 1e-4 and c.x1 >= gx1 - 1e-4 and c.y0 <= gy0 + 1e-4 and c.y1 >= gy1 - 1e-4:
+                            return True
+                    return False
+
+                def _clear_others(px0: float, py0: float, px1: float, py1: float) -> bool:
+                    return not any(
+                        o.x0 < px1 + clr and px0 < o.x1 + clr and o.y0 < py1 + clr and py0 < o.y1 + clr
+                        for o in other_rects
+                    )
+
+                def _snap_expand_nearby(px0: float, py0: float, px1: float, py1: float) -> Tuple[float, float, float, float]:
+                    # Pull any patch edge that lands within (0, sp) of another same-net shape so no secondary slit forms!
+                    for c in nrects:
+                        if c.y0 < py1 - 1e-4 and py0 < c.y1 - 1e-4:
+                            if 1e-4 < px0 - c.x1 < sp - 1e-4:
+                                cand_x0 = pdk.snap(max(c.x0, c.x1 - min_w))
+                                if _clear_others(cand_x0, py0, px1, py1):
+                                    px0 = cand_x0
+                            if 1e-4 < c.x0 - px1 < sp - 1e-4:
+                                cand_x1 = pdk.snap(min(c.x1, c.x0 + min_w))
+                                if _clear_others(px0, py0, cand_x1, py1):
+                                    px1 = cand_x1
+                        if c.x0 < px1 - 1e-4 and px0 < c.x1 - 1e-4:
+                            if 1e-4 < py0 - c.y1 < sp - 1e-4:
+                                cand_y0 = pdk.snap(max(c.y0, c.y1 - min_w))
+                                if _clear_others(px0, cand_y0, px1, py1):
+                                    py0 = cand_y0
+                            if 1e-4 < c.y0 - py1 < sp - 1e-4:
+                                cand_y1 = pdk.snap(min(c.y1, c.y0 + min_w))
+                                if _clear_others(px0, py0, px1, cand_y1):
+                                    py1 = cand_y1
+                    return px0, py0, px1, py1
+
+                for i in range(n):
+                    a = nrects[i]
+                    for j in range(i + 1, n):
+                        b = nrects[j]
+                        ox0 = max(a.x0, b.x0)
+                        ox1 = min(a.x1, b.x1)
+                        oy0 = max(a.y0, b.y0)
+                        oy1 = min(a.y1, b.y1)
+                        # 1. Vertical slit (0 < gap_y < sp) with horizontal overlap >= 0.02um
+                        if ox1 - ox0 >= 0.02:
+                            lo_r, hi_r = (a, b) if a.y1 <= b.y0 else (b, a)
+                            gap_y = hi_r.y0 - lo_r.y1
+                            if 1e-4 < gap_y < sp - 1e-4 and not _gap_covered(ox0, lo_r.y1, ox1, hi_r.y0):
+                                if ox1 - ox0 >= min_w - 1e-4:
+                                    px0, px1 = pdk.snap(ox0), pdk.snap(ox1)
+                                    mid_y = 0.5 * (lo_r.y1 + hi_r.y0)
+                                    half_y = max(0.5 * gap_y + 0.02, 0.5 * min_w + 0.01)
+                                    py0 = pdk.snap(max(lo_r.y0, mid_y - half_y))
+                                    py1 = pdk.snap(min(hi_r.y1, mid_y + half_y))
+                                    if py1 - py0 < min_w:
+                                        py1 = pdk.snap(min(hi_r.y1, py0 + min_w))
+                                        py0 = pdk.snap(max(lo_r.y0, py1 - min_w))
+                                else:
+                                    u_x0, u_x1 = min(a.x0, b.x0), max(a.x1, b.x1)
+                                    px0 = pdk.snap(min(ox0, max(u_x0, ox1 - min_w)))
+                                    px1 = pdk.snap(max(ox1, min(u_x1, ox0 + min_w)))
+                                    py0 = pdk.snap(max(lo_r.y0, lo_r.y1 - min_w))
+                                    py1 = pdk.snap(min(hi_r.y1, hi_r.y0 + min_w))
+                                if (px1 - px0) >= min_w - 1e-4 and (py1 - py0) >= min_w - 1e-4 and _clear_others(px0, py0, px1, py1):
+                                    px0, py0, px1, py1 = _snap_expand_nearby(px0, py0, px1, py1)
+                                    patches.append((net_k, px0, py0, px1, py1))
+                        # 2. Horizontal slit (0 < gap_x < sp) with vertical overlap >= 0.02um
+                        if oy1 - oy0 >= 0.02:
+                            lt_r, rt_r = (a, b) if a.x1 <= b.x0 else (b, a)
+                            gap_x = rt_r.x0 - lt_r.x1
+                            if 1e-4 < gap_x < sp - 1e-4 and not _gap_covered(lt_r.x1, oy0, rt_r.x0, oy1):
+                                if oy1 - oy0 >= min_w - 1e-4:
+                                    py0, py1 = pdk.snap(oy0), pdk.snap(oy1)
+                                    mid_x = 0.5 * (lt_r.x1 + rt_r.x0)
+                                    half_x = max(0.5 * gap_x + 0.02, 0.5 * min_w + 0.01)
+                                    px0 = pdk.snap(max(lt_r.x0, mid_x - half_x))
+                                    px1 = pdk.snap(min(rt_r.x1, mid_x + half_x))
+                                    if px1 - px0 < min_w:
+                                        px1 = pdk.snap(min(rt_r.x1, px0 + min_w))
+                                        px0 = pdk.snap(max(lt_r.x0, px1 - min_w))
+                                else:
+                                    u_y0, u_y1 = min(a.y0, b.y0), max(a.y1, b.y1)
+                                    py0 = pdk.snap(min(oy0, max(u_y0, oy1 - min_w)))
+                                    py1 = pdk.snap(max(oy1, min(u_y1, oy0 + min_w)))
+                                    px0 = pdk.snap(max(lt_r.x0, lt_r.x1 - min_w))
+                                    px1 = pdk.snap(min(rt_r.x1, rt_r.x0 + min_w))
+                                if (px1 - px0) >= min_w - 1e-4 and (py1 - py0) >= min_w - 1e-4 and _clear_others(px0, py0, px1, py1):
+                                    px0, py0, px1, py1 = _snap_expand_nearby(px0, py0, px1, py1)
+                                    patches.append((net_k, px0, py0, px1, py1))
+                        # 3. Diagonal corner-to-corner slit (0 < gap_x < sp AND 0 < gap_y < sp, hypot < sp)
+                        if ox1 - ox0 < 0.02 and oy1 - oy0 < 0.02:
+                            dx_c = max(0.0, max(a.x0 - b.x1, b.x0 - a.x1))
+                            dy_c = max(0.0, max(a.y0 - b.y1, b.y0 - a.y1))
+                            if 1e-4 < dx_c < sp and 1e-4 < dy_c < sp and math.hypot(dx_c, dy_c) < sp - 1e-4:
+                                lt_r, rt_r = (a, b) if a.x1 <= b.x0 else (b, a)
+                                lo_r, hi_r = (a, b) if a.y1 <= b.y0 else (b, a)
+                                if not _gap_covered(lt_r.x1, lo_r.y1, rt_r.x0, hi_r.y0):
+                                    px0 = pdk.snap(max(lt_r.x0, lt_r.x1 - min_w))
+                                    px1 = pdk.snap(min(rt_r.x1, rt_r.x0 + min_w))
+                                    py0 = pdk.snap(max(lo_r.y0, lo_r.y1 - min_w))
+                                    py1 = pdk.snap(min(hi_r.y1, hi_r.y0 + min_w))
+                                    if (px1 - px0) >= min_w - 1e-4 and (py1 - py0) >= min_w - 1e-4 and _clear_others(px0, py0, px1, py1):
+                                        px0, py0, px1, py1 = _snap_expand_nearby(px0, py0, px1, py1)
+                                        patches.append((net_k, px0, py0, px1, py1))
+            seen_p: Set[Tuple[str, float, float, float, float]] = {
+                (r.net, round(r.x0, 4), round(r.y0, 4), round(r.x1, 4), round(r.y1, 4))
+                for r in lyr_rects
+                if r.net
+            }
+            pass_added = 0
+            for pk in patches:
+                k_round = (pk[0], round(pk[1], 4), round(pk[2], 4), round(pk[3], 4), round(pk[4], 4))
+                if k_round not in seen_p:
+                    seen_p.add(k_round)
+                    cell.add_rect(lyr, pk[1], pk[2], pk[3], pk[4], net=pk[0], role="notch_fill")
+                    added += 1
+                    pass_added += 1
+            if pass_added == 0:
+                break
     return added
 
 
@@ -1462,8 +1573,55 @@ def route_analog_nets(
         per_net_vias[net] += vcnt_g
 
     # Pass 2: Emit ALL nets' terminal lifts + L-jogs with full visibility of every net's grid wires AND future terminal pads!
+    # Emit mirror-co-routed pairs FIRST so mirror follower tries the exact mirrored jog plan of its leader (0 segment/via mismatch)!
+    emitted_p2: Set[str] = set()
+    for na, nb in mirror_pairs:
+        if mirror_corouted_flags.get((na, nb), False) and ix_sym2 is not None and na in spec_by_net and nb in spec_by_net:
+            spa, spb = spec_by_net[na], spec_by_net[nb]
+            leader_plans: List[Optional[Tuple[Any, ...]]] = []
+            segs_ta, vcnt_ta = _emit_voxels_to_cell(
+                cell, pdk, grid, na, routed_voxels.get(na, []), spa.terminals,
+                width_um=spa.width_um, min_cuts=spa.min_cuts, role=spa.role,
+                pin_voxel_map=net_pin_pairs.get(na), emit_mode="terminals",
+                all_terminals=all_term_coords, out_pin_plans=leader_plans,
+            )
+            for ly, lv in segs_ta.items():
+                per_net_segs[na][ly] += lv
+            per_net_vias[na] += vcnt_ta
+            mirrored_plans: List[Optional[Tuple[Any, ...]]] = [
+                ((ix_sym2 - p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]) if p is not None else None)
+                for p in leader_plans
+            ]
+            segs_tb, vcnt_tb = _emit_voxels_to_cell(
+                cell, pdk, grid, nb, routed_voxels.get(nb, []), spb.terminals,
+                width_um=spb.width_um, min_cuts=spb.min_cuts, role=spb.role,
+                pin_voxel_map=net_pin_pairs.get(nb), emit_mode="terminals",
+                all_terminals=all_term_coords, forced_pin_plans=mirrored_plans,
+            )
+            for ly, lv in segs_tb.items():
+                per_net_segs[nb][ly] += lv
+            per_net_vias[nb] += vcnt_tb
+            # Symmetric via-cut parity reconciliation: if one mirror partner clamped a 2x2 landing via to 2x1/1x2
+            # while the other kept 2x2 at the exact mirrored (cx, cy), match the cut count cleanly (strictly smaller -> DRC-safe)!
+            if symmetry_axis_x is not None:
+                v_a_list = [v for v in cell.vias if v.net == na and v.via_type in ("V1", "V2", "V3", "V4") and v.role != "device"]
+                v_b_list = [v for v in cell.vias if v.net == nb and v.via_type in ("V1", "V2", "V3", "V4") and v.role != "device"]
+                for va_m in v_a_list:
+                    mx_v = 2.0 * symmetry_axis_x - va_m.cx
+                    for vb_m in v_b_list:
+                        if vb_m.via_type == va_m.via_type and abs(vb_m.cx - mx_v) <= 0.10 and abs(vb_m.cy - va_m.cy) <= 0.10:
+                            ca_m, cb_m = va_m.rows * va_m.cols, vb_m.rows * vb_m.cols
+                            if ca_m != cb_m:
+                                if ca_m > cb_m:
+                                    va_m.rows, va_m.cols = vb_m.rows, vb_m.cols
+                                else:
+                                    vb_m.rows, vb_m.cols = va_m.rows, va_m.cols
+                            break
+            emitted_p2.update([na, nb])
     for sp in specs:
         net = sp.net
+        if net in emitted_p2:
+            continue
         vox = routed_voxels.get(net, [])
         segs_t, vcnt_t = _emit_voxels_to_cell(
             cell, pdk, grid, net, vox, sp.terminals,

@@ -3420,6 +3420,60 @@ def verify_layout(
             ps_reqs = postsim_requirements or external_signoff_override.get("postsim_requirements")
             req_manifest_ok = (gds_bind_src == "runner_manifest") or bool(bound_gds_sha and external_signoff_override.get("run_id"))
             src_trace = external_signoff_override.get("source_cdl_traceability")
+            sk_prov = external_signoff_override.get("skill_provenance")
+            if isinstance(sk_prov, dict):
+                # Verify loaded helper SKILL content hashes & combined bundle hash (prevents blind load-stripping bypass!)
+                loaded_refs = sk_prov.get("loaded_helper_refs") or []
+                helper_list = sk_prov.get("helper_skills") or []
+                if loaded_refs and (not helper_list or sk_prov.get("all_loaded_helpers_hashed") is False):
+                    ext_invalid = True
+                    g6.status = "FAIL"
+                    g6.violations.append(
+                        Violation(
+                            "gate6_artifacts",
+                            "MISSING_HELPER_SKILL_HASH",
+                            "CRITICAL",
+                            f"SKILL provenance declares loaded helper(s) {loaded_refs} without complete content SHA-256 bindings!",
+                        )
+                    )
+                if sk_prov.get("effective_instructions_match") is False:
+                    ext_invalid = True
+                    g6.status = "FAIL"
+                    g6.violations.append(
+                        Violation(
+                            "gate6_artifacts",
+                            "SKILL_EFFECTIVE_INSTRUCTIONS_MISMATCH",
+                            "CRITICAL",
+                            "Executed SKILL effective instructions differ from uploaded SKILL effective instructions!",
+                        )
+                    )
+                for h_rec in helper_list:
+                    if not isinstance(h_rec, dict) or not _is_sha256_hex(h_rec.get("sha256")):
+                        ext_invalid = True
+                        g6.status = "FAIL"
+                        g6.violations.append(
+                            Violation(
+                                "gate6_artifacts",
+                                "INVALID_HELPER_SKILL_HASH",
+                                "CRITICAL",
+                                f"Helper SKILL record missing valid SHA-256: {h_rec}",
+                            )
+                        )
+                        continue
+                    hp_disk = _resolve_evidence_file(h_rec, ev_base)
+                    if hp_disk is not None:
+                        actual_h = sha256_file(hp_disk)
+                        if actual_h != h_rec["sha256"]:
+                            ext_invalid = True
+                            g6.status = "FAIL"
+                            g6.violations.append(
+                                Violation(
+                                    "gate6_artifacts",
+                                    "SKILL_HELPER_HASH_MISMATCH",
+                                    "CRITICAL",
+                                    f"Helper SKILL '{hp_disk.name}' SHA {actual_h[:12]} != ledger bound {h_rec['sha256'][:12]}",
+                                )
+                            )
             for k in ext:
                 v = stages.get(k)
                 if v in VALID_EXTERNAL_STATES:
